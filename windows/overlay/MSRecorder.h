@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -40,7 +41,7 @@ public:
       std::uint32_t depthWidth, std::uint32_t depthHeight, std::int64_t pts);
 
    std::uint64_t frames() const { return frames_; }
-   std::uint64_t bytes() const { return bytes_; }
+   std::uint64_t bytes() const { return bytes_.load(std::memory_order_relaxed); }
    const std::filesystem::path &folder() const { return folder_; }
    const std::string &videoState() const { return videoState_; }
    std::uint32_t fps() const { return fps_; }
@@ -66,8 +67,9 @@ private:
    std::uint32_t depthWidth_ = 0;
    std::uint32_t depthHeight_ = 0;
    std::uint64_t frames_ = 0;
-   std::uint64_t bytes_ = 0;
+   std::atomic<std::uint64_t> bytes_{0};
    std::vector<std::uint8_t> encoded_;
+   std::vector<std::uint8_t> videoFrame_;
    std::vector<float> reduced_;
    std::int64_t startedMicroseconds_ = 0;
    std::int64_t firstFrameMicroseconds_ = 0;

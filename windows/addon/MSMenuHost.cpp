@@ -141,62 +141,66 @@ void toggle_menu() {
 }
 
 LRESULT CALLBACK menu_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-   if (g_initialized) {
+   WNDPROC original = nullptr;
+   {
       std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
+      original = g_original_window_proc;
 
-      // The overlay window is click-through and never holds focus, so WM_KEYDOWN
-      // never arrives. A registered hotkey does, whatever has the focus.
-      if (message == WM_HOTKEY && wparam == kOverlayHotkeyId) {
-         // WM_HOTKEY packs LOWORD=modifiers and HIWORD=virtual-key.
-         const UINT mods = static_cast<UINT>(lparam & 0xFFFF) & ~static_cast<UINT>(MOD_NOREPEAT);
-         const UINT vk = static_cast<UINT>((lparam >> 16) & 0xFFFF);
-         // lparam 0 is the synthetic hotkey seam the smoke test uses; a real
-         // message must match the chord currently registered, so a message
-         // queued before a chord change cannot toggle the menu. Matching does
-         // not depend on RegisterHotKey succeeding: if it failed, Windows sends
-         // no real WM_HOTKEY for that chord anyway.
-         const bool current = lparam == 0 || (vk == g_hotkey_key
-            && mods == (g_hotkey_modifiers & ~static_cast<UINT>(MOD_NOREPEAT)));
-         if (current) {
-            g_overlay_key_down = true;
-            toggle_menu();
+      if (g_initialized && g_imgui_ready) {
+         // The overlay window is click-through and never holds focus, so WM_KEYDOWN
+         // never arrives. A registered hotkey does, whatever has the focus.
+         if (message == WM_HOTKEY && wparam == kOverlayHotkeyId) {
+            // WM_HOTKEY packs LOWORD=modifiers and HIWORD=virtual-key.
+            const UINT mods = static_cast<UINT>(lparam & 0xFFFF) & ~static_cast<UINT>(MOD_NOREPEAT);
+            const UINT vk = static_cast<UINT>((lparam >> 16) & 0xFFFF);
+            // lparam 0 is the synthetic hotkey seam the smoke test uses; a real
+            // message must match the chord currently registered, so a message
+            // queued before a chord change cannot toggle the menu. Matching does
+            // not depend on RegisterHotKey succeeding: if it failed, Windows sends
+            // no real WM_HOTKEY for that chord anyway.
+            const bool current = lparam == 0 || (vk == g_hotkey_key
+               && mods == (g_hotkey_modifiers & ~static_cast<UINT>(MOD_NOREPEAT)));
+            if (current) {
+               g_overlay_key_down = true;
+               toggle_menu();
+            }
+            return 0;
          }
-         return 0;
-      }
-      const bool toggle_message = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
-      const bool release_message = message == WM_KEYUP || message == WM_SYSKEYUP;
+         const bool toggle_message = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+         const bool release_message = message == WM_KEYUP || message == WM_SYSKEYUP;
 
-      if (release_message && static_cast<UINT>(wparam) == g_hotkey_key) {
-         g_overlay_key_down = false;
-      }
-
-      if (toggle_message && overlay_key_matches(static_cast<UINT>(wparam))) {
-         if (!g_overlay_key_down) {
-            g_overlay_key_down = true;
-            toggle_menu();
+         if (release_message && static_cast<UINT>(wparam) == g_hotkey_key) {
+            g_overlay_key_down = false;
          }
 
-         return 0;
-      }
+         if (toggle_message && overlay_key_matches(static_cast<UINT>(wparam))) {
+            if (!g_overlay_key_down) {
+               g_overlay_key_down = true;
+               toggle_menu();
+            }
 
-      const bool is_open = menu_open();
-
-      if (is_open) {
-         if (ImGui_ImplWin32_WndProcHandler(window, message, wparam, lparam)) {
             return 0;
          }
 
-         const bool mouse_message = message >= WM_MOUSEFIRST && message <= WM_MOUSELAST;
-         const bool key_message = message >= WM_KEYFIRST && message <= WM_KEYLAST;
+         const bool is_open = menu_open();
 
-         if (mouse_message || key_message) {
-            return 0;
+         if (is_open) {
+            if (ImGui_ImplWin32_WndProcHandler(window, message, wparam, lparam)) {
+               return 0;
+            }
+
+            const bool mouse_message = message >= WM_MOUSEFIRST && message <= WM_MOUSELAST;
+            const bool key_message = message >= WM_KEYFIRST && message <= WM_KEYLAST;
+
+            if (mouse_message || key_message) {
+               return 0;
+            }
          }
       }
    }
 
-   if (g_original_window_proc != nullptr) {
-      return CallWindowProcW(g_original_window_proc, window, message, wparam, lparam);
+   if (original != nullptr && original != &menu_window_proc) {
+      return CallWindowProcW(original, window, message, wparam, lparam);
    }
 
    return DefWindowProcW(window, message, wparam, lparam);
@@ -222,14 +226,15 @@ void load_fonts() {
    if (g_host.addon_directory != nullptr) {
       std::filesystem::path icons = std::filesystem::path(g_host.addon_directory) / "fonts"
          / "fontawesome-webfont.ttf";
-
-      if (std::filesystem::exists(icons)) {
+      std::error_code icons_ec;
+      if (std::filesystem::exists(icons, icons_ec) && !icons_ec) {
          static const ImWchar ranges[] = {0xF000, 0xF8FF, 0};
          ImFontConfig config;
          config.MergeMode = true;
          config.PixelSnapH = true;
          config.GlyphRanges = ranges;
-         io.Fonts->AddFontFromFileTTF(icons.string().c_str(), 15.0f, &config);
+         const std::string icons_utf8 = icons.u8string();
+         io.Fonts->AddFontFromFileTTF(icons_utf8.c_str(), 15.0f, &config);
       }
    }
 
@@ -387,12 +392,20 @@ extern "C" __declspec(dllexport) bool PrismShadeMenuInit(const PrismShadeMenuHos
 }
 
 extern "C" __declspec(dllexport) void PrismShadeMenuShutdown() {
-   if (!g_initialized) {
-      return;
+   {
+      std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
+      if (!g_initialized) {
+         return;
+      }
    }
 
    prismshade::menu::destroy_runtime(prism::compat::runtime());
    prismshade::menu::shutdown();
+
+   std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
+   if (!g_initialized) {
+      return;
+   }
 
    prismshade::menu::set_host_overlay_hotkey(0);
    g_overlay_key_down = false;
@@ -424,11 +437,14 @@ extern "C" __declspec(dllexport) void PrismShadeMenuRender(ID3D11Texture2D *back
          frames, g_initialized && g_imgui_ready ? 1 : 0);
       menu_state(text);
    }
-   if (!g_initialized || !g_imgui_ready || backbuffer == nullptr) {
+   if (backbuffer == nullptr) {
       return;
    }
 
    std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
+   if (!g_initialized || !g_imgui_ready) {
+      return;
+   }
 
    prismshade::menu::retry_hotkey_registration();
 

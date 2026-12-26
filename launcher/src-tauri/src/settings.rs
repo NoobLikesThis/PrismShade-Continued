@@ -1,6 +1,47 @@
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Writes `contents` to a process-and-sequence-unique sibling temp file and
+/// atomically replaces `file`, retrying brief Windows sharing violations and
+/// removing the temp file on failure so concurrent writers never collide or
+/// leave `.tmp` debris behind.
+pub(crate) fn write_atomic(file: &Path, contents: &[u8]) -> std::io::Result<()> {
+   if let Some(parent) = file.parent() {
+      fs::create_dir_all(parent)?;
+   }
+   let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+   let file_name = file.file_name().and_then(|name| name.to_str()).unwrap_or("file");
+   let temporary = file.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+
+   if let Err(error) = fs::write(&temporary, contents) {
+      let _ = fs::remove_file(&temporary);
+      return Err(error);
+   }
+
+   let mut last_error = None;
+   for attempt in 0..5 {
+      match fs::rename(&temporary, file) {
+         Ok(()) => return Ok(()),
+         Err(error) => {
+            let retryable = error.kind() == std::io::ErrorKind::PermissionDenied
+               || matches!(error.raw_os_error(), Some(5 | 32 | 33));
+            last_error = Some(error);
+            if !retryable || attempt == 4 {
+               break;
+            }
+            std::thread::sleep(Duration::from_millis(5 * (attempt as u64 + 1)));
+         }
+      }
+   }
+
+   let _ = fs::remove_file(&temporary);
+   Err(last_error.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "atomic rename failed")))
+}
 
 use serde::{Deserialize, Serialize};
 
@@ -248,16 +289,15 @@ impl Settings {
 
       let stamped = Settings { settings_revision: self.settings_revision.max(SETTINGS_REVISION), ..self.clone() };
       let text = serde_json::to_string_pretty(&stamped).map_err(|error| error.to_string())?;
-      let temporary: PathBuf = file.with_extension("json.tmp");
 
-      fs::write(&temporary, text).map_err(|error| format!("could not write the settings: {error}"))?;
-      fs::rename(&temporary, file).map_err(|error| format!("could not replace the settings: {error}"))
+      write_atomic(file, text.as_bytes()).map_err(|error| format!("could not save the settings: {error}"))
    }
 }
 
 #[cfg(test)]
 mod tests {
    use super::*;
+   use std::path::PathBuf;
 
    fn scratch(name: &str) -> PathBuf {
       let folder = std::env::temp_dir().join(format!("prismshade-launcher-test-{name}-{}", std::process::id()));
@@ -432,5 +472,40 @@ mod tests {
          cleaned.recent_games.iter().map(|game| game.place_id).collect::<HashSet<_>>().len(),
          8
       );
+   }
+
+   #[test]
+   fn concurrent_saves_never_collide_or_corrupt_or_leak_tmp() {
+      let folder = scratch("concurrent-saves");
+      let file = folder.join("Settings.json");
+      let mut handles = Vec::new();
+      for worker in 0..8u64 {
+         let target = file.clone();
+         handles.push(std::thread::spawn(move || {
+            for iter in 0..15u64 {
+               let settings = Settings {
+                  onboarded: true,
+                  recent_games: vec![RecentGame {
+                     place_id: worker * 100 + iter + 1,
+                     name: format!("Game {worker}-{iter}"),
+                  }],
+                  ..Settings::default()
+               };
+               settings.save(&target).unwrap();
+            }
+         }));
+      }
+      for handle in handles {
+         handle.join().unwrap();
+      }
+      let loaded = Settings::load(&file);
+      assert!(loaded.onboarded);
+      assert_eq!(loaded.recent_games.len(), 1);
+      let leftovers: Vec<_> = fs::read_dir(&folder)
+         .unwrap()
+         .filter_map(Result::ok)
+         .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
+         .collect();
+      assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
    }
 }

@@ -1,9 +1,19 @@
 #include "MSEffectIni.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <fstream>
 #include <sstream>
+#include <thread>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -27,7 +37,7 @@ bool MSEffectIni::load(const std::filesystem::path &path, std::string *errors) {
 
    if (!stream) {
       if (errors != nullptr) {
-         *errors = "could not open '" + path.string() + "'";
+         *errors = "could not open '" + path.u8string() + "'";
       }
 
       return false;
@@ -38,7 +48,7 @@ bool MSEffectIni::load(const std::filesystem::path &path, std::string *errors) {
 
    if (!parse(contents.str())) {
       if (errors != nullptr) {
-         *errors = "malformed line in '" + path.string() + "'";
+         *errors = "malformed line in '" + path.u8string() + "'";
       }
 
       return false;
@@ -48,27 +58,36 @@ bool MSEffectIni::load(const std::filesystem::path &path, std::string *errors) {
 }
 
 bool MSEffectIni::save(const std::filesystem::path &path, std::string *errors) const {
-   // Write beside the target and rename over it: a crash mid-write leaves the
-   // previous file intact instead of a truncated one.
+   // Write beside the target with a unique temp name and atomically replace it:
+   // concurrent writers never collide on a shared .tmp file, and a failure never
+   // deletes the existing file first.
+   static std::atomic<uint64_t> save_counter{0};
+   const uint64_t seq = save_counter.fetch_add(1, std::memory_order_relaxed);
+#ifdef _WIN32
+   const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+   const unsigned long pid = 0;
+#endif
    std::filesystem::path temporary = path;
-   temporary += ".tmp";
+   temporary += ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
 
    {
       std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
 
       if (!stream) {
          if (errors != nullptr) {
-            *errors = "could not write '" + temporary.string() + "'";
+            *errors = "could not write '" + temporary.u8string() + "'";
          }
 
          return false;
       }
 
       stream << text();
+      stream.flush();
 
       if (!stream) {
          if (errors != nullptr) {
-            *errors = "could not write '" + temporary.string() + "'";
+            *errors = "could not write '" + temporary.u8string() + "'";
          }
 
          stream.close();
@@ -78,23 +97,45 @@ bool MSEffectIni::save(const std::filesystem::path &path, std::string *errors) c
       }
    }
 
+#ifdef _WIN32
+   DWORD move_error = ERROR_SUCCESS;
+   bool replaced = false;
+   for (int attempt = 0; attempt < 6; ++attempt) {
+      if (MoveFileExW(temporary.c_str(), path.c_str(),
+                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE) {
+         replaced = true;
+         break;
+      }
+      move_error = GetLastError();
+      if (move_error != ERROR_SHARING_VIOLATION && move_error != ERROR_ACCESS_DENIED) {
+         break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+   }
+
+   if (!replaced) {
+      std::error_code ignored;
+      std::filesystem::remove(temporary, ignored);
+      if (errors != nullptr) {
+         *errors = "could not replace '" + path.u8string() + "': Win32 error "
+            + std::to_string(move_error);
+      }
+      return false;
+   }
+#else
    std::error_code code;
    std::filesystem::rename(temporary, path, code);
 
    if (code) {
-      // Some implementations refuse to rename over an existing file.
-      std::filesystem::remove(path, code);
-      code.clear();
-      std::filesystem::rename(temporary, path, code);
-   }
-
-   if (code) {
+      std::error_code ignored;
+      std::filesystem::remove(temporary, ignored);
       if (errors != nullptr) {
-         *errors = "could not replace '" + path.string() + "': " + code.message();
+         *errors = "could not replace '" + path.u8string() + "': " + code.message();
       }
 
       return false;
    }
+#endif
 
    return true;
 }

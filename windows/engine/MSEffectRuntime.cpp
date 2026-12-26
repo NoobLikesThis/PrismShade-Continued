@@ -918,11 +918,24 @@ struct MSEffectRuntime::Impl {
    bool cur_cs_bound = false;
    uint32_t color_source_samples = 1;
    std::atomic<bool> compile_active{false};
+   std::atomic<bool> compile_cancelled{false};
    std::atomic<bool> reload_requested{false};
    std::atomic<uint32_t> compile_total{0};
    std::atomic<uint32_t> compile_done{0};
    uint32_t loaded_width = 0;
    uint32_t loaded_height = 0;
+
+   // Deferred texture uploads for mipmapped / 3D source textures created on the
+   // background compile worker: flushed once on the render thread so
+   // load_effects() never calls ID3D11DeviceContext methods off-thread.
+   struct PendingTextureUpload {
+      ComPtr<ID3D11Resource> resource;
+      ComPtr<ID3D11ShaderResourceView> mip_srv;
+      std::vector<uint8_t> pixels;
+      UINT row_pitch = 0;
+      UINT slice_pitch = 0;
+   };
+   std::vector<PendingTextureUpload> pending_uploads;
 
    MSEffectIni preset;
    fs::path preset_path;
@@ -1172,7 +1185,8 @@ struct MSEffectRuntime::Impl {
    ComPtr<ID3D11SamplerState> create_sampler(const reshadefx::sampler &info, std::string &out_errors);
    TexturePtr create_texture(const reshadefx::texture &info, std::string &out_errors,
                              const std::vector<fs::path> &texture_search_paths,
-                             const std::unordered_map<std::string, fs::path> &texture_file_index);
+                             const std::unordered_map<std::string, fs::path> &texture_file_index,
+                             std::vector<PendingTextureUpload> &deferred_uploads);
    fs::path find_texture_file(const std::string &name,
                               const std::vector<fs::path> &texture_search_paths,
                               const std::unordered_map<std::string, fs::path> &texture_file_index) const;
@@ -1279,9 +1293,11 @@ bool MSEffectRuntime::Impl::initialize(ID3D11Device *new_device, ID3D11DeviceCon
 }
 
 void MSEffectRuntime::Impl::shutdown() {
+   compile_cancelled.store(true, std::memory_order_release);
    std::lock_guard<std::recursive_mutex> lock(mutex);
    generation++;
    effects.clear();
+   pending_uploads.clear();
    technique_order.clear();
    effects_loaded = false;
    active_semantic_mask.store(0u, std::memory_order_release);
@@ -1714,7 +1730,7 @@ bool MSEffectRuntime::Impl::load_settings_ini(const fs::path &path, std::string 
    MSEffectRuntimeSettings loaded;
 
    auto resolve = [&base](const std::string &text) -> fs::path {
-      fs::path value = text;
+      fs::path value = fs::u8path(text);
 
       while (!value.empty() && (value.filename() == "**" || value.filename() == "*")) {
          value = value.parent_path();
@@ -1807,6 +1823,7 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
       ~CompileProgressGuard() { active->store(false, std::memory_order_release); }
    };
    compile_active.store(true, std::memory_order_release);
+   compile_cancelled.store(false, std::memory_order_release);
    reload_requested.store(false, std::memory_order_release);
    compile_total.store(0, std::memory_order_relaxed);
    compile_done.store(0, std::memory_order_relaxed);
@@ -1858,11 +1875,12 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
 
       for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, code), end;
            it != end && !code; it.increment(code)) {
-         if (!it->is_regular_file(code)) {
+         std::error_code entry_code;
+         if (!it->is_regular_file(entry_code) || entry_code) {
             continue;
          }
 
-         if (lower(it->path().extension().string()) == ".fx") {
+         if (lower(it->path().extension().u8string()) == ".fx") {
             files.push_back(it->path());
          }
       }
@@ -1874,14 +1892,15 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
    std::vector<std::string> uniqueNames;
 
    for (const fs::path &file : files) {
-      std::string key = lower(file.filename().string());
+      std::string filename_u8 = file.filename().u8string();
+      std::string key = lower(filename_u8);
 
       if (!seen.insert(key).second) {
          continue;
       }
 
       uniqueFiles.push_back(file);
-      uniqueNames.push_back(file.filename().string());
+      uniqueNames.push_back(std::move(filename_u8));
    }
 
    // Fast startup: compile only the effect files the active preset names. The
@@ -1927,10 +1946,11 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
       }
       for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, code), end;
            it != end && !code; it.increment(code)) {
-         if (!it->is_regular_file(code)) {
+         std::error_code entry_code;
+         if (!it->is_regular_file(entry_code) || entry_code) {
             continue;
          }
-         const std::string ext = lower(it->path().extension().string());
+         const std::string ext = lower(it->path().extension().u8string());
          if (ext == ".fxh" || ext == ".h") {
             include_roots.push_back(it->path().parent_path());
          }
@@ -1959,6 +1979,9 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
       for (unsigned worker = 0; worker < workerCount; ++worker) {
          workers.emplace_back([&]() {
             for (;;) {
+               if (compile_cancelled.load(std::memory_order_acquire)) {
+                  return;
+               }
                const size_t index = nextIndex.fetch_add(1);
                if (index >= uniqueFiles.size()) {
                   return;
@@ -2013,10 +2036,17 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
       }
    }
 
+   if (compile_cancelled.load(std::memory_order_acquire)) {
+      if (out_errors != nullptr) {
+         *out_errors = "effect compilation was cancelled";
+      }
+      return false;
+   }
+
    // ReShade keeps one resource per texture unique name across every effect
-   // file, merging render-target/storage usage. Build that pool once here so a
-   // scratch texture written by one effect is the same render target the next
-   // effect samples.
+   // file, merging render-target/storage usage and mip levels. Build that pool
+   // once here so a scratch texture written by one effect is the same render
+   // target the next effect samples.
    std::vector<std::pair<std::string, reshadefx::texture>> texture_specs;
    std::map<std::string, size_t> texture_spec_index;
    bool any_source_texture = false;
@@ -2039,6 +2069,7 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
             reshadefx::texture &merged = texture_specs[found->second].second;
             merged.render_target = merged.render_target || info.render_target;
             merged.storage_access = merged.storage_access || info.storage_access;
+            merged.levels = std::max(merged.levels, info.levels);
          }
       }
    }
@@ -2054,21 +2085,29 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
          }
          for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, code), end;
               it != end && !code; it.increment(code)) {
-            if (!it->is_regular_file(code)) {
+            std::error_code entry_code;
+            if (!it->is_regular_file(entry_code) || entry_code) {
                continue;
             }
-            texture_file_index.emplace(lower(it->path().filename().string()), it->path());
+            texture_file_index.emplace(lower(it->path().filename().u8string()), it->path());
          }
       }
    }
 
    std::map<std::string, TexturePtr> texture_pool;
+   std::vector<PendingTextureUpload> local_pending_uploads;
    std::string texture_pool_errors;
 
    for (const std::pair<std::string, reshadefx::texture> &entry : texture_specs) {
+      if (compile_cancelled.load(std::memory_order_acquire)) {
+         if (out_errors != nullptr) {
+            *out_errors = "effect compilation was cancelled";
+         }
+         return false;
+      }
       TexturePtr texture = create_texture(entry.second, texture_pool_errors,
                                           compile_settings.texture_search_paths,
-                                          texture_file_index);
+                                          texture_file_index, local_pending_uploads);
 
       if (texture != nullptr) {
          texture_pool.emplace(entry.first, texture);
@@ -2116,7 +2155,7 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
    {
       std::lock_guard<std::recursive_mutex> lock(mutex);
 
-      if (generation != load_generation) {
+      if (generation != load_generation || compile_cancelled.load(std::memory_order_acquire)) {
          if (out_errors != nullptr) {
             *out_errors = "the engine shut down while the effects were loading";
          }
@@ -2125,6 +2164,7 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
       }
 
       effects = std::move(built);
+      pending_uploads = std::move(local_pending_uploads);
       loaded_width = compile_width;
       loaded_height = compile_height;
       any_stencil_pass = false;
@@ -2369,6 +2409,21 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
 
    if (!ensure_frame_targets(color, depth)) {
       return;
+   }
+
+   // Flush source texture uploads queued by background load_effects() on the
+   // render thread where ID3D11DeviceContext access is strictly single-threaded.
+   if (!pending_uploads.empty()) {
+      for (PendingTextureUpload &upload : pending_uploads) {
+         if (upload.resource != nullptr && !upload.pixels.empty()) {
+            context->UpdateSubresource(upload.resource.Get(), 0, nullptr, upload.pixels.data(),
+                                       upload.row_pitch, upload.slice_pitch);
+            if (upload.mip_srv != nullptr) {
+               context->GenerateMips(upload.mip_srv.Get());
+            }
+         }
+      }
+      pending_uploads.clear();
    }
 
    // Bind the host's camera motion vectors for the MOTION semantic. A null
@@ -2819,7 +2874,7 @@ fs::path MSEffectRuntime::Impl::find_texture_file(
    std::string normalized = name;
    std::replace(normalized.begin(), normalized.end(), '\\', '/');
 
-   fs::path relative(normalized);
+   fs::path relative = fs::u8path(normalized);
    std::error_code code;
 
    for (const fs::path &root : texture_search_paths) {
@@ -2830,7 +2885,7 @@ fs::path MSEffectRuntime::Impl::find_texture_file(
       }
    }
 
-   const std::string key = lower(relative.filename().string());
+   const std::string key = lower(relative.filename().u8string());
    auto indexed = texture_file_index.find(key);
    if (indexed != texture_file_index.end()) {
       return indexed->second;
@@ -2842,7 +2897,8 @@ fs::path MSEffectRuntime::Impl::find_texture_file(
 MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
    const reshadefx::texture &info, std::string &out_errors,
    const std::vector<fs::path> &texture_search_paths,
-   const std::unordered_map<std::string, fs::path> &texture_file_index) {
+   const std::unordered_map<std::string, fs::path> &texture_file_index,
+   std::vector<PendingTextureUpload> &deferred_uploads) {
    TexturePtr texture = std::make_shared<Texture>();
 
    texture->unique_name = info.unique_name;
@@ -2922,6 +2978,10 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
       && (info.type != reshadefx::texture_type::texture_3d || texture->depth <= 1);
    const bool upload_source = has_source && one_subresource;
 
+   bool needs_deferred_upload = false;
+   UINT deferred_row_pitch = 0;
+   UINT deferred_slice_pitch = 0;
+
    if (info.type == reshadefx::texture_type::texture_1d && !texture->render_target) {
       D3D11_TEXTURE1D_DESC desc = {};
       desc.Width = texture->width;
@@ -2946,9 +3006,10 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
          return nullptr;
       }
 
-      if (has_source && !one_subresource && context != nullptr) {
-         context->UpdateSubresource(resource.Get(), 0, nullptr, pixels.data(),
-                                    texture->width * 4, 0);
+      if (has_source && !one_subresource) {
+         needs_deferred_upload = true;
+         deferred_row_pitch = texture->width * 4;
+         deferred_slice_pitch = 0;
       }
 
       texture->resource = resource;
@@ -2980,9 +3041,10 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
          return nullptr;
       }
 
-      if (has_source && !one_subresource && context != nullptr) {
-         context->UpdateSubresource(resource.Get(), 0, nullptr, pixels.data(),
-                                    texture->width * 4, texture->width * texture->height * 4);
+      if (has_source && !one_subresource) {
+         needs_deferred_upload = true;
+         deferred_row_pitch = texture->width * 4;
+         deferred_slice_pitch = texture->width * texture->height * 4;
       }
 
       texture->resource = resource;
@@ -3013,9 +3075,10 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
          return nullptr;
       }
 
-      if (has_source && !one_subresource && context != nullptr) {
-         context->UpdateSubresource(resource.Get(), 0, nullptr, pixels.data(),
-                                    texture->width * 4, 0);
+      if (has_source && !one_subresource) {
+         needs_deferred_upload = true;
+         deferred_row_pitch = texture->width * 4;
+         deferred_slice_pitch = 0;
       }
 
       texture->resource = resource;
@@ -3045,6 +3108,18 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
       out_errors += "could not create a view for texture '" + info.unique_name + "'\n";
 
       return nullptr;
+   }
+
+   if (needs_deferred_upload) {
+      PendingTextureUpload upload;
+      upload.resource = texture->resource;
+      if (texture->mip_autogen) {
+         upload.mip_srv = texture->srv;
+      }
+      upload.pixels = std::move(pixels);
+      upload.row_pitch = deferred_row_pitch;
+      upload.slice_pitch = deferred_slice_pitch;
+      deferred_uploads.push_back(std::move(upload));
    }
 
    texture->srv_srgb = texture->srv;
@@ -3707,96 +3782,93 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
          depth_copy.Reset();
          depth_srv.Reset();
          depth_direct = false;
-         return true;
-      }
-
-      // The overlay's depth attachment is already a viewable R32_TYPELESS /
-      // D32_FLOAT surface. Bind an SRV on it directly, the way ReShade's DEPTH
-      // binding samples outputDepthSrv_ directly, instead of copying it every
-      // frame into a second texture.
-      const bool can_direct = depth_desc.Format == DXGI_FORMAT_R32_TYPELESS
-         || depth_desc.Format == DXGI_FORMAT_D32_FLOAT;
-      if (can_direct) {
-         if (!depth_direct || depth_srv == nullptr) {
-            depth_copy.Reset();
-            D3D11_SHADER_RESOURCE_VIEW_DESC direct = {};
-            direct.Format = DXGI_FORMAT_R32_FLOAT;
-            direct.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-            direct.Texture2D.MostDetailedMip = 0;
-            direct.Texture2D.MipLevels = 1;
-            ComPtr<ID3D11ShaderResourceView> view;
-            if (SUCCEEDED(device->CreateShaderResourceView(depth, &direct, view.GetAddressOf()))
-                && view != nullptr) {
-               depth_srv = view;
-               depth_direct = true;
-            } else {
-               depth_srv.Reset();
-               depth_direct = false;
-            }
-         }
       } else {
-         depth_direct = false;
-      }
-
-      if (!depth_direct) {
-      bool copy_matches = depth_copy != nullptr && depth_srv != nullptr && depth_copy_width == depth_desc.Width
-         && depth_copy_height == depth_desc.Height && depth_copy_format == depth_desc.Format;
-
-      if (!copy_matches) {
-         depth_copy.Reset();
-         depth_srv.Reset();
-
-         if (depth_desc.SampleDesc.Count == 1) {
-            D3D11_TEXTURE2D_DESC copy_desc = depth_desc;
-            copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            copy_desc.Usage = D3D11_USAGE_DEFAULT;
-            copy_desc.CPUAccessFlags = 0;
-            copy_desc.MiscFlags = 0;
-            copy_desc.MipLevels = 1;
-            copy_desc.ArraySize = 1;
-
-            // A depth SRV needs a typeless resource for the R24/R32 view, and
-            // many games create their depth buffer in the typed format. The
-            // copy is typeless so the view exists, and copying between the
-            // typed source and typeless destination is the format-compatible
-            // case Direct3D allows.
-            switch (depth_desc.Format) {
-               case DXGI_FORMAT_D32_FLOAT:
-                  copy_desc.Format = DXGI_FORMAT_R32_TYPELESS;
-                  break;
-               case DXGI_FORMAT_D24_UNORM_S8_UINT:
-                  copy_desc.Format = DXGI_FORMAT_R24G8_TYPELESS;
-                  break;
-               case DXGI_FORMAT_D16_UNORM:
-                  copy_desc.Format = DXGI_FORMAT_R16_TYPELESS;
-                  break;
-               case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-                  copy_desc.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
-                  break;
-               default:
-                  copy_desc.Format = depth_desc.Format;
-                  break;
+         // The overlay's depth attachment is already a viewable R32_TYPELESS /
+         // D32_FLOAT surface. Bind an SRV on it directly, the way ReShade's DEPTH
+         // binding samples outputDepthSrv_ directly, instead of copying it every
+         // frame into a second texture.
+         const bool can_direct = depth_desc.Format == DXGI_FORMAT_R32_TYPELESS
+            || depth_desc.Format == DXGI_FORMAT_D32_FLOAT;
+         if (can_direct) {
+            if (!depth_direct || depth_srv == nullptr) {
+               depth_copy.Reset();
+               D3D11_SHADER_RESOURCE_VIEW_DESC direct = {};
+               direct.Format = DXGI_FORMAT_R32_FLOAT;
+               direct.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+               direct.Texture2D.MostDetailedMip = 0;
+               direct.Texture2D.MipLevels = 1;
+               ComPtr<ID3D11ShaderResourceView> view;
+               if (SUCCEEDED(device->CreateShaderResourceView(depth, &direct, view.GetAddressOf()))
+                   && view != nullptr) {
+                  depth_srv = view;
+                  depth_direct = true;
+               } else {
+                  depth_srv.Reset();
+                  depth_direct = false;
+               }
             }
+         } else {
+            depth_direct = false;
+         }
 
-            ComPtr<ID3D11Texture2D> copy;
+         if (!depth_direct) {
+            bool copy_matches = depth_copy != nullptr && depth_srv != nullptr && depth_copy_width == depth_desc.Width
+               && depth_copy_height == depth_desc.Height && depth_copy_format == depth_desc.Format;
 
-            if (SUCCEEDED(device->CreateTexture2D(&copy_desc, nullptr, copy.ReleaseAndGetAddressOf()))) {
-               D3D11_SHADER_RESOURCE_VIEW_DESC srv = {};
-               srv.Format = depth_srv_format(depth_desc.Format);
-               srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-               srv.Texture2D.MostDetailedMip = 0;
-               srv.Texture2D.MipLevels = 1;
+            if (!copy_matches) {
+               depth_copy.Reset();
+               depth_srv.Reset();
 
-               if (SUCCEEDED(device->CreateShaderResourceView(copy.Get(), &srv,
-                                                               depth_srv.ReleaseAndGetAddressOf()))) {
-                  depth_copy = copy;
-                  depth_copy_width = depth_desc.Width;
-                  depth_copy_height = depth_desc.Height;
-                  depth_copy_format = depth_desc.Format;
+               D3D11_TEXTURE2D_DESC copy_desc = depth_desc;
+               copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+               copy_desc.Usage = D3D11_USAGE_DEFAULT;
+               copy_desc.CPUAccessFlags = 0;
+               copy_desc.MiscFlags = 0;
+               copy_desc.MipLevels = 1;
+               copy_desc.ArraySize = 1;
+
+               // A depth SRV needs a typeless resource for the R24/R32 view, and
+               // many games create their depth buffer in the typed format. The
+               // copy is typeless so the view exists, and copying between the
+               // typed source and typeless destination is the format-compatible
+               // case Direct3D allows.
+               switch (depth_desc.Format) {
+                  case DXGI_FORMAT_D32_FLOAT:
+                     copy_desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                     break;
+                  case DXGI_FORMAT_D24_UNORM_S8_UINT:
+                     copy_desc.Format = DXGI_FORMAT_R24G8_TYPELESS;
+                     break;
+                  case DXGI_FORMAT_D16_UNORM:
+                     copy_desc.Format = DXGI_FORMAT_R16_TYPELESS;
+                     break;
+                  case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+                     copy_desc.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+                     break;
+                  default:
+                     copy_desc.Format = depth_desc.Format;
+                     break;
+               }
+
+               ComPtr<ID3D11Texture2D> copy;
+
+               if (SUCCEEDED(device->CreateTexture2D(&copy_desc, nullptr, copy.ReleaseAndGetAddressOf()))) {
+                  D3D11_SHADER_RESOURCE_VIEW_DESC srv = {};
+                  srv.Format = depth_srv_format(depth_desc.Format);
+                  srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                  srv.Texture2D.MostDetailedMip = 0;
+                  srv.Texture2D.MipLevels = 1;
+
+                  if (SUCCEEDED(device->CreateShaderResourceView(copy.Get(), &srv,
+                                                                  depth_srv.ReleaseAndGetAddressOf()))) {
+                     depth_copy = copy;
+                     depth_copy_width = depth_desc.Width;
+                     depth_copy_height = depth_desc.Height;
+                     depth_copy_format = depth_desc.Format;
+                  }
                }
             }
          }
-      }
       }
    }
 
@@ -4207,7 +4279,9 @@ void MSEffectRuntime::Impl::draw_scene_colour(ID3D11PixelShader *pixel_shader,
    context->GSSetShader(nullptr, nullptr, 0);
    context->HSSetShader(nullptr, nullptr, 0);
    context->DSSetShader(nullptr, nullptr, 0);
-   context->CSSetShader(nullptr, nullptr, 0);
+   if (has_compute_pass) {
+      context->CSSetShader(nullptr, nullptr, 0);
+   }
    context->VSSetShader(scene_colour_vertex_shader.Get(), nullptr, 0);
    context->PSSetShader(pixel_shader, nullptr, 0);
    context->PSSetShaderResources(0, original_view != nullptr ? 2u : 1u, views);
@@ -4314,7 +4388,9 @@ void MSEffectRuntime::Impl::encode_depth(const DepthDecoding &decoding, EncodedD
    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
    context->VSSetShader(distance_vertex_shader.Get(), nullptr, 0);
    context->PSSetShader(distance_pixel_shader.Get(), nullptr, 0);
-   context->CSSetShader(nullptr, nullptr, 0);
+   if (has_compute_pass) {
+      context->CSSetShader(nullptr, nullptr, 0);
+   }
    context->GSSetShader(nullptr, nullptr, 0);
    context->HSSetShader(nullptr, nullptr, 0);
    context->DSSetShader(nullptr, nullptr, 0);
@@ -4899,7 +4975,25 @@ void MSEffectRuntime::Impl::write_defaults(Effect &effect) {
 }
 
 void MSEffectRuntime::Impl::write_uniform_default(Effect &effect, Uniform &uniform) {
-   if (!uniform.info.has_initializer_value || uniform.info.size == 0) {
+   if (uniform.info.size == 0) {
+      return;
+   }
+
+   if (!uniform.info.has_initializer_value) {
+      if (uniform.info.offset + uniform.info.size <= effect.uniform_data.size()) {
+         uint8_t *dst = effect.uniform_data.data() + uniform.info.offset;
+         bool any_nonzero = false;
+         for (size_t index = 0; index < uniform.info.size; ++index) {
+            if (dst[index] != 0) {
+               any_nonzero = true;
+               break;
+            }
+         }
+         if (any_nonzero) {
+            std::memset(dst, 0, uniform.info.size);
+            effect.constants_dirty = true;
+         }
+      }
       return;
    }
 
@@ -5075,7 +5169,21 @@ void MSEffectRuntime::Impl::update_specials(Effect &effect) {
                frame_date_values[3] = local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec;
                frame_date_valid = true;
             }
-            write_bytes(effect, uniform.info.offset, frame_date_values, sizeof(frame_date_values));
+            const size_t components = std::min<size_t>(4, uniform.info.size / sizeof(uint32_t));
+            if (components != 0) {
+               if (uniform.info.type.is_floating_point()) {
+                  float values[4] = {
+                     static_cast<float>(frame_date_values[0]),
+                     static_cast<float>(frame_date_values[1]),
+                     static_cast<float>(frame_date_values[2]),
+                     static_cast<float>(frame_date_values[3]),
+                  };
+                  write_bytes(effect, uniform.info.offset, values, components * sizeof(float));
+               } else {
+                  write_bytes(effect, uniform.info.offset, frame_date_values,
+                              components * sizeof(int));
+               }
+            }
             break;
          }
          case Special::timer:
@@ -5304,10 +5412,11 @@ void MSEffectRuntime::Impl::apply_preset() {
       return;
    }
 
-   // Effects start off: a preset's Techniques list is the only thing that turns
-   // them on. Enabling the whole library by default compiled and ran every pass
-   // on the first frame and took the client down.
+   // Effects start off and uniforms reset to their compiled defaults before
+   // applying the new preset, so switching presets never leaks overrides from
+   // the previous preset.
    for (Effect &effect : effects) {
+      write_defaults(effect);
       for (Technique &technique : effect.techniques) {
          technique.enabled = false;
       }
@@ -6049,6 +6158,10 @@ void MSEffectRuntime::reload() {
 
 bool MSEffectRuntime::take_reload_request() {
    return impl_->take_reload_request();
+}
+
+void MSEffectRuntime::cancel_load() {
+   impl_->compile_cancelled.store(true, std::memory_order_release);
 }
 
 bool MSEffectRuntime::effects_enabled() const {

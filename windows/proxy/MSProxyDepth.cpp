@@ -252,7 +252,8 @@ bool ensure_ms_copy(ID3D11Device *device, const D3D11_TEXTURE2D_DESC &source)
    copy.MipLevels = 1;
    if (gMsCopy != nullptr && gMsCopyDevice.Get() == device
       && gMsCopyDesc.Width == copy.Width && gMsCopyDesc.Height == copy.Height
-      && gMsCopyDesc.SampleDesc.Count == copy.SampleDesc.Count) {
+      && gMsCopyDesc.SampleDesc.Count == copy.SampleDesc.Count
+      && gMsCopyDesc.SampleDesc.Quality == copy.SampleDesc.Quality) {
       return true;
    }
    gMsCopyView.Reset();
@@ -337,11 +338,11 @@ bool run_resolve(ID3D11Device *device, ID3D11DeviceContext *context,
       release_resolve_views();
       release_input_views();
       gResolvePass = ResolvePass{};
-      gResolvePass.device = device;
       if (FAILED(device->CreateVertexShader(kResolveVsBytes, sizeof(kResolveVsBytes), nullptr,
              gResolvePass.vertex.GetAddressOf()))
           || FAILED(device->CreatePixelShader(kResolvePsBytes, sizeof(kResolvePsBytes), nullptr,
              gResolvePass.pixel.GetAddressOf()))) {
+         gResolvePass = ResolvePass{};
          return false;
       }
       D3D11_RASTERIZER_DESC raster{};
@@ -349,11 +350,14 @@ bool run_resolve(ID3D11Device *device, ID3D11DeviceContext *context,
       raster.CullMode = D3D11_CULL_NONE;
       raster.DepthClipEnable = TRUE;
       if (FAILED(device->CreateRasterizerState(&raster, gResolvePass.raster.GetAddressOf()))) {
+         gResolvePass = ResolvePass{};
          return false;
       }
       if (FAILED(device->CreateDeferredContext(0, gResolvePass.deferred.GetAddressOf()))) {
+         gResolvePass = ResolvePass{};
          return false;
       }
+      gResolvePass.device = device;
    }
    ID3D11ShaderResourceView *input = resolve_input(device, context, source);
    if (input == nullptr) return false;
@@ -463,7 +467,8 @@ bool account_descriptor(std::vector<std::uint8_t> &descriptor)
    auto *sd = reinterpret_cast<SECURITY_DESCRIPTOR *>(descriptor.data());
    auto *acl = reinterpret_cast<ACL *>(descriptor.data() + sizeof(SECURITY_DESCRIPTOR));
    sd->Revision = SECURITY_DESCRIPTOR_REVISION;
-   sd->Control = SE_SELF_RELATIVE | SE_DACL_PRESENT;
+   // Absolute format: sd->Dacl holds a pointer, not a relative offset.
+   sd->Control = SE_DACL_PRESENT;
    sd->Dacl = acl;
    acl->AclRevision = ACL_REVISION;
    acl->AclSize = static_cast<WORD>(aclBytes);

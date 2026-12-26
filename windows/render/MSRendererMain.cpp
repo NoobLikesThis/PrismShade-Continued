@@ -424,10 +424,26 @@ std::string read_take_text(const std::string &text, const char *key)
    const std::size_t open = text.find('"', colon);
    if (open == std::string::npos) return {};
 
-   const std::size_t close = text.find('"', open + 1);
-   if (close == std::string::npos) return {};
-
-   return text.substr(open + 1, close - open - 1);
+   std::string result;
+   for (std::size_t i = open + 1; i < text.size(); ++i) {
+      const char ch = text[i];
+      if (ch == '\\' && i + 1 < text.size()) {
+         const char esc = text[++i];
+         switch (esc) {
+            case '"': result.push_back('"'); break;
+            case '\\': result.push_back('\\'); break;
+            case '/': result.push_back('/'); break;
+            case 'n': result.push_back('\n'); break;
+            case 'r': result.push_back('\r'); break;
+            case 't': result.push_back('\t'); break;
+            default: result.push_back(esc); break;
+         }
+         continue;
+      }
+      if (ch == '"') return result;
+      result.push_back(ch);
+   }
+   return {};
 }
 
 // One number: quoted or bare, since the overlay writes it bare and a hand-edited
@@ -451,6 +467,7 @@ std::uint32_t read_take_number(const std::string &text, const char *key, std::ui
 
 struct Decoder {
    IMFSourceReader *reader = nullptr;
+   bool mediaFoundation = false;
    std::uint32_t width = 0;
    std::uint32_t height = 0;
    LONG stride = 0;
@@ -458,6 +475,28 @@ struct Decoder {
    std::int64_t timestamp = 0;
 
    ~Decoder() { close(); }
+
+   bool refresh_format()
+   {
+      if (reader == nullptr) return false;
+      IMFMediaType *current = nullptr;
+      if (FAILED(reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &current))
+          || current == nullptr) {
+         return false;
+      }
+      UINT32 frameWidth = 0;
+      UINT32 frameHeight = 0;
+      MFGetAttributeSize(current, MF_MT_FRAME_SIZE, &frameWidth, &frameHeight);
+      UINT32 frameStride = 0;
+      if (FAILED(current->GetUINT32(MF_MT_DEFAULT_STRIDE, &frameStride))) frameStride = frameWidth * 4;
+      current->Release();
+      if (frameWidth == 0 || frameHeight == 0) return false;
+      width = frameWidth;
+      height = frameHeight;
+      stride = static_cast<LONG>(frameStride);
+      frame.assign(static_cast<std::size_t>(frameWidth) * frameHeight * 4, 0);
+      return true;
+   }
 
    bool open(const std::filesystem::path &file, std::string &problem)
    {
@@ -467,6 +506,7 @@ struct Decoder {
          problem = "Media Foundation did not start";
          return false;
       }
+      mediaFoundation = true;
 
       // The decoder hands out NV12 on its own; the reader's own video processor is
       // what turns that into the RGB frames the encoder wants, and it has to be
@@ -502,25 +542,8 @@ struct Decoder {
          return false;
       }
 
-      IMFMediaType *current = nullptr;
-      if (FAILED(reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &current)) || current == nullptr) {
-         problem = "the decoder has no current format";
-         return false;
-      }
-      UINT32 frameWidth = 0;
-      UINT32 frameHeight = 0;
-      MFGetAttributeSize(current, MF_MT_FRAME_SIZE, &frameWidth, &frameHeight);
-      UINT32 frameStride = 0;
-      if (FAILED(current->GetUINT32(MF_MT_DEFAULT_STRIDE, &frameStride))) frameStride = frameWidth * 4;
-      current->Release();
-
-      width = frameWidth;
-      height = frameHeight;
-      stride = static_cast<LONG>(frameStride);
-      frame.assign(static_cast<std::size_t>(frameWidth) * frameHeight * 4, 0);
-
-      if (frameWidth == 0 || frameHeight == 0) {
-         problem = "the video reports an empty frame";
+      if (!refresh_format()) {
+         problem = "the decoder has no usable current format";
          return false;
       }
       return true;
@@ -529,49 +552,56 @@ struct Decoder {
    // 1 a frame, 0 the end, -1 a read that failed.
    int next()
    {
-      DWORD flags = 0;
-      LONGLONG sampleTime = 0;
-      IMFSample *sample = nullptr;
-      const HRESULT read = reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, nullptr, &flags, &sampleTime, &sample);
-      if (FAILED(read)) return -1;
-      if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) {
-         if (sample != nullptr) sample->Release();
-         return 0;
-      }
-      if (sample == nullptr) return -1;
-      if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0) {
-         sample->Release();
-         return 1;   // the next read carries the new format; the copy below stays safe
-      }
-      timestamp = static_cast<std::int64_t>(sampleTime);
-
-      IMFMediaBuffer *buffer = nullptr;
-      if (FAILED(sample->ConvertToContiguousBuffer(&buffer)) || buffer == nullptr) {
-         sample->Release();
-         return -1;
-      }
-
-      BYTE *data = nullptr;
-      DWORD length = 0;
-      int result = -1;
-      if (SUCCEEDED(buffer->Lock(&data, nullptr, &length))) {
-         const std::size_t rowBytes = static_cast<std::size_t>(width) * 4;
-         const LONG step = stride < 0 ? -stride : stride;
-
-         if (length >= rowBytes * height && step >= static_cast<LONG>(rowBytes)) {
-            for (std::uint32_t y = 0; y < height; ++y) {
-               const std::uint32_t sourceRow = stride < 0 ? height - 1 - y : y;
-               std::memcpy(frame.data() + static_cast<std::size_t>(y) * rowBytes,
-                  data + static_cast<std::size_t>(sourceRow) * step, rowBytes);
-            }
-            result = 1;
+      for (int attempt = 0; attempt < 8; ++attempt) {
+         DWORD flags = 0;
+         LONGLONG sampleTime = 0;
+         IMFSample *sample = nullptr;
+         const HRESULT read = reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, nullptr, &flags, &sampleTime, &sample);
+         if (FAILED(read)) return -1;
+         if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) {
+            if (sample != nullptr) sample->Release();
+            return 0;
          }
-         buffer->Unlock();
-      }
+         if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0) {
+            if (sample != nullptr) sample->Release();
+            if (!refresh_format()) return -1;
+            continue;
+         }
+         if (sample == nullptr) {
+            if ((flags & MF_SOURCE_READERF_STREAMTICK) != 0) continue;
+            return -1;
+         }
+         timestamp = static_cast<std::int64_t>(sampleTime);
 
-      buffer->Release();
-      sample->Release();
-      return result;
+         IMFMediaBuffer *buffer = nullptr;
+         if (FAILED(sample->ConvertToContiguousBuffer(&buffer)) || buffer == nullptr) {
+            sample->Release();
+            return -1;
+         }
+
+         BYTE *data = nullptr;
+         DWORD length = 0;
+         int result = -1;
+         if (SUCCEEDED(buffer->Lock(&data, nullptr, &length))) {
+            const std::size_t rowBytes = static_cast<std::size_t>(width) * 4;
+            const LONG step = stride < 0 ? -stride : stride;
+
+            if (length >= rowBytes * height && step >= static_cast<LONG>(rowBytes)) {
+               for (std::uint32_t y = 0; y < height; ++y) {
+                  const std::uint32_t sourceRow = stride < 0 ? height - 1 - y : y;
+                  std::memcpy(frame.data() + static_cast<std::size_t>(y) * rowBytes,
+                     data + static_cast<std::size_t>(sourceRow) * step, rowBytes);
+               }
+               result = 1;
+            }
+            buffer->Unlock();
+         }
+
+         buffer->Release();
+         sample->Release();
+         return result;
+      }
+      return -1;
    }
 
    void close()
@@ -579,6 +609,10 @@ struct Decoder {
       if (reader != nullptr) {
          reader->Release();
          reader = nullptr;
+      }
+      if (mediaFoundation) {
+         MFShutdown();
+         mediaFoundation = false;
       }
    }
 };
@@ -711,9 +745,10 @@ int wmain(int argc, wchar_t **argv)
       return 2;
    }
 
-   // Height asked for, or the take's own; width follows the source's aspect and
-   // stays even, because the encoder and the container both prefer it.
-   const std::uint32_t targetHeight = options.height != 0 ? options.height : decoder.height;
+   // Height asked for, or the take's own; both dimensions stay even because
+   // H.264 4:2:0 encoders reject odd widths or heights.
+   const std::uint32_t rawHeight = options.height != 0 ? options.height : decoder.height;
+   const std::uint32_t targetHeight = (rawHeight + 1u) & ~1u;
    const double aspect = static_cast<double>(decoder.width) / static_cast<double>(decoder.height);
    std::uint32_t targetWidth = static_cast<std::uint32_t>(aspect * targetHeight + 0.5);
    targetWidth += targetWidth & 1u;
@@ -975,8 +1010,7 @@ int wmain(int argc, wchar_t **argv)
    std::printf("done:   %llu frames, video %s, %.1f s\n", static_cast<unsigned long long>(frames),
       recorder.videoState().c_str(), seconds);
 
-   if (MFShutdown() == S_OK && comOwned) CoUninitialize();
-   else if (comOwned) CoUninitialize();
+   if (comOwned) CoUninitialize();
 
    return 0;
 }

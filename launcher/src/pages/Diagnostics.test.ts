@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { parseOverlayLine, parseOverlayLines, topError } from "./Diagnostics";
+import { parseInjectorLine, parseOverlayLine, parseOverlayLines, topError } from "./Diagnostics";
 
 describe("overlay crash diagnostics", () => {
    it("keeps the screenshot's execute fault together with its exception", () => {
@@ -37,5 +37,25 @@ describe("overlay crash diagnostics", () => {
 
    it("does not describe the manual launch placeholder as an attached PID", () => {
       expect(parseOverlayLine("START mode=manual target=0").text).toContain("waiting for the prepared Roblox session");
+   });
+});
+
+describe("injector exit code diagnostics", () => {
+   it("maps NTSTATUS overlay exit codes accurately", () => {
+      expect(parseInjectorLine("OVERLAY exited renderer=1234 exit-code=3221225477").text)
+         .toContain("access violation (0xC0000005)");
+      expect(parseInjectorLine("OVERLAY exited renderer=1234 exit-code=3221225501").text)
+         .toContain("illegal instruction (0xC000001D)");
+      expect(parseInjectorLine("OVERLAY exited renderer=1234 exit-code=3221225622").text)
+         .toContain("privileged instruction (0xC0000096)");
+      expect(parseInjectorLine("OVERLAY exited renderer=1234 exit-code=3221225725").text)
+         .toContain("stack overflow (0xC00000FD)");
+      // 3221225688 is 0xC00000D8 (not illegal/privileged instruction)
+      expect(parseInjectorLine("OVERLAY exited renderer=1234 exit-code=3221225688").text)
+         .toBe("Overlay (PID 1234) exited with code 0xC00000D8");
+      expect(parseInjectorLine("OVERLAY exited renderer=1234 exit-code=0")).toMatchObject({
+         text: "Overlay exited cleanly (PID 1234)",
+         kind: "plain",
+      });
    });
 });

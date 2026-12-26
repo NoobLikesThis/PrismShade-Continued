@@ -151,6 +151,9 @@ public:
    // until the new load commits.
    void reload();
    bool take_reload_request();
+   // Cooperatively cancels an in-flight load_effects() compile so shutdown can
+   // join the background loader cleanly without hanging or detaching.
+   void cancel_load();
 
    bool effects_enabled() const;
    void set_effects_enabled(bool enabled);

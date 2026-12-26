@@ -70,7 +70,7 @@
 
     let enabled = false;
     let paused = false;
-    let focused = true;
+    let focused = document.hasFocus();
     let quality = 'high';
     let raf = 0;
     let lastTs = 0;
@@ -170,7 +170,7 @@
 
     function step(now) {
       raf = 0;
-      if (!enabled || paused || document.hidden) return;
+      if (!enabled || paused || !focused || document.hidden) return;
       raf = requestAnimationFrame(step);
 
       const minGap = minFrameIntervalMs();
@@ -286,7 +286,7 @@
     }
 
     function syncLoop() {
-      const shouldRun = enabled && !paused && !document.hidden;
+      const shouldRun = enabled && !paused && focused && !document.hidden;
       canvas.hidden = !shouldRun;
       if (shouldRun && !raf) {
         resize();
@@ -302,25 +302,36 @@
       }
     }
 
+    function onBlur() {
+      focused = false;
+      onPointerLeave();
+      syncLoop();
+    }
+
+    function onFocus() {
+      focused = true;
+      syncLoop();
+    }
+
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     window.addEventListener('pointerleave', onPointerLeave, { passive: true });
-    window.addEventListener('blur', onPointerLeave, { passive: true });
-    window.addEventListener('focus', () => { focused = true; syncLoop(); }, { passive: true });
+    window.addEventListener('blur', onBlur, { passive: true });
+    window.addEventListener('focus', onFocus, { passive: true });
 
     let scanQueued = 0;
     let resizeQueued = 0;
     function scheduleScan() {
-      if (scanQueued || !enabled || paused || document.hidden) return;
+      if (scanQueued || !enabled || paused || !focused || document.hidden) return;
       scanQueued = requestAnimationFrame(() => {
         scanQueued = 0;
-        if (enabled && !paused && !document.hidden) scanMasks();
+        if (enabled && !paused && focused && !document.hidden) scanMasks();
       });
     }
     function scheduleResize() {
-      if (!enabled || paused || resizeQueued || document.hidden) return;
+      if (!enabled || paused || !focused || resizeQueued || document.hidden) return;
       resizeQueued = requestAnimationFrame(() => {
         resizeQueued = 0;
-        if (!enabled || paused || document.hidden) return;
+        if (!enabled || paused || !focused || document.hidden) return;
         resize();
       });
     }
@@ -350,7 +361,32 @@
         }
       },
       rescan() {
-        if (enabled && !paused) scanMasks();
+        if (enabled && !paused && focused && !document.hidden) scanMasks();
+      },
+      destroy() {
+        enabled = false;
+        if (raf) {
+          cancelAnimationFrame(raf);
+          raf = 0;
+        }
+        if (scanQueued) {
+          cancelAnimationFrame(scanQueued);
+          scanQueued = 0;
+        }
+        if (resizeQueued) {
+          cancelAnimationFrame(resizeQueued);
+          resizeQueued = 0;
+        }
+        structureObserver.disconnect();
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerleave', onPointerLeave);
+        window.removeEventListener('blur', onBlur);
+        window.removeEventListener('focus', onFocus);
+        window.removeEventListener('resize', scheduleResize);
+        window.removeEventListener('scroll', scheduleScan, true);
+        document.removeEventListener('visibilitychange', syncLoop);
+        masks = [];
+        ctx.clearRect(0, 0, width, height);
       },
     };
   };

@@ -222,6 +222,39 @@ void apply_key(std::string_view key, std::string_view value, Prefs &prefs)
       parse_flag(value, prefs.raytracing_enabled);
    } else if (key == "raytracing_world_cache") {
       parse_flag(value, prefs.raytracing_world_cache);
+   } else if (key == "weather_enabled") {
+      parse_flag(value, prefs.weather_enabled);
+   } else if (key == "weather_preset") {
+      if (parse_int(value, integer)) prefs.weather_preset = std::clamp(integer, 0, 8);
+   } else if (key == "skybox_mode") {
+      if (parse_int(value, integer)) prefs.skybox_mode = std::clamp(integer, 0, 7);
+   } else if (key == "weather_intensity") {
+      if (parse_float(value, number)) prefs.weather_intensity = std::clamp(number, 0.0f, 1.0f);
+   } else if (key == "weather_wind") {
+      if (parse_float(value, number)) prefs.weather_wind = std::clamp(number, 0.0f, 1.0f);
+   } else if (key == "weather_particle_size") {
+      if (parse_float(value, number)) prefs.weather_particle_size = std::clamp(number, 0.0f, 1.0f);
+   } else if (key == "weather_surface_effect") {
+      if (parse_float(value, number)) prefs.weather_surface_effect = std::clamp(number, 0.0f, 1.0f);
+   } else if (key == "weather_fog_density") {
+      if (parse_float(value, number)) prefs.weather_fog_density = std::clamp(number, 0.0f, 1.0f);
+   } else if (key == "weather_sun_bloom") {
+      if (parse_float(value, number)) prefs.weather_sun_bloom = std::clamp(number, 0.0f, 1.0f);
+   } else if (key == "weather_sun_elevation") {
+      if (parse_float(value, number)) prefs.weather_sun_elevation = std::clamp(number, 0.02f, 0.96f);
+   } else if (key == "weather_sun_azimuth") {
+      if (parse_float(value, number)) prefs.weather_sun_azimuth = std::clamp(number, 0.0f, 1.0f);
+   } else if (key == "weather_sky_exposure") {
+      if (parse_float(value, number)) prefs.weather_sky_exposure = std::clamp(number, 0.25f, 2.5f);
+   } else if (key == "weather_distance") {
+      if (parse_float(value, number)) {
+         if (number <= 1.0f) number = 75.0f + std::clamp(number, 0.0f, 1.0f) * 1925.0f;
+         prefs.weather_distance = std::clamp(number, 75.0f, 2000.0f);
+      }
+   } else if (key == "weather_use_raytracing") {
+      parse_flag(value, prefs.weather_use_raytracing);
+   } else if (key == "weather_custom_skybox") {
+      prefs.weather_custom_skybox = std::string(value);
    } else if (key == "dlaa_enabled") {
       bool legacy_dlaa = false;
       if (parse_flag(value, legacy_dlaa) && legacy_dlaa && prefs.upscale_mode == 0) {
@@ -364,6 +397,43 @@ std::string serialize_prefs(const Prefs &prefs)
    text += prefs.raytracing_enabled ? "1" : "0";
    text += "\nraytracing_world_cache=";
    text += prefs.raytracing_world_cache ? "1" : "0";
+   text += "\nweather_enabled=";
+   text += prefs.weather_enabled ? "1" : "0";
+   text += "\nweather_preset=";
+   text += std::to_string(std::clamp(prefs.weather_preset, 0, 8));
+   text += "\nskybox_mode=";
+   text += std::to_string(std::clamp(prefs.skybox_mode, 0, 7));
+   auto fmt_f = [](float v) {
+      char b[32]{};
+      std::snprintf(b, sizeof(b), "%.3f", v);
+      return std::string(b);
+   };
+   text += "\nweather_intensity=";
+   text += fmt_f(prefs.weather_intensity);
+   text += "\nweather_wind=";
+   text += fmt_f(prefs.weather_wind);
+   text += "\nweather_particle_size=";
+   text += fmt_f(prefs.weather_particle_size);
+   text += "\nweather_surface_effect=";
+   text += fmt_f(prefs.weather_surface_effect);
+   text += "\nweather_fog_density=";
+   text += fmt_f(prefs.weather_fog_density);
+   text += "\nweather_sun_bloom=";
+   text += fmt_f(prefs.weather_sun_bloom);
+   text += "\nweather_sun_elevation=";
+   text += fmt_f(prefs.weather_sun_elevation);
+   text += "\nweather_sun_azimuth=";
+   text += fmt_f(prefs.weather_sun_azimuth);
+   text += "\nweather_sky_exposure=";
+   text += fmt_f(prefs.weather_sky_exposure);
+   text += "\nweather_distance=";
+   text += fmt_f(prefs.weather_distance);
+   text += "\nweather_use_raytracing=";
+   text += prefs.weather_use_raytracing ? "1" : "0";
+   if (!prefs.weather_custom_skybox.empty()) {
+      text += "\nweather_custom_skybox=";
+      text += prefs.weather_custom_skybox;
+   }
    text += "\n";
 
    bool any_shortcut = std::any_of(std::begin(prefs.key_chosen), std::end(prefs.key_chosen), [](bool chosen) {
@@ -549,7 +619,22 @@ bool same_prefs(const Prefs &left, const Prefs &right)
       && left.framegen_under_ui == right.framegen_under_ui
       && left.upscale_mode == right.upscale_mode
       && left.raytracing_enabled == right.raytracing_enabled
-      && left.raytracing_world_cache == right.raytracing_world_cache;
+      && left.raytracing_world_cache == right.raytracing_world_cache
+      && left.weather_enabled == right.weather_enabled
+      && left.weather_preset == right.weather_preset
+      && left.skybox_mode == right.skybox_mode
+      && left.weather_intensity == right.weather_intensity
+      && left.weather_wind == right.weather_wind
+      && left.weather_particle_size == right.weather_particle_size
+      && left.weather_surface_effect == right.weather_surface_effect
+      && left.weather_fog_density == right.weather_fog_density
+      && left.weather_sun_bloom == right.weather_sun_bloom
+      && left.weather_sun_elevation == right.weather_sun_elevation
+      && left.weather_sun_azimuth == right.weather_sun_azimuth
+      && left.weather_sky_exposure == right.weather_sky_exposure
+      && left.weather_distance == right.weather_distance
+      && left.weather_use_raytracing == right.weather_use_raytracing
+      && left.weather_custom_skybox == right.weather_custom_skybox;
    bool same_shortcuts = true;
 
    for (std::size_t index = 0; index < kKeyActionCount; index++) {

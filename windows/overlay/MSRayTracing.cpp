@@ -1345,6 +1345,9 @@ bool RayTracingRenderer::ensure_refl_resources(std::string *reason)
    historyReflState_[0] = D3D12_RESOURCE_STATE_COMMON;
    historyReflState_[1] = D3D12_RESOURCE_STATE_COMMON;
    reflSized_ = true;
+   // Newly allocated history buffers contain uninitialized VRAM: force a
+   // temporal reset on the next denoise pass so garbage is never blended in.
+   firstFrame_ = true;
    return true;
 }
 
@@ -1367,6 +1370,7 @@ bool RayTracingRenderer::ensure_gi_resources(std::string *reason)
    historyGiAoState_[0] = D3D12_RESOURCE_STATE_COMMON;
    historyGiAoState_[1] = D3D12_RESOURCE_STATE_COMMON;
    giSized_ = true;
+   firstFrame_ = true;
    return true;
 }
 
@@ -1590,7 +1594,6 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
    std::string sizeError;
    if (!ensure_size(params.width, params.height, &sizeError)) {
       status_ = sizeError;
-      available_ = false;
       return false;
    }
    const std::uint32_t effectiveLayerMask = params.raytraceLayerMask != 0u

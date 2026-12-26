@@ -337,16 +337,24 @@ std::vector<std::filesystem::path> preset_files(const std::filesystem::path &dir
    std::error_code error;
 
    for (const auto &entry : std::filesystem::directory_iterator(directory, error)) {
-      bool is_preset = entry.is_regular_file(error) && entry.path().extension() == ".ini";
+      std::error_code entry_error;
+      if (!entry.is_regular_file(entry_error) || entry_error) {
+         continue;
+      }
 
-      if (is_preset) {
+      std::string ext = entry.path().extension().u8string();
+      for (char &character : ext) {
+         character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+      }
+
+      if (ext == ".ini") {
          files.push_back(entry.path());
       }
    }
 
    std::sort(files.begin(), files.end(), [](const std::filesystem::path &left, const std::filesystem::path &right) {
-      std::string left_name = left.filename().string();
-      std::string right_name = right.filename().string();
+      std::string left_name = left.filename().u8string();
+      std::string right_name = right.filename().u8string();
 
       for (char &character : left_name) {
          character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));

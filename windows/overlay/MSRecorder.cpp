@@ -292,10 +292,15 @@ bool Recorder::start(const std::filesystem::path &folder, std::uint32_t colourWi
       return false;
    }
 
+   // H.264 4:2:0 encoders reject odd frame dimensions (e.g., 1919x1080 windowed).
+   // Round down to even (at least 2) so recording succeeds on any window size.
+   const std::uint32_t videoWidth = std::max(2u, colourWidth & ~1u);
+   const std::uint32_t videoHeight = std::max(2u, colourHeight & ~1u);
+
    // Full-resolution depth (matching macOS MSCapture.mm) so offline SSR, MXAO,
    // and RimLight get 1:1 depth edges instead of 2x2 downsampled blocks.
-   depthWidth_ = std::max(1u, colourWidth);
-   depthHeight_ = std::max(1u, colourHeight);
+   depthWidth_ = std::max(1u, videoWidth);
+   depthHeight_ = std::max(1u, videoHeight);
 
    depth_ = nullptr;
    const std::filesystem::path depthFile = folder_ / "depth.bin";
@@ -306,8 +311,8 @@ bool Recorder::start(const std::filesystem::path &folder, std::uint32_t colourWi
    }
 
    recording::Header header;
-   header.frameWidth = colourWidth;
-   header.frameHeight = colourHeight;
+   header.frameWidth = videoWidth;
+   header.frameHeight = videoHeight;
    header.depthWidth = depthWidth_;
    header.depthHeight = depthHeight_;
    if (!recording::write_header(depth_, header)) {
@@ -319,7 +324,7 @@ bool Recorder::start(const std::filesystem::path &folder, std::uint32_t colourWi
 
    video_ = std::make_unique<Video>();
    std::string videoProblem;
-   if (!video_->open(folder_ / "color.mp4", colourWidth, colourHeight, fps_, videoProblem)) {
+   if (!video_->open(folder_ / "color.mp4", videoWidth, videoHeight, fps_, videoProblem)) {
       // Depth is still worth keeping: a take without video can be processed later,
       // and the state says exactly what happened.
       videoState_ = "unavailable: " + videoProblem;
@@ -329,7 +334,7 @@ bool Recorder::start(const std::filesystem::path &folder, std::uint32_t colourWi
    }
 
    frames_ = 0;
-   bytes_ = 0;
+   bytes_.store(0, std::memory_order_relaxed);
    startedMicroseconds_ = now_microseconds();
    firstFrameMicroseconds_ = 0;
    lastPtsTick_ = -1;
@@ -451,8 +456,29 @@ void Recorder::write_frame_sync(const std::uint8_t *bgra, std::uint32_t width, s
 
    // Colour first: the video clock is this frame's timestamp, and a take whose
    // video and depth disagree on order is worse than one missing a frame.
-   if (video_ != nullptr && bgra != nullptr && width == video_->width && height == video_->height) {
-      video_->write(bgra, elapsed);
+   // If the window started odd-sized or was resized mid-recording, resample into
+   // the locked encoder dimensions instead of silently freezing color.mp4.
+   if (video_ != nullptr && bgra != nullptr && width > 0 && height > 0) {
+      if (width == video_->width && height == video_->height) {
+         video_->write(bgra, elapsed);
+      } else {
+         const std::uint32_t dstW = video_->width;
+         const std::uint32_t dstH = video_->height;
+         videoFrame_.resize(static_cast<std::size_t>(dstW) * dstH * 4u);
+         for (std::uint32_t y = 0; y < dstH; ++y) {
+            const std::uint32_t srcY = std::min(height - 1u,
+               static_cast<std::uint32_t>(static_cast<std::uint64_t>(y) * height / dstH));
+            const auto *srcRow = bgra + static_cast<std::size_t>(srcY) * width * 4u;
+            auto *dstRow = videoFrame_.data() + static_cast<std::size_t>(y) * dstW * 4u;
+            for (std::uint32_t x = 0; x < dstW; ++x) {
+               const std::uint32_t srcX = std::min(width - 1u,
+                  static_cast<std::uint32_t>(static_cast<std::uint64_t>(x) * width / dstW));
+               std::memcpy(dstRow + static_cast<std::size_t>(x) * 4u,
+                  srcRow + static_cast<std::size_t>(srcX) * 4u, 4u);
+            }
+         }
+         video_->write(videoFrame_.data(), elapsed);
+      }
    }
 
    if (depth != nullptr && depthWidth >= 2 && depthHeight >= 2) {
@@ -480,7 +506,7 @@ void Recorder::write_frame_sync(const std::uint8_t *bgra, std::uint32_t width, s
          record.index = index;
          record.ptsMicroseconds = elapsed;
          if (recording::write_frame(depth_, record, encoded_.data(), static_cast<std::uint32_t>(size))) {
-            bytes_ += size;
+            bytes_.fetch_add(size, std::memory_order_relaxed);
          }
       }
    }

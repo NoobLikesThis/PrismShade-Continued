@@ -839,6 +839,27 @@ int main() {
          check(SUCCEEDED(resized), "ResizeBuffers succeeded after release_scene_references");
       }
 
+      // BUG-007: release_scene_references must also drop cached depth_view COM references.
+      {
+         const std::vector<uint8_t> scene_pixels(static_cast<size_t>(kSize) * kSize * 8, 0);
+         ComPtr<ID3D11Texture2D> scene = create_scene(device.Get(), kSize, kSize,
+                                                      DXGI_FORMAT_R16G16B16A16_FLOAT, scene_pixels);
+         ComPtr<ID3D11Texture2D> depth = create_depth(device.Get(), kSize, kSize,
+                                                      std::vector<float>(kSize * kSize, kDepth));
+         check(scene != nullptr && depth != nullptr, "BUG-007: scene and depth created");
+         if (scene != nullptr && depth != nullptr) {
+            check(steady.begin(9, 51, scene.Get(), kSize, kSize, DXGI_FORMAT_R16G16B16A16_FLOAT, 4),
+                  "BUG-007: steady begun");
+            check(steady.finish(9, scene.Get(), depth.Get(), nullptr),
+                  "BUG-007: steady finished with depth");
+            steady.release_scene_references();
+            // AddRef + Release returns the live COM refcount; only our local ComPtr should hold depth.
+            depth.Get()->AddRef();
+            const ULONG refs = depth.Get()->Release();
+            check(refs == 1, "BUG-007: release_scene_references releases cached depth COM reference");
+         }
+      }
+
       if (window != nullptr) {
          DestroyWindow(window);
       }

@@ -537,8 +537,13 @@ bool OfflineInterpolator::interpolate(float t, std::uint8_t *outBgraPixels)
 
    ID3D11UnorderedAccessView *nullUav[] = {nullptr};
    ID3D11ShaderResourceView *nullSrvs[4] = {nullptr, nullptr, nullptr, nullptr};
+   ID3D11SamplerState *nullSamps[] = {nullptr};
+   ID3D11Buffer *nullCb[] = {nullptr};
    context_->CSSetUnorderedAccessViews(0, 1, nullUav, nullptr);
    context_->CSSetShaderResources(0, 4, nullSrvs);
+   context_->CSSetSamplers(0, 1, nullSamps);
+   context_->CSSetConstantBuffers(0, 1, nullCb);
+   context_->CSSetShader(nullptr, nullptr, 0);
 
    context_->CopyResource(stagingTex_.Get(), outputTex_.Get());
    D3D11_MAPPED_SUBRESOURCE mapped{};

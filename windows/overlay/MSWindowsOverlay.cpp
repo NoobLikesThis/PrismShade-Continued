@@ -63,6 +63,7 @@ static UpscaleMode liveUpscaleMode = UpscaleMode::Off;
 static bool liveRayTracingEnabled = false;
 static bool liveRayTracingWorldCache = true;
 static bool lastHardwareRayTracingRan = false;
+static OverlayWeatherSettings liveWeatherSettings{};
 static HWND targetWindow = nullptr;
 // The input switch's chord: Ctrl+Home until the PrismShade add-on sends the
 // one chosen in its Keybinds card, or none for its on-screen button.
@@ -599,7 +600,12 @@ static void sync_input_hotkey(HWND window, FILE *log)
 {
    if (addonControlsInput) {
       if (inputHotkeyRegistered) {
-         UnregisterHotKey(window, OverlayInputHotkey);
+         // Finalize any active capture cleanly before CRT static destructors run
+   // (avoiding MFShutdown / worker-thread join deadlocks during process exit).
+   if (recorder.active()) {
+      recorder.stop();
+   }
+   UnregisterHotKey(window, OverlayInputHotkey);
          inputHotkeyRegistered = false;
       }
       inputChordChanged = false;
@@ -624,7 +630,12 @@ static void sync_input_hotkey(HWND window, FILE *log)
          inputFailureLogged = true;
       }
    } else if (!wanted && inputHotkeyRegistered) {
-      UnregisterHotKey(window, OverlayInputHotkey);
+      // Finalize any active capture cleanly before CRT static destructors run
+   // (avoiding MFShutdown / worker-thread join deadlocks during process exit).
+   if (recorder.active()) {
+      recorder.stop();
+   }
+   UnregisterHotKey(window, OverlayInputHotkey);
       inputHotkeyRegistered = false;
    }
 }
@@ -715,9 +726,11 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
                            recordWidth, recordHeight);
                         std::fclose(takeFile);
                      }
-                     std::fprintf(g_crashLog, "RECORD start folder=%ls fps=%u video=%s\n", take.c_str(), fps,
-                        recorder.videoState().c_str());
-                  } else {
+                     if (g_crashLog != nullptr) {
+                        std::fprintf(g_crashLog, "RECORD start folder=%ls fps=%u video=%s\n", take.c_str(), fps,
+                           recorder.videoState().c_str());
+                     }
+                  } else if (g_crashLog != nullptr) {
                      std::fprintf(g_crashLog, "RECORD start failed reason=%s\n", problem.c_str());
                   }
                } else if (g_crashLog != nullptr) {
@@ -754,6 +767,11 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
          if ((packed & 32u) != 0) {
             liveRayTracingEnabled = (packed & 8u) != 0;
             liveRayTracingWorldCache = (packed & 16u) != 0;
+         }
+      } else if (key == OverlayWeatherConfig) {
+         const auto *incoming = reinterpret_cast<const OverlayWeatherSettings *>(data);
+         if (incoming != nullptr && incoming->size >= sizeof(OverlayWeatherSettings)) {
+            liveWeatherSettings = *incoming;
          }
       }
       return 0;
@@ -1088,6 +1106,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    UINT sceneDepthHeight = 0;
    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> sceneColourMutex;
    const auto release_scene_textures = [&]() {
+      if (renderer) renderer->invalidate_weather_views();
       feed.clear_scene_ack();
       sceneColourMutex.Reset();
       sceneDepthSrv.Reset();
@@ -1118,6 +1137,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       const auto name = L"Local\\PrismShadePositiveDepth-" + std::to_wstring(targetPid);
       positiveDepth.reset(OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str()));
    }
+   bool hideLogged = false;
    bool passed = false;
    bool done = false;
    bool fatal = false;
@@ -1732,6 +1752,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                }
                bool reopenedColour = false;
                if (reopenColour) {
+                  if (renderer) renderer->invalidate_weather_views();
                   sceneColourMutex.Reset();
                   sceneColourSrv.Reset();
                   sceneColourTexture.Reset();
@@ -1807,16 +1828,35 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                         D3D11_TEXTURE2D_DESC depthDesc{};
                         opened->GetDesc(&depthDesc);
                         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
-                        if (depthDesc.Format == DXGI_FORMAT_R32_TYPELESS) {
-                           D3D11_SHADER_RESOURCE_VIEW_DESC view{};
-                           view.Format = DXGI_FORMAT_R32_FLOAT;
-                           view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-                           view.Texture2D.MostDetailedMip = 0;
-                           view.Texture2D.MipLevels = 1;
-                           device->CreateShaderResourceView(opened.Get(), &view, srv.GetAddressOf());
-                        } else if (depthDesc.Format == DXGI_FORMAT_R32_FLOAT) {
-                           device->CreateShaderResourceView(opened.Get(), nullptr, srv.GetAddressOf());
+                        D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+                        view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                        view.Texture2D.MostDetailedMip = 0;
+                        view.Texture2D.MipLevels = 1;
+                        switch (depthDesc.Format) {
+                           case DXGI_FORMAT_R32_TYPELESS:
+                           case DXGI_FORMAT_D32_FLOAT:
+                           case DXGI_FORMAT_R32_FLOAT:
+                              view.Format = DXGI_FORMAT_R32_FLOAT;
+                              break;
+                           case DXGI_FORMAT_R24G8_TYPELESS:
+                           case DXGI_FORMAT_D24_UNORM_S8_UINT:
+                           case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+                              view.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+                              break;
+                           case DXGI_FORMAT_R32G8X24_TYPELESS:
+                           case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+                           case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+                              view.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+                              break;
+                           case DXGI_FORMAT_R16_TYPELESS:
+                           case DXGI_FORMAT_D16_UNORM:
+                              view.Format = DXGI_FORMAT_R16_UNORM;
+                              break;
+                           default:
+                              view.Format = depthDesc.Format;
+                              break;
                         }
+                        device->CreateShaderResourceView(opened.Get(), &view, srv.GetAddressOf());
                         sceneDepthTexture = opened;
                         sceneDepthSrv = srv;
                         sceneDepthWidth = depthDesc.Width;
@@ -1879,6 +1919,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                            }
                         }
                      }
+                     // Native Weather & Custom Skybox Stage 1: only kicks in AFTER
+                     // the FX chain has warmed up (12+ serviced frames) so startup
+                     // shader compilation never freezes the overlay; HLSL compiles
+                     // asynchronously on a background thread with 0ms render stall.
+                     static std::uint64_t underUiFxWarmupFrames = 0;
+                     const bool weatherReady = underUiFxWarmupFrames >= 12u;
+                     renderer->set_weather_settings(liveWeatherSettings);
+                     const float weatherTimeSec = static_cast<float>((GetTickCount64() - started) * 0.001);
+                     const bool weatherPreRan = weatherReady && renderer->run_under_ui_weather_pre(
+                        sceneColourTexture.Get(), engineDepth, weatherTimeSec);
                      // Run NVIDIA DLSS/DLAA/FSR and/or Hardware DXR Ray Tracing on the
                      // pre-UI 3D scene BEFORE renderSceneFn and BEFORE Roblox draws its
                      // HUD so UI text stays razor-sharp. Hardware DXR never paints a
@@ -1944,6 +1994,30 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                              static_cast<unsigned long long>(request.frame))
                         : renderSceneFn(sceneColourTexture.Get(), engineDepth,
                              static_cast<unsigned long long>(request.frame));
+                     // Native Weather Stage 2: runs AFTER user .fx shaders (still
+                     // under Roblox UI!) for depth-aware 3D snow/rain/sakura and
+                     // volumetric sun bloom without smearing into SSR or covering UI.
+                     if (rendered != 0) ++underUiFxWarmupFrames;
+                     const bool weatherPostRan = weatherReady && renderer->run_under_ui_weather_post(
+                        sceneColourTexture.Get(), engineDepth, weatherTimeSec);
+                     {
+                        static bool loggedWeatherInit = false;
+                        static std::uint32_t loggedWeatherEn = 0u;
+                        static std::uint32_t loggedWeatherPreset = 0u;
+                        static std::uint32_t loggedWeatherSky = 0u;
+                        if ((!loggedWeatherInit || loggedWeatherEn != liveWeatherSettings.enabled
+                             || loggedWeatherPreset != liveWeatherSettings.weather_preset
+                             || loggedWeatherSky != liveWeatherSettings.skybox_mode) && log != nullptr) {
+                           loggedWeatherInit = true;
+                           loggedWeatherEn = liveWeatherSettings.enabled;
+                           loggedWeatherPreset = liveWeatherSettings.weather_preset;
+                           loggedWeatherSky = liveWeatherSettings.skybox_mode;
+                           std::fprintf(log, "UNDERUI weather enabled=%u preset=%u sky=%u preRan=%d postRan=%d\n",
+                              loggedWeatherEn, loggedWeatherPreset, loggedWeatherSky,
+                              weatherPreRan ? 1 : 0, weatherPostRan ? 1 : 0);
+                           std::fflush(log);
+                        }
+                     }
                      // Complete the request whatever rendered: the shared colour
                      // still holds the raw scene, so the stub's copy-back is
                      // correct and its wait never burns its whole budget.
@@ -2482,7 +2556,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          if (!frameReady || !targetReady || (!active && !check)) {
             // Name the reason once per transition: a screenshot that loses the
             // overlay has to say which of the three conditions fired.
-            static bool hideLogged = false;
             if (!hideLogged && log != nullptr) {
                hideLogged = true;
                std::fprintf(log, "HIDE t=%llums frame=%u target=%u active=%u shown=%u iconic=%u\n",
@@ -2496,7 +2569,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             // The person's choice outlives the hide; only the window styles change.
             if (editing && set_overlay_editing(window, false)) editing = false;
          } else {
-            static bool hideLogged = false;
             hideLogged = false;
             const auto width = static_cast<UINT>(targetBounds.right - targetBounds.left);
             const auto height = static_cast<UINT>(targetBounds.bottom - targetBounds.top);
@@ -2909,6 +2981,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          if (feed.under_ui() && untilDue > 0.004) untilDue = 0.004;
          wait_for_next_pass(capture.frame_event(), feed.scene_request_event(), paceTimer.get(), untilDue);
       }
+   }
+   // Finalize any active capture cleanly before CRT static destructors run
+   // (avoiding MFShutdown / worker-thread join deadlocks during process exit).
+   if (recorder.active()) {
+      recorder.stop();
    }
    UnregisterHotKey(window, OverlayInputHotkey);
    capture.stop();

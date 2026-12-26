@@ -138,11 +138,16 @@ export function getSettings(): Promise<Settings> {
    return invoke<Settings>("get_settings");
 }
 
+let saveSettingsSeq = 0;
+
 // Returns what was stored, with a kit folder that no longer exists dropped, and tells the rest of the app.
 export async function saveSettings(settings: Settings): Promise<Settings> {
+   const seq = ++saveSettingsSeq;
    const stored = await invoke<Settings>("save_settings", { settings });
 
-   window.dispatchEvent(new CustomEvent<Settings>(SETTINGS_CHANGED, { detail: stored }));
+   if (seq === saveSettingsSeq) {
+      window.dispatchEvent(new CustomEvent<Settings>(SETTINGS_CHANGED, { detail: stored }));
+   }
 
    return stored;
 }

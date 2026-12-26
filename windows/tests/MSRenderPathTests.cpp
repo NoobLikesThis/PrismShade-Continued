@@ -100,7 +100,7 @@ struct RenderRun {
 };
 
 RenderRun run_renderer(const std::filesystem::path &executable, const std::filesystem::path &take,
-   const std::filesystem::path &logPath)
+   const std::filesystem::path &logPath, const std::wstring &extraArgs = {})
 {
    RenderRun run;
    SECURITY_ATTRIBUTES inherit{};
@@ -117,6 +117,9 @@ RenderRun run_renderer(const std::filesystem::path &executable, const std::files
    }
 
    std::wstring command = quote_argument(executable.wstring()) + L" " + quote_argument(take.wstring());
+   if (!extraArgs.empty()) {
+      command += L" " + extraArgs;
+   }
    STARTUPINFOW startup{};
    startup.cb = sizeof(startup);
    startup.dwFlags = STARTF_USESTDHANDLES;
@@ -300,6 +303,38 @@ int wmain(int count, wchar_t **arguments)
       const RenderRun verbatim = run_renderer(executable, std::filesystem::path(verbatimText),
          root.path / L"render-verbatim.log");
       check_render("verbatim-path overwrite render", verbatim, rendered);
+
+      // BUG-022 & BUG-025: odd window dimensions + mid-recording resize + odd --height
+      // must encode cleanly to even H.264 dimensions without freezing or failing.
+      const std::filesystem::path oddTake = root.path / L"take-odd-resize";
+      {
+         Recorder oddRecorder;
+         std::string problem;
+         const std::uint32_t oddW = 321;
+         const std::uint32_t oddH = 181;
+         expect(oddRecorder.start(oddTake, oddW, oddH, kFps, problem),
+            "BUG-022: Recorder starts on odd dimensions 321x181: " + problem);
+         std::vector<std::uint8_t> oddBgra(static_cast<std::size_t>(oddW) * oddH * 4, 180);
+         std::vector<float> oddDepth(static_cast<std::size_t>(oddW) * oddH, 0.5f);
+         std::vector<std::uint8_t> resizedBgra(static_cast<std::size_t>(340) * 190 * 4, 210);
+         std::vector<float> resizedDepth(static_cast<std::size_t>(340) * 190, 0.4f);
+         for (std::uint32_t f = 0; f < 4; ++f) {
+            const std::int64_t pts = static_cast<std::int64_t>(f) * 10'000'000LL / kFps;
+            if (f < 2) {
+               oddRecorder.submit_at(oddBgra.data(), oddW, oddH, oddDepth.data(), oddW, oddH, pts);
+            } else {
+               oddRecorder.submit_at(resizedBgra.data(), 340, 190, resizedDepth.data(), 340, 190, pts);
+            }
+         }
+         oddRecorder.stop();
+         expect(oddRecorder.videoState() == "h264",
+            "BUG-022: odd-size recorder produced H.264 (" + oddRecorder.videoState() + ")");
+         expect(file_nonempty(oddTake / "color.mp4") && file_nonempty(oddTake / "depth.bin"),
+            "BUG-022: odd/resized take wrote color.mp4 and depth.bin");
+         const std::filesystem::path oddRendered = oddTake / L"rendered";
+         const RenderRun oddRun = run_renderer(executable, oddTake, root.path / L"render-odd.log", L"--height 181");
+         check_render("BUG-025 odd-height render", oddRun, oddRendered);
+      }
    }
 
    if (!root.cleanup()) {

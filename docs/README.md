@@ -8,6 +8,9 @@ compatibility, offsets, build/give-out and diagnostics.
 
 Current-version references:
 
+- [BUG_AUDIT.md](BUG_AUDIT.md) - master bug audit, root causes, implemented fixes, and regression verification
+- [PERFORMANCE_AUDIT.md](PERFORMANCE_AUDIT.md) - performance engineering audit, optimizations, and benchmarks
+- [UI_UX_AUDIT.md](UI_UX_AUDIT.md) - launcher and in-game overlay UI/UX consistency audit
 - [windows/TESTING.md](../windows/TESTING.md) - setup and diagnostics (older sections marked
   as historical in its top banner)
 - [windows/engine/README.md](../windows/engine/README.md) - engine library API, host

@@ -52,6 +52,7 @@ void OverlayFeed::stop()
    if (colorWorker_.joinable()) colorWorker_.join();
    if (depthWorker_.joinable()) depthWorker_.join();
    if (bridgeWorker_.joinable()) bridgeWorker_.join();
+   close_pass_ring();
    stopped_.reset();
    bridgeColorEvent_.reset();
    sceneRequestEvent_.reset();
@@ -161,45 +162,56 @@ void OverlayFeed::receive_depth()
 // Drains the client's pass-order ring into a file while the flag exists. The ring
 // itself is written by the stub, which cannot open files; this side has a CRT and
 // already holds a read handle on the client.
-void drain_pass_ring(HANDLE process, std::uintptr_t base, DWORD pid)
+void OverlayFeed::close_pass_ring()
+{
+   if (passRingFile_ != nullptr) {
+      std::fclose(passRingFile_);
+      passRingFile_ = nullptr;
+   }
+   passRingLast_ = 0;
+   passRingLastCheck_ = 0;
+   passRingNotedEmpty_ = false;
+   passRingEmptyReported_ = false;
+}
+
+void OverlayFeed::drain_pass_ring(HANDLE process, std::uintptr_t base)
 {
    namespace ring = prismshade::windows::bridge;
-   static FILE *file = nullptr;
-   static std::uint32_t last = 0;
-   static DWORD lastCheck = 0;
-   static bool notedEmpty = false;
-   static std::vector<ring::PassRingEntry> entries(ring::kPassRingCapacity);
+   if (passRingEntries_.size() != ring::kPassRingCapacity) {
+      passRingEntries_.resize(ring::kPassRingCapacity);
+   }
 
    const DWORD now = GetTickCount();
    // Check the flag file once a second even while no file is open: with
    // `file == nullptr` short-circuiting the age test this ran GetTempPathW and
    // GetFileAttributesW on every ring drain (125 times a second).
-   if (lastCheck == 0 || now - lastCheck > 1000) {
-      lastCheck = now;
+   if (passRingLastCheck_ == 0 || now - passRingLastCheck_ > 1000) {
+      passRingLastCheck_ = now;
       wchar_t folder[MAX_PATH]{};
       if (GetTempPathW(MAX_PATH, folder) == 0) return;
       wchar_t flag[MAX_PATH]{};
       _snwprintf_s(flag, MAX_PATH, _TRUNCATE, L"%lsprismshade-pass-order.flag", folder);
       const bool wanted = GetFileAttributesW(flag) != INVALID_FILE_ATTRIBUTES;
-      if (wanted && file == nullptr) {
+      if (wanted && passRingFile_ == nullptr) {
          wchar_t path[MAX_PATH]{};
          _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsprismshade-pass-order-%lu.log", folder,
-            static_cast<unsigned long>(pid));
+            static_cast<unsigned long>(process_));
          FILE *opened = nullptr;
          if (_wfopen_s(&opened, path, L"w") == 0 && opened != nullptr) {
-            file = opened;
-            last = 0;
-            notedEmpty = false;
-            std::fprintf(file, "# pass order for pid %lu: sequence kind targets depth\n",
-               static_cast<unsigned long>(pid));
-            std::fflush(file);
+            passRingFile_ = opened;
+            passRingLast_ = 0;
+            passRingNotedEmpty_ = false;
+            passRingEmptyReported_ = false;
+            std::fprintf(passRingFile_, "# pass order for pid %lu: sequence kind targets depth\n",
+               static_cast<unsigned long>(process_));
+            std::fflush(passRingFile_);
          }
-      } else if (!wanted && file != nullptr) {
-         std::fclose(file);
-         file = nullptr;
+      } else if (!wanted && passRingFile_ != nullptr) {
+         std::fclose(passRingFile_);
+         passRingFile_ = nullptr;
       }
    }
-   if (file == nullptr) return;
+   if (passRingFile_ == nullptr) return;
 
    ring::PassRingHeader header{};
    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ring::kPassRingOffset), &header,
@@ -211,30 +223,27 @@ void drain_pass_ring(HANDLE process, std::uintptr_t base, DWORD pid)
    // half is wrong, so both go in the file.
    std::uint64_t counters[8]{};
    ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + 0x5A0), counters, sizeof(counters), nullptr);
-   if (!notedEmpty) {
-      notedEmpty = true;
-      std::fprintf(file, "# counters om33=%llu om34=%llu clear=%llu views=%llu tries=%llu ok=%llu shader=%llu\n",
+   if (!passRingNotedEmpty_) {
+      passRingNotedEmpty_ = true;
+      std::fprintf(passRingFile_, "# counters om33=%llu om34=%llu clear=%llu views=%llu tries=%llu ok=%llu shader=%llu\n",
          static_cast<unsigned long long>(counters[0]), static_cast<unsigned long long>(counters[1]),
          static_cast<unsigned long long>(counters[2]), static_cast<unsigned long long>(counters[3]),
          static_cast<unsigned long long>(counters[4]), static_cast<unsigned long long>(counters[5]),
          static_cast<unsigned long long>(counters[6]));
-      std::fflush(file);
+      std::fflush(passRingFile_);
    }
-   if (header.write == last) {
+   if (header.write == passRingLast_) {
       // A stub that is not recording leaves no trace at all, and "no entries"
       // and "no file" look the same after the fact. Say which one it is.
-      if (header.write == 0) {
-         static bool said = false;
-         if (!said) {
-            said = true;
-            std::fputs("# ring empty: the stub in this client is not recording\n", file);
-            std::fflush(file);
-         }
+      if (header.write == 0 && !passRingEmptyReported_) {
+         passRingEmptyReported_ = true;
+         std::fputs("# ring empty: the stub in this client is not recording\n", passRingFile_);
+         std::fflush(passRingFile_);
       }
       return;
    }
 
-   std::uint32_t from = last;
+   std::uint32_t from = passRingLast_;
    if (header.write - from > ring::kPassRingCapacity) {
       // The ring wrapped while this side was away; take what is still there.
       from = header.write - ring::kPassRingCapacity;
@@ -242,16 +251,16 @@ void drain_pass_ring(HANDLE process, std::uintptr_t base, DWORD pid)
    const std::size_t bytes = static_cast<std::size_t>(ring::kPassRingCapacity) * sizeof(ring::PassRingEntry);
    if (!ReadProcessMemory(process,
           reinterpret_cast<LPCVOID>(base + ring::kPassRingOffset + sizeof(ring::PassRingHeader)),
-          entries.data(), bytes, nullptr)) {
+          passRingEntries_.data(), bytes, nullptr)) {
       return;
    }
    for (std::uint32_t sequence = from; sequence != header.write; ++sequence) {
-      const ring::PassRingEntry &entry = entries[sequence % ring::kPassRingCapacity];
+      const ring::PassRingEntry &entry = passRingEntries_[sequence % ring::kPassRingCapacity];
       if (entry.sequence != sequence) continue;   // overwritten before it was read
-      std::fprintf(file, "%u %u %u %u\n", entry.sequence, entry.kind, entry.targets, entry.depth);
+      std::fprintf(passRingFile_, "%u %u %u %u\n", entry.sequence, entry.kind, entry.targets, entry.depth);
    }
-   std::fflush(file);
-   last = header.write;
+   std::fflush(passRingFile_);
+   passRingLast_ = header.write;
 }
 
 void OverlayFeed::receive_bridge()
@@ -280,6 +289,11 @@ void OverlayFeed::receive_bridge()
    std::uint32_t gpuLoggedWidth = 0;
    std::uint32_t gpuLoggedHeight = 0;
    ULONGLONG gpuLoggedAt = 0;
+   ULONGLONG syncLoggedAt = 0;
+   std::uint64_t previousDepthFrames = 0;
+   std::uint64_t previousColourFrames = 0;
+   std::uint64_t lastColourSource = 0;
+   unsigned drainPass = 0;
    std::uint64_t sequence = 0;
    // A high-resolution waitable timer wakes in well under a millisecond instead
    // of rounding the 1 ms/4 ms polling waits up to the 15.6 ms system tick.
@@ -933,9 +947,6 @@ void OverlayFeed::receive_bridge()
          }
          // Once a second: the two delivery counters and their slopes.  Equal
          // slopes are the requirement - every depth frame carries a colour copy.
-         static ULONGLONG syncLoggedAt = 0;
-         static std::uint64_t previousDepthFrames = 0;
-         static std::uint64_t previousColourFrames = 0;
          const ULONGLONG syncNow = GetTickCount64();
          if (log_ && syncLoggedAt != 0 && syncNow - syncLoggedAt >= 1000) {
             // The colour copy's own outcome word: no other writer touches it, so
@@ -955,8 +966,8 @@ void OverlayFeed::receive_bridge()
                    sync, sizeof(sync), &syncRead)
                 && syncRead == sizeof(sync)) {
                const double seconds = (syncNow - syncLoggedAt) / 1000.0;
-               const std::uint64_t depthDelta = sync[0] - previousDepthFrames;
-               const std::uint64_t colourDelta = sync[1] - previousColourFrames;
+               const std::uint64_t depthDelta = sync[0] >= previousDepthFrames ? (sync[0] - previousDepthFrames) : 0;
+               const std::uint64_t colourDelta = sync[1] >= previousColourFrames ? (sync[1] - previousColourFrames) : 0;
                previousDepthFrames = sync[0];
 
                // The measurement that ends the guessing: the frame id the colour
@@ -970,7 +981,8 @@ void OverlayFeed::receive_bridge()
                      static_cast<unsigned long long>(gpu[3]),
                      static_cast<long long>(colour[3]) - static_cast<long long>(gpu[3]));
                   std::fflush(log_);
-               }               previousColourFrames = sync[1];
+               }
+               previousColourFrames = sync[1];
                syncLoggedAt = syncNow;
                // Real pairing measure: live depth binds minus the depth bind the
                // last colour copy was tagged with.  One displayed frame is ~3
@@ -988,7 +1000,6 @@ void OverlayFeed::receive_bridge()
                SIZE_T sourceRead = 0;
                if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourSource),
                       &colourSource, sizeof(colourSource), &sourceRead) && sourceRead == sizeof(colourSource)) {
-                  static std::uint64_t lastColourSource = 0;
                   if (colourSource != lastColourSource && log_) {
                      lastColourSource = colourSource;
                      std::fprintf(log_, "COLOUR SOURCE %s\n",
@@ -1055,8 +1066,7 @@ void OverlayFeed::receive_bridge()
       // eighth pass: walking a whole ring per look is what kept the feed at half
       // the client's rate at 240 fps.  When shared depth is live the ring is
       // redundant anyway.
-      static unsigned drainPass = 0;
-      if ((++drainPass & 7u) == 0) drain_pass_ring(process, base, process_);
+      if ((++drainPass & 7u) == 0) drain_pass_ring(process, base);
       const bool gpuLive = gpuReadable && gpu[0] != 0 && gpu[1] != 0 && gpu[2] != 0;
       const bool underUiPoll = underUi_.load(std::memory_order_relaxed) != 0;
       const double pollWait = underUiPoll ? kUnderUiPollMilliseconds

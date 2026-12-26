@@ -117,7 +117,8 @@ fn read_meta(store: &Path) -> Meta {
 
 fn write_meta(store: &Path, meta: &Meta) -> Result<(), String> {
    let text = serde_json::to_string_pretty(meta).map_err(|error| error.to_string())?;
-   fs::write(meta_path(store), text).map_err(|error| format!("Could not save the customization list: {error}"))
+   crate::settings::write_atomic(&meta_path(store), text.as_bytes())
+      .map_err(|error| format!("Could not save the customization list: {error}"))
 }
 
 fn stored_file(store: &Path, kind: Kind) -> Option<PathBuf> {

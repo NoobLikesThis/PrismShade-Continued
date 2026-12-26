@@ -412,6 +412,7 @@ fn set_kit_dir(app: AppHandle, path: String) -> Result<KitStatus, String> {
 
    settings.kit_dir = Some(path);
    settings.sanitized().save(&settings_file(&app)?)?;
+   depth::start(folder.clone());
 
    Ok(kit::inspect(Some(&folder)))
 }

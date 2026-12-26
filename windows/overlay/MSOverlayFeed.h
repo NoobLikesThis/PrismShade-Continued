@@ -4,6 +4,7 @@
 #include "../transport/MSColorPacket.h"
 #include "../transport/MSDepthPacket.h"
 #include "../bridge/MSBridgeLayout.h"
+#include "../transport/MSBridgeRing.h"
 
 #include <dxgi.h>
 
@@ -162,12 +163,20 @@ private:
    // than over the pipe: reads the 2 Hz thumbnail and its header from the page
    // the injector names in %TEMP%, and publishes it as a depth frame.
    void receive_bridge();
+   void drain_pass_ring(HANDLE process, std::uintptr_t base);
+   void close_pass_ring();
    DWORD process_;
    Handle stopped_;
    Handle bridgeColorEvent_;
    std::thread colorWorker_;
    std::thread depthWorker_;
    std::thread bridgeWorker_;
+   FILE *passRingFile_ = nullptr;
+   std::uint32_t passRingLast_ = 0;
+   DWORD passRingLastCheck_ = 0;
+   bool passRingNotedEmpty_ = false;
+   bool passRingEmptyReported_ = false;
+   std::vector<bridge::PassRingEntry> passRingEntries_;
    std::mutex colorLock_;
    std::mutex depthLock_;
    std::mutex bridgeColorLock_;

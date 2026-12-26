@@ -236,13 +236,8 @@ impl AccountStore {
    pub fn store_profile(&self, profile: &StoredProfile) -> Result<(), String> {
       let text = serde_json::to_string_pretty(profile).map_err(|error| error.to_string())?;
 
-      if let Some(parent) = self.profile_path.parent() {
-         fs::create_dir_all(parent).map_err(|error| format!("could not create {}: {error}", parent.display()))?;
-      }
-
-      let temporary = self.profile_path.with_extension("json.tmp");
-      fs::write(&temporary, text).map_err(|error| format!("could not write the account: {error}"))?;
-      fs::rename(&temporary, &self.profile_path).map_err(|error| format!("could not replace the account: {error}"))
+      crate::settings::write_atomic(&self.profile_path, text.as_bytes())
+         .map_err(|error| format!("could not save the account: {error}"))
    }
 
    pub fn sign_out(&self) {

@@ -265,7 +265,8 @@ unsigned encrypt_previous(const std::filesystem::path &folder)
    std::error_code walk;
    unsigned sealed = 0;
    for (std::filesystem::directory_iterator it(folder, walk), last; !walk && it != last; it.increment(walk)) {
-      if (!it->is_regular_file(walk)) continue;
+      std::error_code entryError;
+      if (!it->is_regular_file(entryError) || entryError) continue;
       if (_wcsicmp(it->path().extension().c_str(), L".log") != 0) continue;
       std::error_code sizeError;
       if (std::filesystem::file_size(it->path(), sizeError) < 1 || sizeError) continue;

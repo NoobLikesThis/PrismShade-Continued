@@ -218,15 +218,17 @@ if(WIN32)
    prismshade_windows_warnings(prismshade-depth)
    add_library(prismshade_overlay_render STATIC overlay/MSOverlayRender.cpp
       overlay/MSInteropPresenter.cpp overlay/MSFrameGenBackend.cpp
-      overlay/MSRayTracing.cpp
+      overlay/MSRayTracing.cpp overlay/MSWeatherSystem.cpp
       overlay/MSMotionVectors.cpp overlay/MSDepthProbe.cpp overlay/MSDepthSamples.cpp)
+   target_include_directories(prismshade_overlay_render PUBLIC
+      "${CMAKE_BINARY_DIR}/generated")
    target_include_directories(prismshade_overlay_render SYSTEM PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/streamline/include"
       "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/fidelityfx/api/include"
       "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/fidelityfx/framegeneration/include"
       "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/fidelityfx/upscalers/include")
    target_link_libraries(prismshade_overlay_render PUBLIC prismshade_windows_transport
-      d3d11 d3d12 dxgi d3dcompiler dwmapi)
+      d3d11 d3d12 dxgi d3dcompiler dwmapi windowscodecs ole32)
    prismshade_windows_warnings(prismshade_overlay_render)
    # The offline renderer: a take back through the chain without the game. Its own
    # process, because the overlay is a Present hook - decode, resample, encode is
@@ -625,6 +627,13 @@ endif()
       prismshade_windows_warnings(prismshade_framegen_backend_test)
       add_test(NAME prismshade_framegen_backend COMMAND prismshade_framegen_backend_test)
       set_tests_properties(prismshade_framegen_backend PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE LABELS gpu)
+
+      add_executable(prismshade_weather_system_test tests/MSWeatherSystemTest.cpp)
+      target_compile_features(prismshade_weather_system_test PRIVATE cxx_std_17)
+      target_link_libraries(prismshade_weather_system_test PRIVATE prismshade_overlay_render)
+      prismshade_windows_warnings(prismshade_weather_system_test)
+      add_test(NAME prismshade_weather_system COMMAND prismshade_weather_system_test)
+      set_tests_properties(prismshade_weather_system PROPERTIES TIMEOUT 20 LABELS gpu)
       # Malformed-PE controls for the manual map: header bounds, the viewSize
       # clamps, the import walk, and the dump -> load round trip of the OM slots.
       add_executable(prismshade_loader_bounds_tests tests/MSLoaderBoundsTests.cpp

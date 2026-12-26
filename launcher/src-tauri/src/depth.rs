@@ -99,6 +99,22 @@ static START_REQUESTED: AtomicBool = AtomicBool::new(false);
 // commands, not a long-running host, so without this the loop would re-map the
 // image on every poll while the same client stays open.
 static ARMED: Mutex<Option<u32>> = Mutex::new(None);
+// The kit folder the supervisor currently targets. Stored behind a mutex so
+// changing the kit directory mid-session via `set_kit_dir` redirects the
+// already-running supervisor thread instead of keeping the old folder forever.
+static ACTIVE_KIT_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn set_active_kit_dir(kit_dir: PathBuf) {
+   *ACTIVE_KIT_DIR.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(kit_dir);
+}
+
+fn active_kit_dir(fallback: &Path) -> PathBuf {
+   ACTIVE_KIT_DIR
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .clone()
+      .unwrap_or_else(|| fallback.to_path_buf())
+}
 
 // Keeps the depth route armed for as long as a client is running.  The commands
 // exit by themselves, so the supervisor waits for the next client rather than
@@ -112,6 +128,7 @@ pub fn start(kit_dir: PathBuf) {
    // blocked for the map, the settle and the patch while the window went
    // unresponsive.  Clearing the recorded arm hands the work to the supervisor
    // thread instead: same order of operations, no frozen window.
+   set_active_kit_dir(kit_dir.clone());
    START_REQUESTED.store(true, Ordering::SeqCst);
    set_armed(None);
    // Clear the pause before checking for the thread: a supervisor paused by a
@@ -294,8 +311,9 @@ fn ensure_started_logged(kit_dir: &Path) {
    }
 }
 
-fn supervise(kit_dir: &Path) {
-   note(kit_dir, "supervisor: started");
+fn supervise(initial_kit_dir: &Path) {
+   let initial = active_kit_dir(initial_kit_dir);
+   note(&initial, "supervisor: started");
    let mut seen = String::new();
    let mut system = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing());
    let mut hold_until: Option<Instant> = None;
@@ -308,6 +326,8 @@ fn supervise(kit_dir: &Path) {
          std::thread::sleep(PAUSE_POLL);
          continue;
       }
+      let current_kit = active_kit_dir(initial_kit_dir);
+      let kit_dir = current_kit.as_path();
       let now = Instant::now();
       let live = match armed() {
          Some(pid) if process_alive(&mut system, pid) => Some(pid),
@@ -675,5 +695,16 @@ mod tests {
       std::fs::write(folder.join(DISGUISE), b"x").unwrap();
       assert_eq!(choose_disguise(&folder), folder.join(DISGUISE));
       let _ = std::fs::remove_dir_all(&folder);
+   }
+
+   #[test]
+   fn active_kit_dir_updates_dynamically() {
+      let fallback = PathBuf::from("C:\\prismshade-fallback-kit");
+      let updated = PathBuf::from("C:\\prismshade-updated-kit");
+      set_active_kit_dir(updated.clone());
+      assert_eq!(active_kit_dir(&fallback), updated);
+      let switched = PathBuf::from("C:\\prismshade-switched-kit");
+      set_active_kit_dir(switched.clone());
+      assert_eq!(active_kit_dir(&fallback), switched);
    }
 }

@@ -80,11 +80,11 @@ ctest --test-dir out/windows-x64 -C Release --output-on-failure
 py -3 tools/verify_repository.py --root .
 ```
 
-The MSVC Windows CTest set currently has 49 entries (44 from `windows/CMakeLists.txt`
+The MSVC Windows CTest set currently has 50 entries (45 from `windows/CMakeLists.txt`
 excluding the MinGW-only capture-dispatch test, plus 5 engine tests including
-`fx_raytracing`) with `BUILD_TESTING=ON` and `PRISMSHADE_ALLOW_PIPE_PUBLISHER=OFF` (42
+`fx_raytracing`) with `BUILD_TESTING=ON` and `PRISMSHADE_ALLOW_PIPE_PUBLISHER=OFF` (43
 pass in a non-elevated shell; 7 `windows_*_control` tests require an elevated shell and
-return Win32 error 740 when run unelevated). Old 21/22/39/44 counts in historical docs are
+return Win32 error 740 when run unelevated). Old 21/22/39/44/49 counts in historical docs are
 stale. The engine README is
 [windows/engine/README.md](windows/engine/README.md). Binaries land in
 `out/windows-x64/artifacts/`; the test kit is `out/PrismShade-Windows-Test-x64.zip`; the
@@ -101,6 +101,8 @@ Signing uses a certificate thumbprint from the user's store, never a PFX export.
 
 ## Documentation
 
+- [docs/BUG_AUDIT.md](docs/BUG_AUDIT.md) -
+  master bug audit, confirmed defects, root causes, fixes, regression tests, and verification
 - [docs/PERFORMANCE_AUDIT.md](docs/PERFORMANCE_AUDIT.md) -
   complete performance engineering audit, optimizations, benchmarks, and validation
 - [docs/ARCHITECTURE-2026-12-19-new-engine.md](docs/ARCHITECTURE-2026-12-19-new-engine.md) -

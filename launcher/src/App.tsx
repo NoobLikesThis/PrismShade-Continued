@@ -49,6 +49,7 @@ declare global {
          setPaused(paused: boolean): void;
          setQuality?(quality: string): void;
          rescan(): void;
+         destroy?(): void;
       };
    }
 }
@@ -175,6 +176,7 @@ export default function App() {
    const [offsets, refreshOffsets, offsetsError] = usePoll(offsetsStatus, OFFSETS_POLL_MS, EMPTY_OFFSETS);
    const watcherStarted = useRef(false);
    const saveSeq = useRef(0);
+   const pendingSaves = useRef(0);
 
    settingsRef.current = settings;
 
@@ -243,7 +245,12 @@ export default function App() {
       );
       refreshPlayed();
 
-      const onChanged = (event: Event) => setSettings((event as CustomEvent<SettingsValues>).detail);
+      const onChanged = (event: Event) => {
+         if (pendingSaves.current > 0) return;
+         const next = (event as CustomEvent<SettingsValues>).detail;
+         settingsRef.current = next;
+         setSettings(next);
+      };
       // Account changes only through sign-in/sign-out; focus just refreshes the
       // local play history, whose logs change while the person is in game.
       const onFocus = () => refreshPlayed();
@@ -274,12 +281,13 @@ export default function App() {
    // masked cleanly over readable cards and controls.
    const snowCanvasRef = useRef<HTMLCanvasElement | null>(null);
    const snowBoundCanvas = useRef<HTMLCanvasElement | null>(null);
-   const snowOverlay = useRef<{ setEnabled(on: boolean): void; setPaused(paused: boolean): void; setQuality?(quality: string): void; rescan(): void } | null>(null);
+   const snowOverlay = useRef<{ setEnabled(on: boolean): void; setPaused(paused: boolean): void; setQuality?(quality: string): void; rescan(): void; destroy?(): void } | null>(null);
    const settingsLoaded = settings !== null;
    useEffect(() => {
       const canvas = snowCanvasRef.current;
       if (!canvas || !window.createSnowOverlay) return;
       if (snowBoundCanvas.current !== canvas) {
+         snowOverlay.current?.destroy?.();
          snowOverlay.current?.setEnabled(false);
          snowOverlay.current = window.createSnowOverlay(canvas);
          snowBoundCanvas.current = canvas;
@@ -297,6 +305,14 @@ export default function App() {
          window.clearTimeout(rescanTimer);
       };
    }, [settingsLoaded, settings?.snow, settings?.animations, settings?.quality]);
+
+   useEffect(() => {
+      return () => {
+         snowOverlay.current?.destroy?.();
+         snowOverlay.current = null;
+         snowBoundCanvas.current = null;
+      };
+   }, []);
 
    useEffect(() => {
       const pane = document.querySelector<HTMLElement>(".main");
@@ -325,9 +341,11 @@ export default function App() {
       settingsRef.current = next;
       setSettings(next);
       const seq = ++saveSeq.current;
+      pendingSaves.current += 1;
 
       void saveSettings(next).then(
          (stored) => {
+            pendingSaves.current = Math.max(0, pendingSaves.current - 1);
             if (seq === saveSeq.current) {
                settingsRef.current = stored;
                setSettings(stored);
@@ -335,6 +353,7 @@ export default function App() {
             }
          },
          (failure) => {
+            pendingSaves.current = Math.max(0, pendingSaves.current - 1);
             if (seq === saveSeq.current) {
                settingsRef.current = before;
                setSettings(before);

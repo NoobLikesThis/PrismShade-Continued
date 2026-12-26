@@ -101,6 +101,22 @@ struct Prefs {
    // Live Hardware DXR World-Space Ray Tracing controls in the Performance tab.
    bool raytracing_enabled = false;
    bool raytracing_world_cache = true;
+   // Native Weather & Custom Skybox controls in the Weather tab.
+   bool weather_enabled = false;
+   int weather_preset = 3;            // 0=Off,1=Sunny,2=Overcast,3=Snow,4=Blizzard,5=Rain,6=Thunderstorm,7=Fog,8=Sakura
+   int skybox_mode = 3;               // 0=Game,1=ClearDay,2=GoldenSunset,3=OvercastWinter,4=Storm,5=Night,6=Aurora,7=Custom
+   float weather_intensity = 0.72f;
+   float weather_wind = 0.35f;
+   float weather_particle_size = 0.58f;
+   float weather_surface_effect = 0.65f;
+   float weather_fog_density = 0.40f;
+   float weather_sun_bloom = 0.55f;
+   float weather_sun_elevation = 0.42f;
+   float weather_sun_azimuth = 0.35f;
+   float weather_sky_exposure = 1.00f;
+   float weather_distance = 450.0f;
+   bool weather_use_raytracing = true;
+   std::string weather_custom_skybox;
 };
 
 // The three effect toggles a recording pauses so the take stays raw. They

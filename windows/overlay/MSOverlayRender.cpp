@@ -606,11 +606,14 @@ void OverlayRender::draw_menu_to_ui()
    lastUiHasContent_ = false;
    if (!interop_active() || !uiTargetView_ || !uiTarget_) return;
    if (drawMenu_ == nullptr) return;
-   // Track per-slot cleanliness across the 3 interop ring slots: once a slot
+   // Track per-slot cleanliness across all interop ring slots: once a slot
    // has been cleared and no ImGui vertices are drawn, skip both the 8.3 MB
    // clear here and the 8.3 MB UI read in D3D12 composite (16.6 MB/frame saved).
    const int slot = presenter_ ? presenter_->current_slot() : -1;
-   const bool alreadyClean = (slot >= 0 && slot < 3) && uiSlotClean_[slot];
+   static_assert(kUiSlotCapacity >= InteropPresenter::kSlots,
+      "uiSlotClean_ capacity must cover all InteropPresenter ring slots");
+   constexpr int kUiSlots = static_cast<int>(InteropPresenter::kSlots);
+   const bool alreadyClean = (slot >= 0 && slot < kUiSlots) && uiSlotClean_[slot];
    if (!alreadyClean) {
       const float clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
       context_->ClearRenderTargetView(uiTargetView_.Get(), clear);
@@ -621,7 +624,7 @@ void OverlayRender::draw_menu_to_ui()
    }
    const bool hasContent = (menuHasContent_ == nullptr) || (menuHasContent_() != 0);
    lastUiHasContent_ = hasContent;
-   if (slot >= 0 && slot < 3) {
+   if (slot >= 0 && slot < kUiSlots) {
       uiSlotClean_[slot] = !hasContent;
    }
 }
@@ -789,15 +792,20 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
       }
       return true;
    }
+   if (interop_active() && interopPending_) {
+      lastResult_ = E_FAIL;
+      return false;
+   }
    // A resize invalidates the previous camera/MV frame: the first frame after
    // it must reset history rather than reproject across the size change.
    cameraHistory_.note_resize();
    underUiCameraHistory_.note_resize();
    mvFrame_ = MotionVectorFrame{};
    release_under_ui_mv_targets();
+   weatherSystem_.invalidate_external_views();
    underUiRayTraceTexture_ = nullptr;
    underUiRayTraceGiTexture_ = nullptr;
-   uiSlotClean_[0] = uiSlotClean_[1] = uiSlotClean_[2] = false;
+   for (bool &clean : uiSlotClean_) clean = false;
    lastUiHasContent_ = false;
    // The host colour ring is independent of the swapchain; do not keep a slot
    // keyed across the presenter drain and ResizeBuffers.
@@ -821,10 +829,6 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    previousDepthValid_ = false;
    controlDepthReadback_.Reset();
    if (interop_active()) {
-      if (interopPending_) {
-         lastResult_ = E_FAIL;
-         return false;
-      }
       if (!presenter_->resize(widthUsed, heightUsed)) {
          bridgeError_ = presenter_->error();
          if (!presenter_->active()) {
@@ -1023,8 +1027,27 @@ bool OverlayRender::import_color(const ColorFrame &color)
          D3D11_TEXTURE2D_DESC depthDesc{};
          depth->GetDesc(&depthDesc);
          D3D11_SHADER_RESOURCE_VIEW_DESC depthViewDesc{};
-         depthViewDesc.Format = (depthDesc.Format == DXGI_FORMAT_R32_TYPELESS
-            || depthDesc.Format == DXGI_FORMAT_D32_FLOAT) ? DXGI_FORMAT_R32_FLOAT : depthDesc.Format;
+         switch (depthDesc.Format) {
+            case DXGI_FORMAT_R32_TYPELESS:
+            case DXGI_FORMAT_D32_FLOAT:
+               depthViewDesc.Format = DXGI_FORMAT_R32_FLOAT;
+               break;
+            case DXGI_FORMAT_R24G8_TYPELESS:
+            case DXGI_FORMAT_D24_UNORM_S8_UINT:
+               depthViewDesc.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+               break;
+            case DXGI_FORMAT_R32G8X24_TYPELESS:
+            case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+               depthViewDesc.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+               break;
+            case DXGI_FORMAT_R16_TYPELESS:
+            case DXGI_FORMAT_D16_UNORM:
+               depthViewDesc.Format = DXGI_FORMAT_R16_UNORM;
+               break;
+            default:
+               depthViewDesc.Format = depthDesc.Format;
+               break;
+         }
          depthViewDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
          depthViewDesc.Texture2D.MipLevels = 1;
          Pointer<ID3D11ShaderResourceView> depthView;
@@ -1385,23 +1408,38 @@ bool OverlayRender::read_frame_from(ID3D11Texture2D *colourTex, ID3D11Texture2D 
    width = colour.Width;
    height = colour.Height;
    bgra.resize(static_cast<std::size_t>(width) * height * 4);
-   const bool swapRB = colour.Format == DXGI_FORMAT_R8G8B8A8_UNORM
-      || colour.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-      || colour.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS;
+   const auto copy_row_bgra8 = [](DXGI_FORMAT fmt, const std::uint8_t *srcRow, std::uint8_t *dstRow, UINT rowWidth) {
+      if (fmt == DXGI_FORMAT_R10G10B10A2_UNORM || fmt == DXGI_FORMAT_R10G10B10A2_TYPELESS) {
+         const auto *src32 = reinterpret_cast<const std::uint32_t *>(srcRow);
+         for (UINT x = 0; x < rowWidth; ++x) {
+            const std::uint32_t p = src32[x];
+            const std::uint32_t r = ((p & 0x3FFu) * 255u + 511u) / 1023u;
+            const std::uint32_t g = (((p >> 10) & 0x3FFu) * 255u + 511u) / 1023u;
+            const std::uint32_t b = (((p >> 20) & 0x3FFu) * 255u + 511u) / 1023u;
+            const std::uint32_t a = ((p >> 30) & 0x3u) * 85u;
+            dstRow[x * 4u + 0u] = static_cast<std::uint8_t>(b);
+            dstRow[x * 4u + 1u] = static_cast<std::uint8_t>(g);
+            dstRow[x * 4u + 2u] = static_cast<std::uint8_t>(r);
+            dstRow[x * 4u + 3u] = static_cast<std::uint8_t>(a);
+         }
+      } else if (fmt == DXGI_FORMAT_R8G8B8A8_UNORM
+                 || fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                 || fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS) {
+         const auto *src32 = reinterpret_cast<const std::uint32_t *>(srcRow);
+         auto *dst32 = reinterpret_cast<std::uint32_t *>(dstRow);
+         for (UINT x = 0; x < rowWidth; ++x) {
+            const std::uint32_t p = src32[x];
+            dst32[x] = (p & 0xFF00FF00u) | ((p & 0x00FF0000u) >> 16) | ((p & 0x000000FFu) << 16);
+         }
+      } else {
+         std::memcpy(dstRow, srcRow, static_cast<std::size_t>(rowWidth) * 4u);
+      }
+   };
    for (UINT y = 0; y < height; ++y) {
       const auto *srcRow = static_cast<const std::uint8_t *>(mappedColor.pData)
          + static_cast<std::size_t>(y) * mappedColor.RowPitch;
       auto *dstRow = bgra.data() + static_cast<std::size_t>(y) * width * 4;
-      if (!swapRB) {
-         std::memcpy(dstRow, srcRow, static_cast<std::size_t>(width) * 4);
-      } else {
-         const auto *src32 = reinterpret_cast<const std::uint32_t *>(srcRow);
-         auto *dst32 = reinterpret_cast<std::uint32_t *>(dstRow);
-         for (UINT x = 0; x < width; ++x) {
-            const std::uint32_t p = src32[x];
-            dst32[x] = (p & 0xFF00FF00u) | ((p & 0x00FF0000u) >> 16) | ((p & 0x000000FFu) << 16);
-         }
-      }
+      copy_row_bgra8(colour.Format, srcRow, dstRow, width);
    }
    context_->Unmap(recordColor_.Get(), 0);
 
@@ -1467,10 +1505,34 @@ bool OverlayRender::read_texture(ID3D11Texture2D *texture, std::vector<std::uint
    width = colour.Width;
    height = colour.Height;
    bgra.resize(static_cast<std::size_t>(width) * height * 4);
+   const bool isRgb10 = colour.Format == DXGI_FORMAT_R10G10B10A2_UNORM
+      || colour.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS;
+   const bool swapRB = colour.Format == DXGI_FORMAT_R8G8B8A8_UNORM
+      || colour.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+      || colour.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS;
    for (UINT y = 0; y < height; ++y) {
-      std::memcpy(bgra.data() + static_cast<std::size_t>(y) * width * 4,
-         static_cast<const std::uint8_t *>(mapped.pData) + static_cast<std::size_t>(y) * mapped.RowPitch,
-         static_cast<std::size_t>(width) * 4);
+      const auto *srcRow = static_cast<const std::uint8_t *>(mapped.pData)
+         + static_cast<std::size_t>(y) * mapped.RowPitch;
+      auto *dstRow = bgra.data() + static_cast<std::size_t>(y) * width * 4;
+      if (isRgb10) {
+         const auto *src32 = reinterpret_cast<const std::uint32_t *>(srcRow);
+         for (UINT x = 0; x < width; ++x) {
+            const std::uint32_t p = src32[x];
+            dstRow[x * 4u + 0u] = static_cast<std::uint8_t>((((p >> 20) & 0x3FFu) * 255u + 511u) / 1023u);
+            dstRow[x * 4u + 1u] = static_cast<std::uint8_t>((((p >> 10) & 0x3FFu) * 255u + 511u) / 1023u);
+            dstRow[x * 4u + 2u] = static_cast<std::uint8_t>(((p & 0x3FFu) * 255u + 511u) / 1023u);
+            dstRow[x * 4u + 3u] = static_cast<std::uint8_t>(((p >> 30) & 0x3u) * 85u);
+         }
+      } else if (swapRB) {
+         const auto *src32 = reinterpret_cast<const std::uint32_t *>(srcRow);
+         auto *dst32 = reinterpret_cast<std::uint32_t *>(dstRow);
+         for (UINT x = 0; x < width; ++x) {
+            const std::uint32_t p = src32[x];
+            dst32[x] = (p & 0xFF00FF00u) | ((p & 0x00FF0000u) >> 16) | ((p & 0x000000FFu) << 16);
+         }
+      } else {
+         std::memcpy(dstRow, srcRow, static_cast<std::size_t>(width) * 4);
+      }
    }
    context_->Unmap(readback.Get(), 0);
    return true;
@@ -2309,6 +2371,64 @@ const char *OverlayRender::raytracing_status() const
 UINT OverlayRender::raytracing_keyframes() const
 {
    return presenter_ != nullptr ? presenter_->raytracing_keyframes() : 0u;
+}
+
+bool OverlayRender::run_under_ui_weather_pre(ID3D11Texture2D *sceneColour, ID3D11Texture2D *depthTexture, float timeSeconds)
+{
+   if (device_ == nullptr || context_ == nullptr || sceneColour == nullptr) return false;
+   if (!weatherSystem_.wants_pre_fx()) return false;
+   WeatherCameraState cam{};
+   if (cameraInput_.valid) {
+      cam.right[0] = cameraInput_.world_to_view[0];
+      cam.right[1] = cameraInput_.world_to_view[1];
+      cam.right[2] = cameraInput_.world_to_view[2];
+      cam.up[0] = cameraInput_.world_to_view[4];
+      cam.up[1] = cameraInput_.world_to_view[5];
+      cam.up[2] = cameraInput_.world_to_view[6];
+      cam.back[0] = cameraInput_.world_to_view[8];
+      cam.back[1] = cameraInput_.world_to_view[9];
+      cam.back[2] = cameraInput_.world_to_view[10];
+      const float t0 = cameraInput_.world_to_view[3];
+      const float t1 = cameraInput_.world_to_view[7];
+      const float t2 = cameraInput_.world_to_view[11];
+      cam.position[0] = -(cam.right[0] * t0 + cam.up[0] * t1 + cam.back[0] * t2);
+      cam.position[1] = -(cam.right[1] * t0 + cam.up[1] * t1 + cam.back[1] * t2);
+      cam.position[2] = -(cam.right[2] * t0 + cam.up[2] * t1 + cam.back[2] * t2);
+      cam.projX = cameraInput_.projection_x;
+      cam.projY = cameraInput_.projection_y;
+      cam.nearPlane = cameraInput_.near_plane;
+      cam.valid = true;
+   }
+   return weatherSystem_.apply_pre_fx(device_.Get(), context_.Get(), sceneColour, depthTexture, cam, timeSeconds);
+}
+
+bool OverlayRender::run_under_ui_weather_post(ID3D11Texture2D *sceneColour, ID3D11Texture2D *depthTexture, float timeSeconds)
+{
+   if (device_ == nullptr || context_ == nullptr || sceneColour == nullptr) return false;
+   if (!weatherSystem_.wants_post_fx()) return false;
+   WeatherCameraState cam{};
+   if (cameraInput_.valid) {
+      cam.right[0] = cameraInput_.world_to_view[0];
+      cam.right[1] = cameraInput_.world_to_view[1];
+      cam.right[2] = cameraInput_.world_to_view[2];
+      cam.up[0] = cameraInput_.world_to_view[4];
+      cam.up[1] = cameraInput_.world_to_view[5];
+      cam.up[2] = cameraInput_.world_to_view[6];
+      cam.back[0] = cameraInput_.world_to_view[8];
+      cam.back[1] = cameraInput_.world_to_view[9];
+      cam.back[2] = cameraInput_.world_to_view[10];
+      const float t0 = cameraInput_.world_to_view[3];
+      const float t1 = cameraInput_.world_to_view[7];
+      const float t2 = cameraInput_.world_to_view[11];
+      cam.position[0] = -(cam.right[0] * t0 + cam.up[0] * t1 + cam.back[0] * t2);
+      cam.position[1] = -(cam.right[1] * t0 + cam.up[1] * t1 + cam.back[1] * t2);
+      cam.position[2] = -(cam.right[2] * t0 + cam.up[2] * t1 + cam.back[2] * t2);
+      cam.projX = cameraInput_.projection_x;
+      cam.projY = cameraInput_.projection_y;
+      cam.nearPlane = cameraInput_.near_plane;
+      cam.valid = true;
+   }
+   return weatherSystem_.apply_post_fx(device_.Get(), context_.Get(), sceneColour, depthTexture, cam, timeSeconds);
 }
 
 bool OverlayRender::run_under_ui_raytracing(ID3D11Texture2D *sceneColour, std::uint64_t frame,

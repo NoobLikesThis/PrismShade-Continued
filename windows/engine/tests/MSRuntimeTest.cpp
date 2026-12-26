@@ -8,6 +8,7 @@
 //   depth_test.fx    the supplied depth buffer as the DEPTH semantic
 
 #include "MSEffectRuntime.h"
+#include "MSEffectCompiler.h"
 #include "MSEffectIni.h"
 #include "MSImage.h"
 
@@ -831,6 +832,178 @@ int main(int argc, char **argv) {
    }
 
    runtime.shutdown();
+
+   // --- bug-audit regression checks (BUG-001, BUG-002, BUG-003, BUG-004, BUG-008, BUG-011) ---
+   {
+      std::error_code ignored;
+      const std::filesystem::path audit_root = std::filesystem::current_path() / L"audit-utf8-\u0442\u0435\u0441\u0442-\u65e5\u672c";
+      std::filesystem::remove_all(audit_root, ignored);
+      std::filesystem::create_directories(audit_root / L"Shaders", ignored);
+      std::filesystem::create_directories(audit_root / L"Textures", ignored);
+      std::filesystem::create_directories(audit_root / L"Cache", ignored);
+
+      // BUG-001 & BUG-004: Unicode path INI save/load leaves no temp files and resolves UTF-8 search paths.
+      {
+         const std::filesystem::path ini_path = audit_root / L"PrismShadeEngine.ini";
+         MSEffectIni engine_ini;
+         engine_ini.set("GENERAL", "EffectSearchPaths", (audit_root / L"Shaders").u8string());
+         engine_ini.set("GENERAL", "TextureSearchPaths", (audit_root / L"Textures").u8string());
+         engine_ini.set("GENERAL", "PresetPath", (audit_root / L"preset_a.ini").u8string());
+         std::string save_err;
+         check(engine_ini.save(ini_path, &save_err), "BUG-001/004: INI saves through non-ASCII path");
+
+         bool found_tmp = false;
+         for (std::filesystem::directory_iterator it(audit_root, ignored), end; it != end && !ignored; it.increment(ignored)) {
+            const std::string fname = it->path().filename().u8string();
+            if (fname.find(".tmp") != std::string::npos) {
+               found_tmp = true;
+            }
+         }
+         check(!found_tmp, "BUG-004: atomic INI save leaves no .tmp files behind");
+
+         // Write a 2x2 solid green PPM for BUG-011 deferred mipmapped source texture upload
+         // and a shader testing BUG-002 (float4 date), BUG-003 (preset uniform reset), and BUG-011.
+         {
+            std::ofstream ppm(audit_root / L"Textures" / L"mip_green.ppm", std::ios::binary | std::ios::trunc);
+            ppm << "P6\n2 2\n255\n";
+            for (int p = 0; p < 4; ++p) {
+               const unsigned char rgb[3] = {0, 255, 0};
+               ppm.write(reinterpret_cast<const char *>(rgb), 3);
+            }
+         }
+         {
+            std::ofstream fx(audit_root / L"Shaders" / L"audit_probe_\u0444\u0445.fx", std::ios::binary | std::ios::trunc);
+            fx << "uniform float4 CurrentDate < source = \"date\"; >;\n"
+               << "uniform float CustomGain = 0.25;\n"
+               << "uniform float UninitGain;\n"
+               << "texture MipSourceTex < source = \"mip_green.ppm\"; > { Width = 2; Height = 2; MipLevels = 2; Format = RGBA8; };\n"
+               << "sampler MipSourceSamp { Texture = MipSourceTex; };\n"
+               << "void VS(in uint id : SV_VertexID, out float4 pos : SV_Position, out float2 uv : TEXCOORD) {\n"
+               << "   uv = float2((id << 1) & 2, id & 2);\n"
+               << "   pos = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);\n"
+               << "}\n"
+               << "float4 PS(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target {\n"
+               << "   float year_ok = (CurrentDate.x >= 2020.0 && CurrentDate.y >= 1.0 && CurrentDate.y <= 12.0) ? 1.0 : 0.0;\n"
+               << "   float green_src = tex2D(MipSourceSamp, uv).g;\n"
+               << "   return float4(year_ok, green_src, CustomGain, 1.0);\n"
+               << "}\n"
+               << "float4 PSNoop(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target { return float4(0, 1, 0, 1); }\n"
+               << "technique AuditProbe {\n"
+               << "   pass P0 { VertexShader = VS; PixelShader = PS; }\n"
+               << "}\n"
+               << "technique TouchRTDisabled {\n"
+               << "   pass TouchRT { VertexShader = VS; PixelShader = PSNoop; RenderTarget = MipSourceTex; }\n"
+               << "}\n";
+         }
+         const std::string fx_u8 = (audit_root / L"Shaders" / L"audit_probe_\u0444\u0445.fx").filename().u8string();
+         {
+            MSEffectIni preset_a;
+            preset_a.set("", "Techniques", "AuditProbe@" + fx_u8);
+            preset_a.set("", "TechniqueSorting", "AuditProbe@" + fx_u8);
+            preset_a.set(fx_u8, "CustomGain", "0.9");
+            preset_a.set(fx_u8, "UninitGain", "0.75");
+            check(preset_a.save(audit_root / L"preset_a.ini"), "BUG-003: preset A saved");
+
+            MSEffectIni preset_b;
+            preset_b.set("", "Techniques", "AuditProbe@" + fx_u8);
+            preset_b.set("", "TechniqueSorting", "AuditProbe@" + fx_u8);
+            check(preset_b.save(audit_root / L"preset_b.ini"), "BUG-003: preset B saved");
+         }
+
+         MSEffectRuntime audit_rt;
+         std::string audit_err;
+         check(audit_rt.initialize(device.Get(), context.Get(), &audit_err), "audit runtime initialized");
+         check(audit_rt.load_settings_ini(ini_path, &audit_err),
+               "BUG-001: load_settings_ini resolves UTF-8 non-ASCII paths");
+         const bool audit_loaded = audit_rt.load_effects(kWidth, kHeight, &audit_err);
+         if (!audit_loaded) {
+            std::printf("audit_err: %s\n", audit_err.c_str());
+         }
+         check(audit_loaded,
+               "BUG-001/011: load_effects compiles non-ASCII .fx and queues mip source upload");
+
+         uint64_t gain_handle = 0;
+         uint64_t uninit_handle = 0;
+         check(find_uniform(audit_rt, fx_u8, "CustomGain", gain_handle)
+               && find_uniform(audit_rt, fx_u8, "UninitGain", uninit_handle),
+               "BUG-001: uniforms discovered for non-ASCII .fx");
+
+         float gain_val = 0.0f;
+         float uninit_val = 0.0f;
+         check(audit_rt.get_uniform_bytes(gain_handle, &gain_val, sizeof(gain_val)) && close_to(gain_val, 0.9f, 0.01f),
+               "BUG-003: preset A sets CustomGain=0.9");
+         check(audit_rt.get_uniform_bytes(uninit_handle, &uninit_val, sizeof(uninit_val)) && close_to(uninit_val, 0.75f, 0.01f),
+               "BUG-003: preset A sets UninitGain=0.75");
+
+         // Switch to Preset B (which omits both uniforms): both MUST reset to defaults (0.25 and 0.0).
+         check(audit_rt.load_preset(audit_root / L"preset_b.ini", &audit_err),
+               "BUG-003: preset B loaded");
+         check(audit_rt.get_uniform_bytes(gain_handle, &gain_val, sizeof(gain_val)) && close_to(gain_val, 0.25f, 0.01f),
+               "BUG-003: switching presets resets initialized uniform to default");
+         check(audit_rt.get_uniform_bytes(uninit_handle, &uninit_val, sizeof(uninit_val)) && close_to(uninit_val, 0.0f, 0.01f),
+               "BUG-003: switching presets resets uninitialized uniform to zero");
+
+         // Render: verify BUG-002 (float4 date writes real floats) and BUG-011 (mipmapped source texture uploaded on render thread).
+         context->ClearRenderTargetView(color_view.Get(), clear_color);
+         audit_rt.render(color.Get(), depth.Get(), 1.0, 1.0 / 60.0, 1);
+         float audit_pixel[4] = {};
+         check(read_center(device.Get(), context.Get(), color.Get(), audit_pixel), "audit probe pixel read back");
+         check(close_to(audit_pixel[0], 1.0f, 0.02f),
+               "BUG-002: Special::date supplies real float4 values instead of int32 denormals");
+         check(close_to(audit_pixel[1], 1.0f, 0.02f),
+               "BUG-011: deferred mipmapped source texture uploaded cleanly on render thread");
+         check(close_to(audit_pixel[2], 0.25f, 0.02f),
+               "BUG-003: rendered shader uses Preset B default uniform value");
+
+         audit_rt.shutdown();
+      }
+
+      // BUG-008: shader disk cache hash includes include_paths so a higher-priority
+      // overriding header does not hit a stale cache entry.
+      {
+         const std::filesystem::path inc_low = audit_root / L"inc_low";
+         const std::filesystem::path inc_high = audit_root / L"inc_high";
+         const std::filesystem::path cache_dir = audit_root / L"Cache";
+         std::filesystem::create_directories(inc_low, ignored);
+         std::filesystem::create_directories(inc_high, ignored);
+         {
+            std::ofstream h(inc_low / L"val.fxh", std::ios::binary | std::ios::trunc);
+            h << "#define TEST_VAL 0.25\n";
+         }
+         {
+            std::ofstream h(inc_high / L"val.fxh", std::ios::binary | std::ios::trunc);
+            h << "#define TEST_VAL 0.75\n";
+         }
+         const std::filesystem::path src = audit_root / L"inc_test.fx";
+         {
+            std::ofstream fx(src, std::ios::binary | std::ios::trunc);
+            fx << "#include \"val.fxh\"\n"
+               << "uniform float OutVal = TEST_VAL;\n"
+               << "void VS(in uint id : SV_VertexID, out float4 pos : SV_Position) { pos = float4(0, 0, 0, 1); }\n"
+               << "float4 PS(float4 pos : SV_Position) : SV_Target { return float4(OutVal, 0, 0, 1); }\n"
+               << "technique T { pass P { VertexShader = VS; PixelShader = PS; } }\n";
+         }
+
+         MSEffectCompileRequest req;
+         req.source_file = src;
+         req.buffer_width = kWidth;
+         req.buffer_height = kHeight;
+         req.cache_directory = cache_dir;
+         req.include_paths = {inc_low};
+         const MSEffectCompileResult r1 = ms_effect_compile(req);
+         check(r1.success && !r1.module.uniforms.empty()
+               && close_to(r1.module.uniforms[0].initializer_value.as_float[0], 0.25f, 0.001f),
+               "BUG-008: initial compile with inc_low produces 0.25");
+
+         req.include_paths = {inc_high, inc_low};
+         const MSEffectCompileResult r2 = ms_effect_compile(req);
+         check(r2.success && !r2.module.uniforms.empty()
+               && close_to(r2.module.uniforms[0].initializer_value.as_float[0], 0.75f, 0.001f),
+               "BUG-008: prepending inc_high invalidates disk cache and compiles 0.75");
+      }
+
+      std::filesystem::remove_all(audit_root, ignored);
+   }
 
    // --- malformed INI and image limits ---
    {

@@ -1217,6 +1217,11 @@ bool InteropPresenter::ensure_ss_output(UINT width, UINT height)
 {
    if (width == 0 || height == 0 || !device12_ || !srvHeap_) return false;
    if (ssOutput_ && ssWidth_ == width && ssHeight_ == height) return true;
+   if (ssOutput_) {
+      // Drain in-flight GPU work before releasing ssOutput_ and overwriting
+      // its live SRV descriptors in the shader-visible descriptor heap.
+      drain();
+   }
    ssOutput_.Reset();
    ssWidth_ = 0;
    ssHeight_ = 0;

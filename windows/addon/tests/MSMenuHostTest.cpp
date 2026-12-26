@@ -234,9 +234,39 @@ int main(int argc, char **argv) {
 
    context->Unmap(staging.Get(), 0);
    menu_shutdown();
+
+   // BUG-027 / BUG-028 / BUG-001 regression: shutdown resets transient menu state
+   // and a clean re-initialization (including under a non-ASCII addon directory)
+   // works without stale state, ImGui teardown races, or ANSI path throws.
+   if (menu_open()) {
+      std::printf("FAIL menu stayed open after shutdown\n");
+      return 1;
+   }
+   std::filesystem::path unicode_dir = temporary / L"reinit-\u0442\u0435\u0441\u0442-caf\u00E9";
+   std::filesystem::create_directories(unicode_dir);
+   std::wstring unicode_dir_w = unicode_dir.wstring();
+   host.addon_directory = unicode_dir_w.c_str();
+   if (!menu_init(&host)) {
+      std::printf("FAIL menu re-init\n");
+      return 1;
+   }
+   if (menu_open()) {
+      std::printf("FAIL menu started open on re-init\n");
+      return 1;
+   }
+   menu_toggle();
+   if (!menu_open()) {
+      std::printf("FAIL menu toggle on re-init\n");
+      return 1;
+   }
+   menu_render(target.Get());
+   menu_shutdown();
+
    FreeLibrary(addon);
    DestroyWindow(window);
    UnregisterClassW(window_class.lpszClassName, instance);
+   std::error_code cleanup_ec;
+   std::filesystem::remove_all(temporary, cleanup_ec);
 
    std::printf("menu pixels drawn: %zu\n", lit);
 

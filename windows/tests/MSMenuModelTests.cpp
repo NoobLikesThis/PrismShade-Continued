@@ -375,16 +375,21 @@ static void test_recording_effect_prefs()
 
 static void test_preset_files()
 {
-   std::filesystem::path folder = std::filesystem::temp_directory_path() / "prismshade-menu-presets-test";
+   std::filesystem::path folder = std::filesystem::temp_directory_path() / L"prismshade-menu-presets-test";
    std::filesystem::remove_all(folder);
    std::filesystem::create_directories(folder);
-   std::ofstream(folder / "b-look.ini") << "[x]\n";
-   std::ofstream(folder / "A-look.ini") << "[x]\n";
-   std::ofstream(folder / "notes.txt") << "no\n";
+   std::ofstream(folder / L"b-look.ini") << "[x]\n";
+   std::ofstream(folder / L"A-look.ini") << "[x]\n";
+   std::ofstream(folder / L"Upper.INI") << "[x]\n";
+   std::ofstream(folder / L"caf\u00E9-\u0442\u0435\u0441\u0442.INI") << "[x]\n";
+   std::ofstream(folder / L"notes.txt") << "no\n";
 
    std::vector<std::filesystem::path> files = preset_files(folder);
-   require(files.size() == 2, "only .ini files are presets");
-   require(files[0].filename() == "A-look.ini" && files[1].filename() == "b-look.ini", "presets sort by name without regard to case");
+   require(files.size() == 4, "all .ini/.INI files including non-ASCII names are listed as presets");
+   require(files[0].filename() == L"A-look.ini" && files[1].filename() == L"b-look.ini",
+      "presets sort by name without regard to case");
+   require(files[2].filename() == L"caf\u00E9-\u0442\u0435\u0441\u0442.INI" && files[3].filename() == L"Upper.INI",
+      "uppercase .INI and non-ASCII preset names sort cleanly without throwing");
    std::filesystem::remove_all(folder);
    require(preset_files(folder).empty(), "a missing folder lists nothing");
 }

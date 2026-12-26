@@ -101,6 +101,17 @@ function EffectsStep({ onBack, onNext }: { onBack: () => void; onNext: () => voi
    const [kitReady, setKitReady] = useState<boolean | null>(null);
    const [catalogLoaded, setCatalogLoaded] = useState(false);
    const installActive = useRef(false);
+   const mounted = useRef(true);
+   const unlistenRef = useRef<UnlistenFn | null>(null);
+
+   useEffect(() => {
+      mounted.current = true;
+      return () => {
+         mounted.current = false;
+         unlistenRef.current?.();
+         unlistenRef.current = null;
+      };
+   }, []);
 
    useEffect(() => {
       const controller = new AbortController();
@@ -167,15 +178,23 @@ function EffectsStep({ onBack, onNext }: { onBack: () => void; onNext: () => voi
       let unlisten: UnlistenFn | undefined;
       try {
          unlisten = await listen<{ collection: string; index: number; total: number }>("shader-install-progress", ({ payload }) => {
+            if (!mounted.current || !installActive.current) return;
             setProgress({
                message: payload.total > 0 ? `${payload.collection} · ${payload.index} of ${payload.total}` : payload.collection,
                value: payload.total > 0 ? Math.max(0.05, payload.index / payload.total) : 0.08,
             });
          });
+         if (!mounted.current) {
+            unlisten();
+            unlisten = undefined;
+            return;
+         }
+         unlistenRef.current = unlisten;
 
          const response = await installShaders(
             chosenStats.missing.map((entry) => ({ name: entry.name, githubUrl: entry.github_url })),
          );
+         if (!mounted.current) return;
          setInstalled((previous) => new Set([...previous, ...response.installed]));
 
          if (response.failed.length > 0) {
@@ -187,11 +206,18 @@ function EffectsStep({ onBack, onNext }: { onBack: () => void; onNext: () => voi
             onNext();
          }
       } catch (failure) {
-         setError(`Download failed: ${String(failure)}. You can retry or skip for now.`);
+         if (mounted.current) {
+            setError(`Download failed: ${String(failure)}. You can retry or skip for now.`);
+         }
       } finally {
          unlisten?.();
-         setProgress(null);
-         setInstalling(false);
+         if (unlistenRef.current === unlisten) {
+            unlistenRef.current = null;
+         }
+         if (mounted.current) {
+            setProgress(null);
+            setInstalling(false);
+         }
          installActive.current = false;
       }
    }

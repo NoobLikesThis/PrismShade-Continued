@@ -235,7 +235,8 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
          const std::filesystem::path profile = std::filesystem::path(local)
             / L"PrismShade" / L"user-effects";
          const auto add = [](const std::filesystem::path &path, std::vector<std::filesystem::path> &into) {
-            if (std::filesystem::is_directory(path)
+            std::error_code ec;
+            if (std::filesystem::is_directory(path, ec) && !ec
                 && std::find(into.begin(), into.end(), path) == into.end()) {
                into.push_back(path);
             }
@@ -706,16 +707,14 @@ void proxy_effects_shutdown() {
    }
 
    if (host().loader.joinable()) {
-      if (host().loader_running.load(std::memory_order_acquire)) {
-         // A compile can run for minutes and the runtime has no cancel.  The
-         // worker holds its own reference to the runtime, so let it finish
-         // alone instead of freezing the overlay's exit; the generation bump
-         // keeps its completion from touching a later loader's flags.
-         host().loader_generation.fetch_add(1, std::memory_order_acq_rel);
-         host().loader.detach();
-      } else {
-         host().loader.join();
+      // Cooperatively cancel any active compile and join cleanly before
+      // shutting down the runtime or allowing the caller to destroy D3D11
+      // objects — detaching left the worker dereferencing freed D3D11 state.
+      host().loader_generation.fetch_add(1, std::memory_order_acq_rel);
+      if (host().runtime != nullptr) {
+         host().runtime->cancel_load();
       }
+      host().loader.join();
    }
    host().effects_ready.store(false, std::memory_order_release);
    host().loader_running.store(false, std::memory_order_release);
@@ -726,7 +725,10 @@ void proxy_effects_shutdown() {
    }
 
    host().addon_ready = false;
-   host().runtime.reset();
+   if (host().runtime != nullptr) {
+      host().runtime->shutdown();
+      host().runtime.reset();
+   }
 
    if (host().addon != nullptr) {
       FreeLibrary(host().addon);

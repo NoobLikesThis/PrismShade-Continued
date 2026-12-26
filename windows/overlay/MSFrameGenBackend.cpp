@@ -597,7 +597,7 @@ bool preload_and_patch_nvngx_mfg(const std::filesystem::path &pluginDir,
       const std::filesystem::path path = pluginDir / L"nvngx_dlssg.dll";
       std::error_code ec;
       if (!std::filesystem::exists(path, ec)) {
-         if (error != nullptr) *error = "nvngx_dlssg.dll is not present in " + pluginDir.string();
+         if (error != nullptr) *error = "nvngx_dlssg.dll is not present in " + pluginDir.u8string();
          return false;
       }
       module = LoadLibraryW(path.c_str());
@@ -639,7 +639,7 @@ public:
       std::error_code ec;
       if (!std::filesystem::exists(interposerPath, ec)) {
          if (reason != nullptr) {
-            *reason = "Streamline DLLs not found in " + pluginDir_.string();
+            *reason = "Streamline DLLs not found in " + pluginDir_.u8string();
          }
          return false;
       }
@@ -1367,7 +1367,7 @@ public:
       std::error_code ec;
       if (!std::filesystem::exists(loaderPath, ec) || !std::filesystem::exists(fgDllPath, ec)) {
          if (reason != nullptr) {
-            *reason = "FidelityFX FSR 3.1 DLLs not found in " + pluginDir_.string();
+            *reason = "FidelityFX FSR 3.1 DLLs not found in " + pluginDir_.u8string();
          }
          return false;
       }
@@ -1482,8 +1482,13 @@ public:
          (void)api_.ffxDispatch(&swapChainContext_, &waitDesc.header);
       }
       if (upscaleContext_ != nullptr) {
+         drain_gpu_queue();
          (void)api_.ffxDestroyContext(&upscaleContext_, nullptr);
          upscaleContext_ = nullptr;
+         upscaleMaxRenderW_ = 0;
+         upscaleMaxRenderH_ = 0;
+         upscaleMaxOutW_ = 0;
+         upscaleMaxOutH_ = 0;
       }
       (void)api_.ffxDestroyContext(&fgContext_, nullptr);
       fgContext_ = nullptr;
@@ -1560,7 +1565,7 @@ public:
          deltaMs = static_cast<float>(std::clamp(elapsed, 1.0, 100.0));
       }
       lastQpc_ = now;
-      lastReset_ = input.mvFrame->reset;
+      lastReset_.store(input.mvFrame->reset, std::memory_order_release);
 
       ffxDispatchDescFrameGenerationPrepareV2 prep{};
       prep.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
@@ -1605,7 +1610,7 @@ public:
          return;
       }
       const ffxReturnCode_t prepRes = api_.ffxDispatch(&fgContext_, &prep.header);
-      lastStatus_ = prepRes;
+      lastStatus_.store(prepRes, std::memory_order_relaxed);
       if (prepRes != FFX_API_RETURN_OK) {
          generatingThisFrame_ = false;
          wasGenerating_ = false;
@@ -1632,8 +1637,9 @@ public:
       if (!SUCCEEDED(presentResult)) return;
       ++realFrames_;
       ++presentedFrames_;
+      const std::uint64_t genNow = generatedFrames_.load(std::memory_order_acquire);
       if (generatingThisFrame_) {
-         if (generatedFrames_ > lastGeneratedBeforePresent_) {
+         if (genNow > lastGeneratedBeforePresent_) {
             consecutiveNoGen_ = 0;
          } else {
             if (consecutiveNoGen_ < 100u) ++consecutiveNoGen_;
@@ -1642,7 +1648,7 @@ public:
       } else {
          consecutiveNoGen_ = 0;
       }
-      lastGeneratedBeforePresent_ = generatedFrames_;
+      lastGeneratedBeforePresent_ = genNow;
    }
 
    void shutdown() override
@@ -1668,6 +1674,7 @@ public:
 
    FrameGenTelemetry telemetry() const override
    {
+      const std::uint64_t gen = generatedFrames_.load(std::memory_order_acquire);
       FrameGenTelemetry out{};
       out.backendName = name();
       out.active = active_;
@@ -1676,29 +1683,46 @@ public:
       out.dlaaActiveThisFrame = dlaaActiveThisFrame_ || standaloneDlaaActive_;
       out.multiplier = generatingThisFrame_ ? 2u : 1u;
       out.maxFramesToGenerate = 1u;
-      out.lastStatus = lastStatus_;
+      out.lastStatus = lastStatus_.load(std::memory_order_relaxed);
       out.realFrames = realFrames_;
-      out.presentedFrames = presentedFrames_ + generatedFrames_;
-      out.generatedFrames = generatedFrames_;
+      out.presentedFrames = presentedFrames_ + gen;
+      out.generatedFrames = gen;
       out.detail = detail_;
       return out;
    }
 
 private:
+   void drain_gpu_queue()
+   {
+      if (device_ == nullptr || !queue_) return;
+      Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+      if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())))) return;
+      HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      if (ev == nullptr) return;
+      if (SUCCEEDED(queue_->Signal(fence.Get(), 1))) {
+         if (fence->GetCompletedValue() < 1) {
+            if (SUCCEEDED(fence->SetEventOnCompletion(1, ev))) {
+               WaitForSingleObject(ev, 2000);
+            }
+         }
+      }
+      CloseHandle(ev);
+   }
+
    static ffxReturnCode_t frame_gen_dispatch_callback(ffxDispatchDescFrameGeneration *params, void *userCtx)
    {
       auto *self = static_cast<Fsr31Backend *>(userCtx);
       if (self == nullptr || params == nullptr || self->fgContext_ == nullptr) {
          return FFX_API_RETURN_ERROR_PARAMETER;
       }
-      params->reset = self->lastReset_;
+      params->reset = self->lastReset_.load(std::memory_order_acquire);
       params->backbufferTransferFunction = FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
       params->minMaxLuminance[0] = 0.0f;
       params->minMaxLuminance[1] = 1000.0f;
       const ffxReturnCode_t res = self->api_.ffxDispatch(&self->fgContext_, &params->header);
-      self->lastStatus_ = res;
+      self->lastStatus_.store(res, std::memory_order_relaxed);
       if (res == FFX_API_RETURN_OK && params->numGeneratedFrames > 0) {
-         self->generatedFrames_ += params->numGeneratedFrames;
+         self->generatedFrames_.fetch_add(params->numGeneratedFrames, std::memory_order_release);
       }
       return res;
    }
@@ -1745,12 +1769,18 @@ private:
       const UINT oW = maxOutW > 0 ? maxOutW : width_;
       const UINT oH = maxOutH > 0 ? maxOutH : height_;
       if (device_ == nullptr || rW == 0 || rH == 0 || oW == 0 || oH == 0) return false;
-      if (upscaleContext_ != nullptr && upscaleMaxOutW_ == oW && upscaleMaxOutH_ == oH) {
+      if (upscaleContext_ != nullptr && upscaleMaxOutW_ == oW && upscaleMaxOutH_ == oH
+          && upscaleMaxRenderW_ >= rW && upscaleMaxRenderH_ >= rH) {
          return true;
       }
       if (upscaleContext_ != nullptr) {
+         drain_gpu_queue();
          (void)api_.ffxDestroyContext(&upscaleContext_, nullptr);
          upscaleContext_ = nullptr;
+         upscaleMaxRenderW_ = 0;
+         upscaleMaxRenderH_ = 0;
+         upscaleMaxOutW_ = 0;
+         upscaleMaxOutH_ = 0;
       }
       ffxCreateBackendDX12Desc backendDesc{};
       backendDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
@@ -1772,10 +1802,14 @@ private:
       const ffxReturnCode_t res = api_.ffxCreateContext(&upscaleContext_, &upCreate.header, nullptr);
       if (res != FFX_API_RETURN_OK || upscaleContext_ == nullptr) {
          upscaleContext_ = nullptr;
+         upscaleMaxRenderW_ = 0;
+         upscaleMaxRenderH_ = 0;
          upscaleMaxOutW_ = 0;
          upscaleMaxOutH_ = 0;
          return false;
       }
+      upscaleMaxRenderW_ = rW;
+      upscaleMaxRenderH_ = rH;
       upscaleMaxOutW_ = oW;
       upscaleMaxOutH_ = oH;
       return true;
@@ -1861,7 +1895,7 @@ private:
       cfg.generationRect = {0, 0, static_cast<int32_t>(width_), static_cast<int32_t>(height_)};
       cfg.frameID = frameId;
       const ffxReturnCode_t res = api_.ffxConfigure(&fgContext_, &cfg.header);
-      if (res != FFX_API_RETURN_OK) lastStatus_ = res;
+      if (res != FFX_API_RETURN_OK) lastStatus_.store(res, std::memory_order_relaxed);
       return res == FFX_API_RETURN_OK;
    }
 
@@ -1887,6 +1921,8 @@ private:
    ffxContext swapChainContext_ = nullptr;
    ffxContext fgContext_ = nullptr;
    ffxContext upscaleContext_ = nullptr;
+   UINT upscaleMaxRenderW_ = 0;
+   UINT upscaleMaxRenderH_ = 0;
    UINT upscaleMaxOutW_ = 0;
    UINT upscaleMaxOutH_ = 0;
    UINT width_ = 0;
@@ -1905,12 +1941,12 @@ private:
    std::uint32_t staleColourStreak_ = 0;
    bool dlaaActiveThisFrame_ = false;
    bool standaloneDlaaActive_ = false;
-   bool lastReset_ = true;
-   std::uint32_t lastStatus_ = 0;
+   std::atomic<bool> lastReset_{true};
+   std::atomic<std::uint32_t> lastStatus_{0};
    std::uint32_t consecutiveNoGen_ = 0;
    std::uint64_t realFrames_ = 0;
    std::uint64_t presentedFrames_ = 0;
-   std::uint64_t generatedFrames_ = 0;
+   std::atomic<std::uint64_t> generatedFrames_{0};
    std::uint64_t lastGeneratedBeforePresent_ = 0;
    std::string detail_;
 };

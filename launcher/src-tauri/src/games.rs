@@ -165,16 +165,12 @@ fn read_disk_cache(path: &std::path::Path) -> Option<(u64, GamesFeed)> {
 }
 
 fn write_disk_cache(path: &std::path::Path, saved_at: u64, feed: &GamesFeed) {
-   let Some(parent) = path.parent() else { return; };
-   if fs::create_dir_all(parent).is_err() {
-      return;
-   }
    let cache = DiskCache {
       saved_at,
       feed: feed.clone(),
    };
    let Ok(text) = serde_json::to_string(&cache) else { return; };
-   let _ = fs::write(path, text);
+   let _ = crate::settings::write_atomic(path, text.as_bytes());
 }
 
 fn memory_get(now: u64) -> Option<GamesFeed> {

@@ -110,6 +110,7 @@ constexpr wchar_t kImportTitle[] = L"Import custom presets";
 
 enum class Page {
    home,
+   weather,
    performance,
    dlss5,
    settings,
@@ -279,6 +280,8 @@ struct FrameStats {
    bool pacing_sent = false;
    std::uint32_t sent_framegen = 0;
    bool framegen_sent = false;
+   prismshade::windows::OverlayWeatherSettings sent_weather{};
+   bool weather_sent = false;
 };
 
 struct MenuState {
@@ -290,6 +293,7 @@ struct MenuState {
    // publishes its result by setting `effect_import_finished`.
    bool effect_import_running = false;
    std::atomic<bool> effect_import_finished{false};
+   std::atomic<DWORD> effect_import_thread_id{0};
    HRESULT effect_import_result = S_OK;
    HWND effect_import_owner = nullptr;
    std::vector<fs::path> effect_import_files;
@@ -1562,6 +1566,7 @@ DWORD WINAPI effect_picker_thread(LPVOID parameter)
 {
    HMODULE module = static_cast<HMODULE>(parameter);
    MenuState &menu = state();
+   menu.effect_import_thread_id.store(GetCurrentThreadId());
 
    PickResult picked = pick_effect_files(menu.effect_import_owner);
    menu.effect_import_result = picked.result;
@@ -1596,12 +1601,14 @@ void start_effect_import(effect_runtime *runtime)
    menu.effect_import_result = S_OK;
    menu.effect_import_files.clear();
    menu.effect_import_finished.store(false);
+   menu.effect_import_thread_id.store(0);
    menu.effect_import_running = true;
 
    HANDLE thread = CreateThread(nullptr, 0, effect_picker_thread, module, 0, nullptr);
 
    if (thread == nullptr) {
       menu.effect_import_running = false;
+      menu.effect_import_thread_id.store(0);
       FreeLibrary(module);
       menu.effect_import_notice = "Windows could not open the file picker.";
       menu.effect_import_notice_at = ImGui::GetTime();
@@ -1621,6 +1628,7 @@ void poll_effect_import(effect_runtime *runtime)
    }
 
    menu.effect_import_running = false;
+   menu.effect_import_thread_id.store(0);
 
    if (SUCCEEDED(menu.effect_import_result) && !menu.effect_import_files.empty()) {
       import_effects(runtime, menu.effect_import_files);
@@ -3441,16 +3449,19 @@ void write_config_chord(effect_runtime *runtime, const KeyActionInfo &info, cons
    prism::set_config_value(runtime, "INPUT", info.name, key_chord_value(chord).c_str());
 }
 
-// Over the game the overlay draws in a layered window of its own class; the
-// setup preview's window is an ordinary one, and any other host is neither.
+// Over the game the overlay draws in a tool window of its own class (layered
+// in bitblt mode, or non-layered when the D3D12 flip-model bridge strips
+// WS_EX_LAYERED); the setup preview's window is an ordinary WS_OVERLAPPEDWINDOW,
+// and any other host is neither.
 bool is_game_overlay(HWND window)
 {
    wchar_t name[64]{};
    bool named = window != nullptr && GetClassNameW(window, name, 64) != 0;
    bool is_overlay = named && std::wcscmp(name, prismshade::windows::RendererWindowClass) == 0;
-   bool is_layered = is_overlay && (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED) != 0;
+   LONG_PTR ex_style = is_overlay ? GetWindowLongPtrW(window, GWL_EXSTYLE) : 0;
+   bool is_game = is_overlay && ((ex_style & (WS_EX_TOOLWINDOW | WS_EX_LAYERED)) != 0);
 
-   return is_layered;
+   return is_game;
 }
 
 void log_keys(prism::log::level level, const std::string &line)
@@ -4497,6 +4508,47 @@ void update_framegen_config()
    stats.framegen_sent = true;
 }
 
+void update_weather_config()
+{
+   MenuState &menu = state();
+   FrameStats &stats = menu.frame_stats;
+   const Keybinds &keys = menu.keybinds;
+
+   if (keys.game_window == nullptr || keys.input_message == 0) {
+      return;
+   }
+
+   prismshade::windows::OverlayWeatherSettings cfg{};
+   cfg.size = sizeof(cfg);
+   cfg.enabled = menu.prefs.weather_enabled ? 1u : 0u;
+   cfg.weather_preset = static_cast<std::uint32_t>(std::clamp(menu.prefs.weather_preset, 0, 8));
+   cfg.skybox_mode = static_cast<std::uint32_t>(std::clamp(menu.prefs.skybox_mode, 0, 7));
+   cfg.intensity = std::clamp(menu.prefs.weather_intensity, 0.0f, 1.0f);
+   cfg.wind = std::clamp(menu.prefs.weather_wind, 0.0f, 1.0f);
+   cfg.particle_size = std::clamp(menu.prefs.weather_particle_size, 0.0f, 1.0f);
+   cfg.surface_effect = std::clamp(menu.prefs.weather_surface_effect, 0.0f, 1.0f);
+   cfg.fog_density = std::clamp(menu.prefs.weather_fog_density, 0.0f, 1.0f);
+   cfg.sun_bloom = std::clamp(menu.prefs.weather_sun_bloom, 0.0f, 1.0f);
+   cfg.sun_elevation = std::clamp(menu.prefs.weather_sun_elevation, 0.02f, 0.96f);
+   cfg.sun_azimuth = std::clamp(menu.prefs.weather_sun_azimuth, 0.0f, 1.0f);
+   cfg.sky_exposure = std::clamp(menu.prefs.weather_sky_exposure, 0.25f, 2.5f);
+   cfg.weather_distance = std::clamp(menu.prefs.weather_distance, 75.0f, 2000.0f);
+   cfg.use_raytracing = menu.prefs.weather_use_raytracing ? 1u : 0u;
+   if (!menu.prefs.weather_custom_skybox.empty()) {
+      _snprintf_s(cfg.custom_skybox_path, sizeof(cfg.custom_skybox_path), _TRUNCATE, "%s",
+                  menu.prefs.weather_custom_skybox.c_str());
+   }
+
+   if (stats.weather_sent && std::memcmp(&cfg, &stats.sent_weather, sizeof(cfg)) == 0) {
+      return;
+   }
+
+   SendMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayWeatherConfig,
+                reinterpret_cast<LPARAM>(&cfg));
+   stats.sent_weather = cfg;
+   stats.weather_sent = true;
+}
+
 std::string whole_number(double value)
 {
    return value < 0.0 ? std::string("--") : std::to_string(static_cast<long long>(value + 0.5));
@@ -4914,6 +4966,377 @@ void advanced_debug_card()
 
 void draw_page_description(const char *text);
 
+fs::path weather_skyboxes_folder()
+{
+   wchar_t local_app[MAX_PATH]{};
+   DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
+   fs::path root = (len > 0 && len < MAX_PATH) ? fs::path(local_app) : fs::temp_directory_path();
+   return root / L"PrismShade" / L"Skyboxes";
+}
+
+void apply_weather_preset_defaults(Prefs &prefs, int preset)
+{
+   prefs.weather_enabled = true;
+   prefs.weather_preset = preset;
+   switch (preset) {
+   case 0: // Clear
+      prefs.skybox_mode = 1;
+      prefs.weather_intensity = 0.0f;
+      prefs.weather_wind = 0.15f;
+      prefs.weather_surface_effect = 0.0f;
+      prefs.weather_fog_density = 0.12f;
+      prefs.weather_sun_bloom = 0.45f;
+      prefs.weather_sun_elevation = 0.52f;
+      prefs.weather_sky_exposure = 1.05f;
+      break;
+   case 1: // Sunny
+      prefs.skybox_mode = 1;
+      prefs.weather_intensity = 0.45f;
+      prefs.weather_wind = 0.15f;
+      prefs.weather_particle_size = 0.40f;
+      prefs.weather_surface_effect = 0.0f;
+      prefs.weather_fog_density = 0.18f;
+      prefs.weather_sun_bloom = 0.80f;
+      prefs.weather_sun_elevation = 0.36f;
+      prefs.weather_sky_exposure = 1.15f;
+      break;
+   case 2: // Overcast
+      prefs.skybox_mode = 3;
+      prefs.weather_intensity = 0.0f;
+      prefs.weather_wind = 0.28f;
+      prefs.weather_surface_effect = 0.0f;
+      prefs.weather_fog_density = 0.35f;
+      prefs.weather_sun_bloom = 0.35f;
+      prefs.weather_sun_elevation = 0.48f;
+      prefs.weather_sky_exposure = 0.95f;
+      break;
+   case 3: // Snow
+      prefs.skybox_mode = 3;
+      prefs.weather_intensity = 0.72f;
+      prefs.weather_wind = 0.32f;
+      prefs.weather_particle_size = 0.58f;
+      prefs.weather_surface_effect = 0.65f;
+      prefs.weather_fog_density = 0.42f;
+      prefs.weather_sun_bloom = 0.55f;
+      prefs.weather_sun_elevation = 0.42f;
+      prefs.weather_sky_exposure = 1.02f;
+      break;
+   case 4: // Blizzard
+      prefs.skybox_mode = 3;
+      prefs.weather_intensity = 0.96f;
+      prefs.weather_wind = 0.85f;
+      prefs.weather_particle_size = 0.72f;
+      prefs.weather_surface_effect = 0.90f;
+      prefs.weather_fog_density = 0.75f;
+      prefs.weather_sun_bloom = 0.30f;
+      prefs.weather_sun_elevation = 0.35f;
+      prefs.weather_sky_exposure = 0.92f;
+      break;
+   case 5: // Rain
+      prefs.skybox_mode = 4;
+      prefs.weather_intensity = 0.75f;
+      prefs.weather_wind = 0.35f;
+      prefs.weather_particle_size = 0.52f;
+      prefs.weather_surface_effect = 0.78f;
+      prefs.weather_fog_density = 0.44f;
+      prefs.weather_sun_bloom = 0.22f;
+      prefs.weather_sun_elevation = 0.45f;
+      prefs.weather_sky_exposure = 0.88f;
+      break;
+   case 6: // Thunderstorm
+      prefs.skybox_mode = 4;
+      prefs.weather_intensity = 0.95f;
+      prefs.weather_wind = 0.78f;
+      prefs.weather_particle_size = 0.65f;
+      prefs.weather_surface_effect = 0.92f;
+      prefs.weather_fog_density = 0.58f;
+      prefs.weather_sun_bloom = 0.15f;
+      prefs.weather_sun_elevation = 0.40f;
+      prefs.weather_sky_exposure = 0.78f;
+      break;
+   case 7: // Fog
+      prefs.skybox_mode = 3;
+      prefs.weather_intensity = 0.15f;
+      prefs.weather_wind = 0.15f;
+      prefs.weather_surface_effect = 0.0f;
+      prefs.weather_fog_density = 0.88f;
+      prefs.weather_sun_bloom = 0.40f;
+      prefs.weather_sun_elevation = 0.30f;
+      prefs.weather_sky_exposure = 0.90f;
+      break;
+   case 8: // Sakura
+      prefs.skybox_mode = 2;
+      prefs.weather_intensity = 0.68f;
+      prefs.weather_wind = 0.40f;
+      prefs.weather_particle_size = 0.62f;
+      prefs.weather_surface_effect = 0.0f;
+      prefs.weather_fog_density = 0.24f;
+      prefs.weather_sun_bloom = 0.68f;
+      prefs.weather_sun_elevation = 0.22f;
+      prefs.weather_sky_exposure = 1.05f;
+      break;
+   default:
+      break;
+   }
+}
+
+void apply_skybox_preset_defaults(Prefs &prefs, int sky_mode)
+{
+   prefs.weather_enabled = true;
+   prefs.skybox_mode = std::clamp(sky_mode, 0, 7);
+   switch (prefs.skybox_mode) {
+   case 0: // Game Sky
+      prefs.weather_sun_bloom = 0.25f;
+      prefs.weather_sky_exposure = 1.00f;
+      break;
+   case 1: // Clear Sun
+      prefs.weather_sun_bloom = 0.72f;
+      prefs.weather_sun_elevation = 0.44f;
+      prefs.weather_sky_exposure = 1.08f;
+      prefs.weather_fog_density = 0.16f;
+      break;
+   case 2: // Golden Hour
+      prefs.weather_sun_bloom = 0.82f;
+      prefs.weather_sun_elevation = 0.16f;
+      prefs.weather_sky_exposure = 1.06f;
+      prefs.weather_fog_density = 0.26f;
+      break;
+   case 3: // Winter
+      prefs.weather_sun_bloom = 0.52f;
+      prefs.weather_sun_elevation = 0.40f;
+      prefs.weather_sky_exposure = 1.00f;
+      prefs.weather_fog_density = 0.42f;
+      break;
+   case 4: // Storm
+      prefs.weather_sun_bloom = 0.18f;
+      prefs.weather_sun_elevation = 0.42f;
+      prefs.weather_sky_exposure = 0.84f;
+      prefs.weather_fog_density = 0.48f;
+      break;
+   case 5: // Starry Night
+      prefs.weather_sun_bloom = 0.28f;
+      prefs.weather_sun_elevation = 0.56f;
+      prefs.weather_sky_exposure = 1.05f;
+      prefs.weather_fog_density = 0.22f;
+      break;
+   case 6: // Aurora
+      prefs.weather_sun_bloom = 0.30f;
+      prefs.weather_sun_elevation = 0.52f;
+      prefs.weather_sky_exposure = 1.12f;
+      prefs.weather_fog_density = 0.24f;
+      break;
+   case 7: // Custom
+      prefs.weather_sky_exposure = 1.00f;
+      break;
+   default:
+      break;
+   }
+}
+
+void draw_weather()
+{
+   MenuState &menu = state();
+   Prefs &prefs = menu.prefs;
+   const float font = ImGui::GetFontSize();
+   const float dp = font / 16.0f;
+   bool changed = false;
+
+   static std::vector<std::string> cached_skyboxes;
+   static ULONGLONG skyboxes_scanned_at = 0;
+   const ULONGLONG now = GetTickCount64();
+   auto scan_skyboxes = [&]() {
+      cached_skyboxes.clear();
+      std::error_code ec;
+      const fs::path folder = weather_skyboxes_folder();
+      fs::create_directories(folder, ec);
+      if (fs::exists(folder, ec)) {
+         for (const auto &entry : fs::directory_iterator(folder, ec)) {
+            std::error_code entry_ec;
+            if (!entry.is_regular_file(entry_ec) || entry_ec) continue;
+            std::string ext = entry.path().extension().u8string();
+            for (char &ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp") {
+               cached_skyboxes.push_back(entry.path().u8string());
+            }
+         }
+         std::sort(cached_skyboxes.begin(), cached_skyboxes.end());
+      }
+      skyboxes_scanned_at = GetTickCount64();
+   };
+   if (skyboxes_scanned_at == 0 || now - skyboxes_scanned_at > 5000ULL) {
+      scan_skyboxes();
+   }
+
+   // --- Card 1: Sky & Atmosphere (skybox, sun bloom, sun position, horizon fog) ---
+   shell_card_begin("##weather_sky_card");
+   shell_section("Sky & atmosphere");
+
+   if (shell_toggle_row("##weather_enabled", "Enable weather & sky",
+                        "Runs natively under Roblox UI so SSR & DXR reflect the custom sky",
+                        &prefs.weather_enabled)) {
+      changed = true;
+   }
+
+   ImGui::BeginDisabled(!prefs.weather_enabled);
+
+   static const char *const kSkyboxNames[8] = {
+      "Game Sky",
+      "Clear Sun",
+      "Golden Hour",
+      "Winter",
+      "Storm",
+      "Starry Night",
+      "Aurora",
+      "Custom",
+   };
+   const float sky_avail_w = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
+   const float sky_gap = 8.0f * dp;
+   const int sky_cols = 4;
+   const float sky_pill_w = std::max(40.0f * dp, (sky_avail_w - sky_gap * static_cast<float>(sky_cols - 1)) / static_cast<float>(sky_cols));
+   for (int i = 0; i < 8; ++i) {
+      if (i % sky_cols != 0) ImGui::SameLine(0.0f, sky_gap);
+      const bool selected = prefs.weather_enabled && prefs.skybox_mode == i;
+      char id[48]{};
+      _snprintf_s(id, sizeof(id), _TRUNCATE, "##sky_preset_%d", i);
+      if (shell_tonal_pill_button(id, kSkyboxNames[i], selected, sky_pill_w)) {
+         apply_skybox_preset_defaults(prefs, i);
+         if (i == 7 && prefs.weather_custom_skybox.empty() && !cached_skyboxes.empty()) {
+            prefs.weather_custom_skybox = cached_skyboxes.front();
+         }
+         changed = true;
+      }
+   }
+   ImGui::Dummy(ImVec2(0.0f, 4.0f * dp));
+
+   if (prefs.skybox_mode == 7) {
+      std::vector<std::string> labels;
+      std::vector<const char *> ptrs;
+      int selected_img = 0;
+      for (std::size_t i = 0; i < cached_skyboxes.size(); ++i) {
+         labels.push_back(fs::u8path(cached_skyboxes[i]).filename().u8string());
+         if (cached_skyboxes[i] == prefs.weather_custom_skybox) {
+            selected_img = static_cast<int>(i);
+         }
+      }
+      for (const auto &s : labels) ptrs.push_back(s.c_str());
+
+      if (!ptrs.empty()) {
+         if (shell_combo_row("##weather_custom_sky", "Image file", ptrs.data(),
+                             static_cast<int>(ptrs.size()), &selected_img)) {
+            prefs.weather_custom_skybox = cached_skyboxes[static_cast<std::size_t>(selected_img)];
+            changed = true;
+         }
+      } else {
+         draw_notice_text("Drop any 360° equirectangular .png or .jpg into your Skyboxes folder.", false);
+      }
+
+      const float avail = ImGui::GetContentRegionAvail().x;
+      const float gap = 8.0f * dp;
+      const float btn_w = std::max(80.0f * dp, (avail - gap) * 0.5f);
+      if (shell_tonal_pill_button("##open_skyboxes", "Open Skyboxes folder", false, btn_w)) {
+         std::error_code ec;
+         const fs::path folder = weather_skyboxes_folder();
+         fs::create_directories(folder, ec);
+         ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+      }
+      ImGui::SameLine(0.0f, gap);
+      if (shell_tonal_pill_button("##refresh_skyboxes", "Refresh list", false, btn_w)) {
+         scan_skyboxes();
+      }
+   }
+
+   if (shell_slider_row("##weather_sun_bloom", "Sun & sky bloom", &prefs.weather_sun_bloom, 0.0f, 1.0f, "%.2f",
+                        "Volumetric sun shafts and atmospheric sky glare")) {
+      changed = true;
+   }
+   if (shell_slider_row("##weather_sun_elev", "Sun height", &prefs.weather_sun_elevation, 0.04f, 0.92f, "%.2f",
+                        "Height of the sun or moon above the horizon")) {
+      changed = true;
+   }
+   if (shell_slider_row("##weather_sun_azim", "Sun direction", &prefs.weather_sun_azimuth, 0.0f, 1.0f, "%.2f",
+                        "Compass angle around the sky")) {
+      changed = true;
+   }
+   if (shell_slider_row("##weather_sky_exp", "Sky brightness", &prefs.weather_sky_exposure, 0.35f, 1.85f, "%.2fx",
+                        "Exposure of the custom or procedural skybox")) {
+      changed = true;
+   }
+   if (shell_slider_row("##weather_fog", "Horizon fog", &prefs.weather_fog_density, 0.0f, 1.0f, "%.2f",
+                        "Atmospheric distance fog blended into the skybox horizon")) {
+      changed = true;
+   }
+
+   ImGui::EndDisabled();
+   shell_card_end();
+
+   // --- Card 2: Weather Presets, Precipitation, Surface Snow/Wetness & RT Sync ---
+   shell_card_begin("##weather_fx_card");
+   shell_section("Weather");
+
+   static const char *const kPresetLabels[9] = {
+      "Clear", "Sunny", "Overcast",
+      "Snow", "Blizzard", "Rain",
+      "Thunderstorm", "Fog", "Sakura",
+   };
+   const float avail_w = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
+   const float pill_gap = 8.0f * dp;
+   const int cols = 3;
+   const float pill_w = std::max(40.0f * dp, (avail_w - pill_gap * static_cast<float>(cols - 1)) / static_cast<float>(cols));
+   for (int i = 0; i < 9; ++i) {
+      if (i % cols != 0) ImGui::SameLine(0.0f, pill_gap);
+      const bool selected = prefs.weather_enabled && prefs.weather_preset == i;
+      char id[48]{};
+      _snprintf_s(id, sizeof(id), _TRUNCATE, "##weather_preset_%d", i);
+      if (shell_tonal_pill_button(id, kPresetLabels[i], selected, pill_w)) {
+         apply_weather_preset_defaults(prefs, i);
+         changed = true;
+      }
+   }
+
+   ImGui::Dummy(ImVec2(0.0f, 6.0f * dp));
+   ImGui::BeginDisabled(!prefs.weather_enabled);
+
+   if (shell_slider_row("##weather_intensity", "Intensity", &prefs.weather_intensity, 0.0f, 1.0f, "%.2f",
+                        "Density of falling snow, rain, petals, or sunlit dust")) {
+      changed = true;
+   }
+   if (shell_slider_row("##weather_wind", "Wind", &prefs.weather_wind, 0.0f, 1.0f, "%.2f",
+                        "Cloud drift speed and precipitation slant")) {
+      changed = true;
+   }
+   if (shell_slider_row("##weather_size", "Particle size", &prefs.weather_particle_size, 0.0f, 1.0f, "%.2f",
+                        "Size of foreground bokeh snowflakes, raindrops, or petals")) {
+      changed = true;
+   }
+   if (shell_slider_row("##weather_distance", "Weather distance", &prefs.weather_distance, 75.0f, 2000.0f, "%.0f studs",
+                        "How far across the map snow, rain, wet surfaces, and storm curtains extend (75 to 2000 studs)")) {
+      changed = true;
+   }
+   const char *surface_label = (prefs.weather_preset == 3 || prefs.weather_preset == 4)
+      ? "Surface snow"
+      : (prefs.weather_preset == 5 || prefs.weather_preset == 6 ? "Wet surfaces" : "Surface effect");
+   if (shell_slider_row("##weather_surface", surface_label, &prefs.weather_surface_effect, 0.0f, 1.0f, "%.2f",
+                        "Upward-facing ground snow cover or wet glossy rain surfaces")) {
+      changed = true;
+   }
+
+   const auto *counters = menu.frame_stats.counters;
+   const bool rt_active = counters != nullptr && counters->raytracing_active != 0u;
+   const char *rt_sub = rt_active
+      ? "Active — DXR & SSR reflections are synced to your custom skybox"
+      : "Feeds your custom skybox & wet/snow surfaces directly into SSR & DXR";
+   if (shell_toggle_row("##weather_rt_sync", "Sync with Ray Tracing & SSR", rt_sub, &prefs.weather_use_raytracing)) {
+      changed = true;
+   }
+
+   ImGui::EndDisabled();
+   shell_card_end();
+
+   if (changed && persist_prefs(menu)) {
+      menu.written_prefs = menu.prefs;
+   }
+}
+
 void draw_performance()
 {
    MenuState &menu = state();
@@ -5278,6 +5701,8 @@ struct PageEntry {
 constexpr PageEntry kBasePages[] = {
    {Page::home, "Effects", "Effects",
     "Flip a switch to turn an effect on, or click its name to adjust sliders."},
+   {Page::weather, "Weather", "Weather",
+    "Custom skyboxes, volumetric sun bloom, snow, rain, and atmospheric fog."},
    {Page::performance, "Performance", "Performance",
     "Live frame rates, frame generation, ray tracing, and system load."},
    {Page::settings, "Settings", "Settings",
@@ -5483,6 +5908,8 @@ void draw_page(effect_runtime *runtime, const FrameData &frame){
 
    if (menu.page == Page::home) {
       draw_home(runtime, frame);
+   } else if (menu.page == Page::weather) {
+      draw_weather();
    } else if (menu.page == Page::performance) {
       draw_performance();
    } else if (menu.page == Page::dlss5) {
@@ -6018,7 +6445,7 @@ void save_prefs_if_changed()
    bool changed = !same_prefs(menu.prefs, menu.written_prefs);
    bool editing = ImGui::IsAnyItemActive() || ImGui::IsMouseDown(ImGuiMouseButton_Left);
 
-   if (changed && !editing && persist_prefs(menu)) {
+   if (changed && (!editing || !menu.simple_open) && persist_prefs(menu)) {
       menu.written_prefs = menu.prefs;
    }
 }
@@ -6130,12 +6557,17 @@ void shutdown()
       persist_prefs(menu);
    }
 
-   // A picker still open is cancelled; its thread then finishes on its own.
+   // Any file picker still open is cancelled; its thread then finishes on its own.
    DWORD picker_thread = menu.preset_import.thread_id.load();
    bool picker_open = menu.preset_import.picking && picker_thread != 0;
 
    if (picker_open) {
       EnumThreadWindows(picker_thread, close_picker_window, 0);
+   }
+
+   DWORD effect_picker = menu.effect_import_thread_id.load();
+   if (menu.effect_import_running && effect_picker != 0) {
+      EnumThreadWindows(effect_picker, close_picker_window, 0);
    }
 
    // The duplicate scan worker holds a module reference of its own; waiting
@@ -6157,6 +6589,19 @@ void shutdown()
    menu.launcher.window = nullptr;
    UnregisterClassW(kLauncherClass, addon_module());
    stop_system_stats();
+
+   // Reset transient per-session state so a later re-initialization starts clean.
+   menu.keybinds = Keybinds{};
+   menu.frame_stats = FrameStats{};
+   menu.recording = false;
+   menu.simple_open = false;
+   menu.advanced_open = false;
+   menu.window_width = 0.0f;
+   menu.cached_preset_runtime = nullptr;
+   menu.cached_preset_path.clear();
+   menu.preset_path_cached = false;
+   menu.uniform_cache.clear();
+   menu.frame_dirty = true;
 }
 
 // The overlay renders above the window size when it supersamples; PrismShade draws
@@ -6223,6 +6668,7 @@ void draw_overlay(effect_runtime *runtime)
    update_input_chord();
    update_frame_pacing();
    update_framegen_config();
+   update_weather_config();
    poll_duplicate_scan();
    poll_effect_import(runtime);
 

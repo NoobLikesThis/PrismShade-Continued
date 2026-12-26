@@ -210,8 +210,8 @@ bool read_file_fast(const std::filesystem::path &path, std::string &out) {
 
 constexpr uint32_t kCacheMagic = 0x43584653u;  // "SFXC"
 constexpr uint32_t kCacheFormatVersion = 1u;
-// Bump when MSEffectPatch rules or compatibility macros change.
-constexpr uint32_t kCacheEngineEpoch = 202612251u;
+// Bump when MSEffectPatch rules, hash inputs, or compatibility macros change.
+constexpr uint32_t kCacheEngineEpoch = 202612261u;
 
 struct Hash128 {
    uint64_t lo = 14695981039346656037ull;
@@ -258,6 +258,16 @@ Hash128 compute_request_hash(const MSEffectCompileRequest &request, uint32_t ren
    h.mix_u32(request.performance_mode ? 1u : 0u);
    h.mix_u32(static_cast<uint32_t>(request.optimization_level));
    h.mix_u32(request.want_assembly ? 1u : 0u);
+   // Include search path order affects which overriding .fxh header resolves an #include.
+   h.mix_u32(static_cast<uint32_t>(request.include_paths.size()));
+   for (const std::filesystem::path &inc : request.include_paths) {
+      std::string inc_u8 = inc.u8string();
+      for (char &ch : inc_u8) {
+         if (ch == '\\') ch = '/';
+         if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+      }
+      h.mix_str(inc_u8);
+   }
    h.mix_u32(static_cast<uint32_t>(request.definitions.size()));
    for (const auto &def : request.definitions) {
       h.mix_str(def.first);
@@ -973,7 +983,7 @@ void compile_into(const MSEffectCompileRequest &request, MSEffectCompileResult &
 
    append_error(result.errors, preprocessor.errors());
    if (!preprocessed && result.errors.empty()) {
-      append_error(result.errors, "error: could not open '" + request.source_file.string() + "'");
+      append_error(result.errors, "error: could not open '" + request.source_file.u8string() + "'");
    }
    result.included_files = preprocessor.included_files();
    if (preprocessed && !request.source_file.empty()) {

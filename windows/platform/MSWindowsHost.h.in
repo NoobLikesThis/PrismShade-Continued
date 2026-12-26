@@ -52,6 +52,53 @@ inline constexpr unsigned OverlayRecord = 7;
 // bits 16..19 = UpscaleMode (0=Off, 1=NativeAA/DLAA, 2=Quality, 3=Balanced, 4=Performance,
 // 5=UltraPerformance, 6=Supersampling 1.5x).
 inline constexpr unsigned OverlayFrameGenConfig = 9;
+// LPARAM: pointer to an OverlayWeatherSettings struct in the same process.
+// Sent synchronously via SendMessageW whenever the Weather tab changes.
+inline constexpr unsigned OverlayWeatherConfig = 10;
+
+// Built-in native Weather presets (runs under-UI before & after user .fx).
+enum class OverlayWeatherPreset : std::uint32_t {
+   Off = 0,
+   Sunny = 1,
+   Overcast = 2,
+   Snow = 3,
+   Blizzard = 4,
+   Rain = 5,
+   Thunderstorm = 6,
+   Fog = 7,
+   Sakura = 8,
+};
+
+// Built-in procedural skies plus user-supplied equirectangular images.
+enum class OverlaySkyboxMode : std::uint32_t {
+   GameDefault = 0,
+   ClearDay = 1,
+   GoldenSunset = 2,
+   OvercastWinter = 3,
+   StormClouds = 4,
+   StarryNight = 5,
+   AuroraNight = 6,
+   CustomImage = 7,
+};
+
+struct OverlayWeatherSettings {
+   std::uint32_t size = sizeof(OverlayWeatherSettings);
+   std::uint32_t enabled = 0;
+   std::uint32_t weather_preset = 0; // OverlayWeatherPreset
+   std::uint32_t skybox_mode = 0;    // OverlaySkyboxMode
+   float intensity = 0.70f;
+   float wind = 0.35f;
+   float particle_size = 0.55f;
+   float surface_effect = 0.65f;
+   float fog_density = 0.40f;
+   float sun_bloom = 0.55f;
+   float sun_elevation = 0.42f;
+   float sun_azimuth = 0.35f;
+   float sky_exposure = 1.00f;
+   float weather_distance = 450.0f;  // 75..2000 studs map reach
+   std::uint32_t use_raytracing = 1;
+   char custom_skybox_path[260]{};
+};
 
 // When the overlay draws: once per display refresh, only when the game shows
 // a new frame, or at most a set number of times a second.

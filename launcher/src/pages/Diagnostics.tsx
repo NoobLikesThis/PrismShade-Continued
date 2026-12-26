@@ -188,7 +188,7 @@ export function parseOverlayLine(raw: string): ParsedLine {
    return { text: raw, kind: "plain", raw };
 }
 
-function parseInjectorLine(raw: string): ParsedLine {
+export function parseInjectorLine(raw: string): ParsedLine {
    const line = raw.trim();
 
    if (line.startsWith("STATUS ")) {
@@ -204,21 +204,26 @@ function parseInjectorLine(raw: string): ParsedLine {
 
    if (line.startsWith("TARGET exited")) {
       const exitCode = kv(line, "exit-code");
-      const hex = Number(exitCode).toString(16).toUpperCase().padStart(8, "0");
+      const numeric = Number(exitCode);
+      const code = Number.isFinite(numeric) ? numeric >>> 0 : NaN;
+      const hex = Number.isFinite(code) ? code.toString(16).toUpperCase().padStart(8, "0") : "????????";
       return { text: `Roblox exited (code 0x${hex})`, kind: "plain", raw };
    }
 
    if (line.startsWith("OVERLAY exited")) {
       const exitCode = kv(line, "exit-code");
-      const hex = Number(exitCode).toString(16).toUpperCase().padStart(8, "0");
+      const numeric = Number(exitCode);
+      const code = Number.isFinite(numeric) ? numeric >>> 0 : NaN;
+      const hex = Number.isFinite(code) ? code.toString(16).toUpperCase().padStart(8, "0") : "????????";
       const pid = kv(line, "renderer");
       let text = `Overlay (PID ${pid}) exited with code 0x${hex}`;
-      if (exitCode === "3221225477") text = `Overlay crashed: access violation (0xC0000005) — check overlay log`;
-      else if (exitCode === "3221225688") text = `Overlay crashed: illegal instruction (0xC0000096)`;
-      else if (exitCode === "3221225725") text = `Overlay crashed: stack overflow (0xC00000FD)`;
-      else if (exitCode === "1") text = `Overlay exited with error — check overlay log`;
-      else if (exitCode === "0") text = `Overlay exited cleanly (PID ${pid})`;
-      return { text, kind: exitCode === "0" ? "plain" : "bad", raw };
+      if (code === 0xc0000005) text = `Overlay crashed: access violation (0xC0000005) — check overlay log`;
+      else if (code === 0xc000001d) text = `Overlay crashed: illegal instruction (0xC000001D)`;
+      else if (code === 0xc0000096) text = `Overlay crashed: privileged instruction (0xC0000096)`;
+      else if (code === 0xc00000fd) text = `Overlay crashed: stack overflow (0xC00000FD)`;
+      else if (code === 1) text = `Overlay exited with error — check overlay log`;
+      else if (code === 0) text = `Overlay exited cleanly (PID ${pid})`;
+      return { text, kind: code === 0 ? "plain" : "bad", raw };
    }
 
    if (line.startsWith("OVERLAY started")) {

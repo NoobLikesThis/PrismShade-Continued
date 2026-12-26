@@ -655,6 +655,11 @@ void MSSteady::Impl::release_scene_references() {
       run.scene = nullptr;
       run.scene_view.Reset();
       run.scene_target.Reset();
+      run.depth = nullptr;
+      run.depth_view.Reset();
+      run.depth_format = DXGI_FORMAT_UNKNOWN;
+      run.depth_width = 0;
+      run.depth_height = 0;
       run.begun = false;
    }
 }

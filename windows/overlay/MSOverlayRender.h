@@ -4,6 +4,7 @@
 #include "MSDepthProbe.h"
 #include "MSFrameGenBackend.h"
 #include "MSMotionVectors.h"
+#include "MSWeatherSystem.h"
 #include "../transport/MSColorPacket.h"
 #include "../transport/MSDepthPacket.h"
 #include "../bridge/MSRingLayout.h"
@@ -193,6 +194,14 @@ public:
    {
       return underUiRayTraceGiTexture_;
    }
+   void set_weather_settings(const OverlayWeatherSettings &settings)
+   {
+      weatherSystem_.set_settings(settings);
+   }
+   const OverlayWeatherSettings &weather_settings() const { return weatherSystem_.settings(); }
+   void invalidate_weather_views() { weatherSystem_.invalidate_external_views(); }
+   bool run_under_ui_weather_pre(ID3D11Texture2D *sceneColour, ID3D11Texture2D *depthTexture, float timeSeconds);
+   bool run_under_ui_weather_post(ID3D11Texture2D *sceneColour, ID3D11Texture2D *depthTexture, float timeSeconds);
    bool frame_generation() const { return frameGeneration_; }
    // Whether the last draw sampled a paired client depth (and therefore wrote
    // it into the depth attachment). A false here means the engine got a stale
@@ -386,7 +395,8 @@ private:
    Pointer<ID3D11Texture2D> interopColourTex_;
    Pointer<ID3D11Texture2D> uiTarget_;
    Pointer<ID3D11RenderTargetView> uiTargetView_;
-   bool uiSlotClean_[3] = {false, false, false};
+   static constexpr std::size_t kUiSlotCapacity = 4;
+   bool uiSlotClean_[kUiSlotCapacity] = {};
    bool lastUiHasContent_ = false;
    bool interopPending_ = false;
    Pointer<ID3D11RenderTargetView> mvTargetView_;
@@ -651,6 +661,7 @@ private:
    std::uint64_t ringRequests_ = 0;
    std::uint64_t ringLayouts_ = 0;
    std::uint64_t ringClientEntries_ = 0;
+   WeatherSystem weatherSystem_;
 };
 
 // Cross-module handoff for the PrismShade add-on, which runs in this same process

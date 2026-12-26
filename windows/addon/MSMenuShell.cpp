@@ -318,6 +318,15 @@ void draw_nav_icon(ImDrawList *draw, const char *label, ImVec2 centre, float hal
       draw->AddPolyline(body, 4, ink, ImDrawFlags_None, stroke);
       draw->AddRect(ImVec2(centre.x - half * 0.22f, centre.y + half * 0.22f),
                     ImVec2(centre.x + half * 0.22f, centre.y + half * 0.82f), ink, 0.0f, 0, stroke * 0.9f);
+   } else if (std::strcmp(label, "Weather") == 0) {
+      // Crisp cloud + sun peeking behind upper right
+      const ImVec2 sun(centre.x + half * 0.32f, centre.y - half * 0.34f);
+      draw->AddCircle(sun, half * 0.32f, ink, 16, stroke * 0.95f);
+      draw->AddCircleFilled(ImVec2(centre.x - half * 0.28f, centre.y + half * 0.16f), half * 0.34f, ink, 16);
+      draw->AddCircleFilled(ImVec2(centre.x + half * 0.08f, centre.y + half * 0.04f), half * 0.40f, ink, 18);
+      draw->AddCircleFilled(ImVec2(centre.x + half * 0.40f, centre.y + half * 0.22f), half * 0.28f, ink, 16);
+      draw->AddRectFilled(ImVec2(centre.x - half * 0.28f, centre.y + half * 0.14f),
+                          ImVec2(centre.x + half * 0.40f, centre.y + half * 0.50f), ink, half * 0.10f);
    } else if (std::strcmp(label, "Statistics") == 0 || std::strcmp(label, "Performance") == 0) {
       const float heights[3] = {0.95f, 1.55f, 1.2f};
 

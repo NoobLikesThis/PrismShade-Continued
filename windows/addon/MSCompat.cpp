@@ -103,7 +103,10 @@ void tell_overlay_driver_depth(bool expose) {
    using namespace prismshade::windows;
    const UINT message = RegisterWindowMessageW(OverlayMessage);
    if (message == 0) return;
-   const HWND window = FindWindowW(RendererWindowClass, nullptr);
+   HWND window = host().window;
+   if (window == nullptr || !IsWindow(window)) {
+      window = FindWindowW(RendererWindowClass, nullptr);
+   }
    if (window == nullptr) return;
    PostMessageW(window, message, OverlayDriverDepth, expose ? 1 : 0);
 }
@@ -318,7 +321,7 @@ bool get_host_base_path(char *path, std::size_t *size) {
    }
 
    std::filesystem::path directory = std::filesystem::path(executable).parent_path();
-   std::string text = directory.string();
+   std::string text = directory.u8string();
 
    return copy_string(text, path, size);
 }

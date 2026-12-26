@@ -426,13 +426,26 @@ DWORD WINAPI sampling_thread(LPVOID parameter)
       Sampler sampler;
       Shared &state = shared();
 
-      while (!state.stop.load()) {
-         if (GetTickCount64() < state.wanted_until.load()) {
-            sampler.sample(state.game_process.load());
+      for (;;) {
+         while (!state.stop.load(std::memory_order_acquire)) {
+            if (GetTickCount64() < state.wanted_until.load()) {
+               sampler.sample(state.game_process.load());
+            }
+
+            for (int step = 0; step < kStepsPerSample && !state.stop.load(std::memory_order_acquire); step++) {
+               Sleep(kStepMilliseconds);
+            }
          }
 
-         for (int step = 0; step < kStepsPerSample && !state.stop.load(); step++) {
-            Sleep(kStepMilliseconds);
+         bool should_exit = false;
+         AcquireSRWLockExclusive(&state.lock);
+         if (state.stop.load(std::memory_order_acquire)) {
+            state.started.store(false, std::memory_order_release);
+            should_exit = true;
+         }
+         ReleaseSRWLockExclusive(&state.lock);
+         if (should_exit) {
+            break;
          }
       }
    }
@@ -448,7 +461,12 @@ void request_system_stats(std::uint32_t game_process)
    state.game_process.store(game_process);
    state.wanted_until.store(GetTickCount64() + kRequestMilliseconds);
 
-   if (state.started.exchange(true)) {
+   AcquireSRWLockExclusive(&state.lock);
+   state.stop.store(false, std::memory_order_release);
+   const bool already_started = state.started.exchange(true, std::memory_order_acq_rel);
+   ReleaseSRWLockExclusive(&state.lock);
+
+   if (already_started) {
       return;
    }
 
@@ -461,7 +479,9 @@ void request_system_stats(std::uint32_t game_process)
          FreeLibrary(module);
       }
 
-      state.started.store(false);
+      AcquireSRWLockExclusive(&state.lock);
+      state.started.store(false, std::memory_order_release);
+      ReleaseSRWLockExclusive(&state.lock);
       return;
    }
 
@@ -479,7 +499,10 @@ SystemSnapshot system_stats()
 
 void stop_system_stats()
 {
-   shared().stop.store(true);
+   Shared &state = shared();
+   AcquireSRWLockExclusive(&state.lock);
+   state.stop.store(true, std::memory_order_release);
+   ReleaseSRWLockExclusive(&state.lock);
 }
 
 }
