@@ -5012,14 +5012,14 @@ void apply_weather_preset_defaults(Prefs &prefs, int preset)
       break;
    case 3: // Snow
       prefs.skybox_mode = 3;
-      prefs.weather_intensity = 0.72f;
-      prefs.weather_wind = 0.32f;
-      prefs.weather_particle_size = 0.58f;
+      prefs.weather_intensity = 0.78f;
+      prefs.weather_wind = 0.24f;
+      prefs.weather_particle_size = 0.54f;
       prefs.weather_surface_effect = 0.65f;
-      prefs.weather_fog_density = 0.42f;
-      prefs.weather_sun_bloom = 0.55f;
-      prefs.weather_sun_elevation = 0.42f;
-      prefs.weather_sky_exposure = 1.02f;
+      prefs.weather_fog_density = 0.46f;
+      prefs.weather_sun_bloom = 0.22f;
+      prefs.weather_sun_elevation = 0.16f;
+      prefs.weather_sky_exposure = 1.00f;
       break;
    case 4: // Blizzard
       prefs.skybox_mode = 3;
@@ -5102,10 +5102,10 @@ void apply_skybox_preset_defaults(Prefs &prefs, int sky_mode)
       prefs.weather_fog_density = 0.26f;
       break;
    case 3: // Winter
-      prefs.weather_sun_bloom = 0.52f;
-      prefs.weather_sun_elevation = 0.40f;
+      prefs.weather_sun_bloom = 0.22f;
+      prefs.weather_sun_elevation = 0.16f;
       prefs.weather_sky_exposure = 1.00f;
-      prefs.weather_fog_density = 0.42f;
+      prefs.weather_fog_density = 0.46f;
       break;
    case 4: // Storm
       prefs.weather_sun_bloom = 0.18f;

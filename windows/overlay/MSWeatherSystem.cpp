@@ -129,11 +129,11 @@ float3 world_pos_from_uv_depth(float2 uv, float depth) {
 float3 horizon_colour_for_mode(int skyMode, int preset) {
    if (skyMode == 1) return float3(0.72, 0.86, 0.98);      // ClearDay
    if (skyMode == 2) return float3(0.98, 0.56, 0.32);      // GoldenSunset
-   if (skyMode == 3) return float3(0.80, 0.85, 0.90);      // OvercastWinter
+   if (skyMode == 3) return float3(0.86, 0.79, 0.75);      // OvercastWinter (warm winter twilight mist)
    if (skyMode == 4) return float3(0.24, 0.28, 0.34);      // StormClouds
    if (skyMode == 5) return float3(0.05, 0.08, 0.14);      // StarryNight
    if (skyMode == 6) return float3(0.06, 0.14, 0.17);      // AuroraNight
-   if (preset == 3 || preset == 4) return float3(0.74, 0.78, 0.83);
+   if (preset == 3 || preset == 4) return float3(0.84, 0.78, 0.75);
    if (preset == 5 || preset == 6) return float3(0.32, 0.38, 0.45);
    if (preset == 8) return float3(0.94, 0.84, 0.88);
    if (preset == 1) return float3(0.95, 0.88, 0.78);
@@ -142,7 +142,7 @@ float3 horizon_colour_for_mode(int skyMode, int preset) {
 
 float3 sun_colour_for_mode(int skyMode, int preset) {
    if (skyMode == 2) return float3(1.00, 0.62, 0.30);
-   if (skyMode == 3) return float3(0.96, 0.98, 1.00);
+   if (skyMode == 3) return float3(0.98, 0.90, 0.84);
    if (skyMode == 4) return float3(0.68, 0.74, 0.82);
    if (skyMode == 5 || skyMode == 6) return float3(0.75, 0.84, 1.00);
    if (preset == 8) return float3(1.00, 0.86, 0.90);
@@ -207,16 +207,22 @@ float3 eval_skybox(float3 dir, int skyMode, float time, float wind, float exposu
       sky += float3(1.00, 0.72, 0.36) * silverLining * 0.80;
       sky += float3(2.2, 1.30, 0.58) * smoothstep(0.9984, 0.9995, sunDot);
    } else if (skyMode == 3) {
-      float3 zenith = float3(0.34, 0.43, 0.51);
-      float3 mid = float3(0.59, 0.68, 0.75);
-      float3 horizon = float3(0.89, 0.93, 0.96);
-      sky = lerp(horizon, mid, pow(h, 0.44));
-      sky = lerp(sky, zenith, smoothstep(0.24, 0.88, h));
-      float dense = smoothstep(0.20, 0.84, clouds) * cloudFade;
-      float3 cloudCol = lerp(float3(0.32, 0.40, 0.48), float3(0.93, 0.96, 0.99), saturate(cloudLit * 0.88 + pow(sunDot, 2.2) * 0.55));
-      sky = lerp(sky, cloudCol, dense * 0.90);
-      sky += float3(1.00, 1.00, 0.98) * (pow(sunDot, 4.0) * 0.44 + pow(sunDot, 24.0) * 0.50 + silverLining * 0.40);
-      sky = lerp(sky, float3(0.89, 0.93, 0.96), exp(-max(dir.y, 0.0) * 8.5) * 0.78);
+      // Dreamy winter twilight sky (matching Linux PrismShade look):
+      // cool muted slate-periwinkle zenith melting smoothly through misty winter
+      // lavender into a soft, unclipped warm cream-peach horizon glow.
+      float3 zenith  = float3(0.32, 0.41, 0.57);
+      float3 mid     = float3(0.57, 0.60, 0.70);
+      float3 horizon = float3(0.86, 0.78, 0.74);
+      sky = lerp(horizon, mid, smoothstep(0.00, 0.28, h));
+      sky = lerp(sky, zenith, smoothstep(0.22, 0.88, h));
+      // Subtle smooth winter cloud veil (no harsh blotches, no clipped white glow)
+      float veil = smoothstep(0.32, 0.86, clouds) * cloudFade;
+      float3 cloudCol = lerp(float3(0.50, 0.56, 0.68), float3(0.88, 0.84, 0.82), saturate(cloudLit * 0.65 + pow(sunDot, 2.0) * 0.20));
+      sky = lerp(sky, cloudCol, veil * 0.34);
+      // Gentle soft warmth toward sun direction without blowing out the sky
+      sky += float3(0.95, 0.84, 0.76) * (pow(sunDot, 3.0) * 0.08 + pow(sunDot, 14.0) * 0.06);
+      // Seamless misty horizon wash matching distance fog
+      sky = lerp(sky, float3(0.87, 0.80, 0.76), exp(-max(dir.y, 0.0) * 6.0) * 0.68);
    } else if (skyMode == 4) {
       float3 zenith = float3(0.08, 0.11, 0.16);
       float3 horizon = float3(0.25, 0.30, 0.37);
@@ -259,6 +265,88 @@ float3 eval_skybox(float3 dir, int skyMode, float time, float wind, float exposu
    }
 
    return max(sky * exposure, 0.0);
+}
+
+bool reconstruct_surface_normal(float2 uv, float3 worldPos, float linearDist, float3 rayDir, out float3 outNormal) {
+   outNormal = float3(0.0, 1.0, 0.0);
+   float2 uvR = uv + float2(resolution.z, 0.0);
+   float2 uvL = uv - float2(resolution.z, 0.0);
+   float2 uvD = uv + float2(0.0, resolution.w);
+   float2 uvU = uv - float2(0.0, resolution.w);
+   float dR = gDepth.SampleLevel(gPointClamp, uvR, 0.0);
+   float dL = gDepth.SampleLevel(gPointClamp, uvL, 0.0);
+   float dD = gDepth.SampleLevel(gPointClamp, uvD, 0.0);
+   float dU = gDepth.SampleLevel(gPointClamp, uvU, 0.0);
+
+   float3 dX = float3(0, 0, 0);
+   float3 dY = float3(0, 0, 0);
+   bool okX = false, okY = false;
+   if (dR > SKY_DEPTH_EPS && dL > SKY_DEPTH_EPS) {
+      float3 pR = world_pos_from_uv_depth(uvR, dR) - worldPos;
+      float3 pL = worldPos - world_pos_from_uv_depth(uvL, dL);
+      dX = (dot(pR, pR) < dot(pL, pL)) ? pR : pL;
+      okX = true;
+   } else if (dR > SKY_DEPTH_EPS) {
+      dX = world_pos_from_uv_depth(uvR, dR) - worldPos;
+      okX = true;
+   } else if (dL > SKY_DEPTH_EPS) {
+      dX = worldPos - world_pos_from_uv_depth(uvL, dL);
+      okX = true;
+   }
+   if (dD > SKY_DEPTH_EPS && dU > SKY_DEPTH_EPS) {
+      float3 pD = world_pos_from_uv_depth(uvD, dD) - worldPos;
+      float3 pU = worldPos - world_pos_from_uv_depth(uvU, dU);
+      dY = (dot(pD, pD) < dot(pU, pU)) ? pD : pU;
+      okY = true;
+   } else if (dD > SKY_DEPTH_EPS) {
+      dY = world_pos_from_uv_depth(uvD, dD) - worldPos;
+      okY = true;
+   } else if (dU > SKY_DEPTH_EPS) {
+      dY = worldPos - world_pos_from_uv_depth(uvU, dU);
+      okY = true;
+   }
+
+   if (!okX || !okY) return false;
+   float maxJump = max(linearDist * 0.06, 0.45);
+   float maxJump2 = maxJump * maxJump;
+   if (dot(dX, dX) >= maxJump2 || dot(dY, dY) >= maxJump2) return false;
+   float3 n = cross(dY, dX);
+   float nLen = length(n);
+   if (nLen <= 1e-5) return false;
+   outNormal = n / nLen;
+   if (dot(outNormal, -rayDir) < 0.0) outNormal = -outNormal;
+   return true;
+}
+
+// Organic wispy snow drift patches on horizontal surfaces that leave wide glossy
+// bare gaps between drifts so SSR / DXR reflections shine cleanly through!
+// Returns float3(patchMask, upFacing, fineGrain).
+float3 eval_snow_drift_patch(float3 worldPos, float3 normal, float2 uv, float linearDist, float surfaceEff, float maxReach) {
+   float upFacing = smoothstep(0.66, 0.88, normal.y);
+   if (upFacing <= 0.001) return float3(0.0, 0.0, 0.5);
+
+   float centerDist = length((uv - float2(0.5, 0.52)) * float2(1.4, 1.0));
+   float avatarProtect = 1.0 - (1.0 - smoothstep(0.10, 0.24, centerDist)) * (1.0 - smoothstep(6.0, 14.0, linearDist));
+   float distMask = smoothstep(1.2, 4.0, linearDist) * (1.0 - smoothstep(maxReach * 0.78, maxReach * 1.15, linearDist));
+
+   float2 driftWarp = float2(
+      noise2(worldPos.xz * 0.055 + float2(4.3, 1.7)),
+      noise2(worldPos.xz * 0.055 + float2(9.1, 6.2))
+   );
+   float2 pMacro = worldPos.xz * 0.088 + (driftWarp - 0.5) * 1.40;
+   float macroPatch = fbm3(pMacro);
+   float midBreakup = fbm3(worldPos.xz * 0.21 - (driftWarp - 0.5) * 0.55);
+   float fineWisp   = noise2(worldPos.xz * 0.65);
+   float field = macroPatch * 0.66 + midBreakup * 0.26 + fineWisp * 0.08;
+
+   // Wide cloud-feathered edges: drops cleanly to 0.0 in the glossy lanes between snow patches
+   // so tank/building/sky reflections stay crisp while soft white snow drifts rest organically on top.
+   float threshLo = lerp(0.66, 0.30, surfaceEff);
+   float threshHi = threshLo + 0.28;
+   float patch = smoothstep(threshLo, threshHi, field);
+   patch = pow(patch, 0.85);
+   float mask = upFacing * patch * (0.45 + 0.55 * distMask) * avatarProtect;
+   return float3(mask, upFacing * avatarProtect, fineWisp);
 }
 )hlsl";
 
@@ -305,63 +393,8 @@ float4 main(VSOut inp) : SV_Target {
 
    // 2. World-space surface weather (only reconstruct normals when surfaceEffect is active)
    if (surfaceEff > 0.01 && (preset == 3 || preset == 4 || preset == 5 || preset == 6)) {
-      float2 uvR = inp.uv + float2(resolution.z, 0.0);
-      float2 uvL = inp.uv - float2(resolution.z, 0.0);
-      float2 uvD = inp.uv + float2(0.0, resolution.w);
-      float2 uvU = inp.uv - float2(0.0, resolution.w);
-      float dR = gDepth.SampleLevel(gPointClamp, uvR, 0.0);
-      float dL = gDepth.SampleLevel(gPointClamp, uvL, 0.0);
-      float dD = gDepth.SampleLevel(gPointClamp, uvD, 0.0);
-      float dU = gDepth.SampleLevel(gPointClamp, uvU, 0.0);
-
-      float3 dX = float3(0, 0, 0);
-      float3 dY = float3(0, 0, 0);
-      bool okX = false, okY = false;
-      if (dR > SKY_DEPTH_EPS && dL > SKY_DEPTH_EPS) {
-         float3 pR = world_pos_from_uv_depth(uvR, dR) - worldPos;
-         float3 pL = worldPos - world_pos_from_uv_depth(uvL, dL);
-         dX = (dot(pR, pR) < dot(pL, pL)) ? pR : pL;
-         okX = true;
-      } else if (dR > SKY_DEPTH_EPS) {
-         dX = world_pos_from_uv_depth(uvR, dR) - worldPos;
-         okX = true;
-      } else if (dL > SKY_DEPTH_EPS) {
-         dX = worldPos - world_pos_from_uv_depth(uvL, dL);
-         okX = true;
-      }
-      if (dD > SKY_DEPTH_EPS && dU > SKY_DEPTH_EPS) {
-         float3 pD = world_pos_from_uv_depth(uvD, dD) - worldPos;
-         float3 pU = worldPos - world_pos_from_uv_depth(uvU, dU);
-         dY = (dot(pD, pD) < dot(pU, pU)) ? pD : pU;
-         okY = true;
-      } else if (dD > SKY_DEPTH_EPS) {
-         dY = world_pos_from_uv_depth(uvD, dD) - worldPos;
-         okY = true;
-      } else if (dU > SKY_DEPTH_EPS) {
-         dY = worldPos - world_pos_from_uv_depth(uvU, dU);
-         okY = true;
-      }
-
       float3 normal = float3(0.0, 1.0, 0.0);
-      bool normalValid = okX && okY;
-      if (normalValid) {
-         float maxJump = max(linearDist * 0.06, 0.45);
-         float maxJump2 = maxJump * maxJump;
-         if (dot(dX, dX) < maxJump2 && dot(dY, dY) < maxJump2) {
-            float3 n = cross(dY, dX);
-            float nLen = length(n);
-            if (nLen > 1e-5) {
-               normal = n / nLen;
-               if (dot(normal, -rayDir) < 0.0) normal = -normal;
-            } else {
-               normalValid = false;
-            }
-         } else {
-            normalValid = false;
-         }
-      }
-
-      if (normalValid) {
+      if (reconstruct_surface_normal(inp.uv, worldPos, linearDist, rayDir, normal)) {
          float upFacing = smoothstep(0.64, 0.88, normal.y);
          // Keep close third-person avatar head/shoulders clean
          float centerDist = length((inp.uv - float2(0.5, 0.52)) * float2(1.4, 1.0));
@@ -370,31 +403,26 @@ float4 main(VSOut inp) : SV_Target {
          float distMask = smoothstep(1.5, 4.5, linearDist) * (1.0 - smoothstep(maxReach * 0.78, maxReach * 1.15, linearDist));
 
          if (preset == 3 || preset == 4) {
-            // REALISTIC SOFT MATTE POWDERED SNOW (NO icy blue gloss!):
-            // Inherits the exact illumination color & shadow falloff of the scene's
-            // real lights (warm amber under streetlamps, cool white under moonlight/daylight,
-            // soft dark matte snow in deep shadow) with billowing drift contours + powdery grain!
-            float drift = fbm3(worldPos.xz * 0.11);
-            float powderGrain = noise2(worldPos.xz * 3.6);
-            float patchMask = smoothstep(0.22 - surfaceEff * 0.18, 0.72, drift);
-            float snowAmt = upFacing * surfaceEff * (0.62 + 0.38 * patchMask) * (0.40 + 0.60 * distMask) * avatarProtect;
+            // Patchy wind-swept snow drifts with bare glossy wet/icy channels between patches:
+            // Pre-FX chills bare lanes slightly so SSR reflections pop vividly, and deposits
+            // soft matte snow inside drift cores (Post-FX layers the wispy top snow veil over SSR).
+            float3 driftInfo = eval_snow_drift_patch(worldPos, normal, inp.uv, linearDist, surfaceEff, maxReach);
+            float patchMask = driftInfo.x;
+            float bareLane = driftInfo.y * (1.0 - patchMask);
+            float fineWisp = driftInfo.z;
 
-            // Preserve real scene light color & shadow contrast while lifting surface albedo to matte snow
+            // Subtly chill/darken bare reflective channels between snow patches so SSR pops
+            col *= lerp(1.0, 0.90, bareLane * surfaceEff * 0.55);
+
+            // Soft matte powdered snow inside drift patches (inherits scene light warmth/shadows)
             float luma = dot(col, float3(0.299, 0.587, 0.114));
-            // Extract gentle light hue (warm orange streetlamps vs cool moonlight vs neutral daylight)
-            float3 normLight = col / max(luma, 0.035);
-            // Softly desaturate strong base-material colors (like bright green grass) while keeping light warmth!
-            float3 lightTint = lerp(float3(1.0, 1.0, 1.0), clamp(normLight, 0.68, 1.38), 0.48);
-            // Soft matte snow reflectance curve: dark shadows stay genuinely dark & powdery (never glowing blue ice!),
-            // mid-lit areas lift into creamy packed snow, bright areas stay soft snow white!
-            float snowBrightness = pow(saturate(luma * 1.48 + 0.035), 0.74);
-            // Soft undulating wind-sculpted drift shading + fine matte powder texture
-            float microRelief = 0.90 + 0.14 * drift + 0.07 * (powderGrain - 0.5);
-            float3 matteSnow = lightTint * snowBrightness * microRelief;
-            // Subtle warm/cool neutral ambient lift so snow reads clearly as soft white powder without ever looking icy
-            matteSnow = lerp(matteSnow, matteSnow * float3(0.99, 0.99, 1.00), 0.5);
-            // Desaturate underlying surface toward matte snow powder
-            col = lerp(col, saturate(matteSnow), saturate(snowAmt * 0.88));
+            float3 normLight = col / max(luma, 0.04);
+            float3 lightTint = lerp(float3(1.0, 1.0, 1.0), clamp(normLight, 0.72, 1.30), 0.36);
+            float3 skyTint = lerp(float3(0.88, 0.90, 0.94), horizon_colour_for_mode(skyMode, preset), 0.22);
+            float snowBrightness = pow(saturate(luma * 1.35 + 0.14), 0.78);
+            float microRelief = 0.94 + 0.10 * (fineWisp - 0.5);
+            float3 matteSnow = lightTint * skyTint * snowBrightness * microRelief;
+            col = lerp(col, saturate(matteSnow), saturate(patchMask * surfaceEff * 0.52));
          } else if (preset == 5 || preset == 6) {
             // Rain / Thunderstorm: wet darkening + glossy puddles + animated raindrop ripples (lean & fast!)
             float wetMask = upFacing * surfaceEff * (0.40 + 0.60 * distMask) * avatarProtect;
@@ -434,20 +462,24 @@ float4 main(VSOut inp) : SV_Target {
       col += float3(0.10, 0.15, 0.24) * lightning;
    }
 
-   // 3. Atmospheric Distance + Height Fog
+   // 3. Atmospheric Distance + Height Fog (dual-tone winter twilight haze for snow/winter!)
    if (fogDensity > 0.01) {
-      float fogScale = (preset == 7) ? 0.012 : (preset == 4 ? 0.0085 : 0.0040);
+      float fogScale = (preset == 7) ? 0.012 : (preset == 4 ? 0.0082 : (preset == 3 ? 0.0052 : 0.0040));
       float distFog = 1.0 - exp(-linearDist * fogDensity * fogScale);
-      float heightAtten = lerp(1.0, 0.58, saturate(rayDir.y * 1.5));
+      float heightAtten = lerp(1.0, 0.62, saturate(rayDir.y * 1.4));
       float fogFactor = clamp(distFog * heightAtten, 0.0, 0.92);
 
       float3 fogCol = horizon_colour_for_mode(skyMode, preset) * (skyMode != 0 ? skyExp : 1.0);
-      if (skyMode == 7 && params2.y > 0.5) {
+      if (skyMode == 3 || ((skyMode == 0) && (preset == 3 || preset == 4))) {
+         // Blend warm misty winter horizon into cool slate-blue upper haze as ray rises
+         float3 upperMist = float3(0.54, 0.59, 0.70) * (skyMode != 0 ? skyExp : 1.0);
+         fogCol = lerp(fogCol, upperMist, smoothstep(0.02, 0.30, rayDir.y));
+      } else if (skyMode == 7 && params2.y > 0.5) {
          float u = atan2(rayDir.z, rayDir.x) / (2.0 * PI) + 0.5;
          fogCol = gCustomSky.SampleLevel(gLinearWrap, float2(u, 0.48), 0.0).rgb * skyExp;
       }
       float sunDot = max(dot(rayDir, normalize(sunDir.xyz)), 0.0);
-      fogCol += sun_colour_for_mode(skyMode, preset) * pow(sunDot, 5.0) * params1.w * 0.30;
+      fogCol += sun_colour_for_mode(skyMode, preset) * pow(sunDot, 4.5) * params1.w * 0.26;
       col = lerp(col, fogCol, fogFactor);
    }
 
@@ -461,69 +493,118 @@ struct VSOut {
    float2 uv  : TEXCOORD0;
 };
 
-// Ultra-fast 6-shell logarithmic 3D world-space snow/sakura evaluator (< 0.35ms at 1080p!).
-// Zero DDA loop stalls: steps 6 exact geometric shells spanning [2.0 .. maxReach] (up to 2000 studs!)
-// using exact 3D world coordinates camPos + rayDir * R_i, so walking forward flies through flakes,
-// looking up makes snow fall radially from overhead, and walls/buildings occlude flakes cleanly!
+// Evaluates a single 2D cylindrical or overhead cell with EXACT 1:1 circular aspect ratio
+// (horizScale = cos(pitch) on the cylinder so flakes remain mathematically round at all pitches)
+// and strict interior bounds so NO snowflake can EVER clip a cell edge!
+float eval_snow_cell_2d(float2 uv, float colsWrap, float horizScale, float seed, float occupancy,
+   float time, float radiusCells, float softness, float bokehHalo)
+{
+   float2 cell = floor(uv);
+   float2 f = frac(uv);
+   float2 id = cell;
+   if (colsWrap > 0.5) {
+      id.x = id.x - colsWrap * floor(id.x / colsWrap);
+   }
+   float3 rnd = hash33(float3(id.x, id.y, seed));
+   if (rnd.x < (1.0 - occupancy)) return 0.0;
+
+   // Center strictly inside [0.30, 0.70] including gentle flutter sway; radiusCells <= 0.21
+   // guarantees 0% boundary clipping at every screen pixel and camera orientation.
+   float2 center = float2(0.35, 0.35) + rnd.yz * 0.30;
+   center.x += sin(time * (0.90 + rnd.y * 1.15) + rnd.z * 28.0) * 0.045;
+   center.y += cos(time * (0.70 + rnd.z * 0.90) + rnd.y * 28.0) * 0.032;
+
+   float2 delta = float2((f.x - center.x) * horizScale, f.y - center.y);
+   float d = length(delta);
+   float sizeVar = 0.65 + 0.55 * pow(rnd.y, 1.4);
+   float r = min(radiusCells * sizeVar, 0.20 * min(horizScale, 1.0));
+   float normR = d / max(r, 0.0015);
+   if (normR >= 1.55) return 0.0;
+
+   float core = smoothstep(1.05, softness, normR);
+   float halo = exp(-normR * normR * 2.6) * bokehHalo;
+   return saturate(core * 0.95 + halo) * (0.72 + 0.28 * rnd.z);
+}
+
 float eval_3d_snow_shells(float3 origin, float3 rayDir, float maxDist, float maxReach,
    float fallSpeed, float windX, float windZ, float time, float sizeScale, float seed)
 {
    float accum = 0.0;
-   float3 windAdv = float3(-windX * time, fallSpeed * time, -windZ * time);
-   float3 vel3D = normalize(float3(windX, -fallSpeed, windZ));
-   float3 velPerp = vel3D - rayDir * dot(vel3D, rayDir);
-   float velPerpLen = length(velPerp);
-   float3 motionAxis = (velPerpLen > 1e-4) ? (velPerp / velPerpLen) : float3(0.0, -1.0, 0.0);
+   float yaw = atan2(rayDir.x, rayDir.z);                  // [-PI, PI]
+   float yawUnit = yaw / (2.0 * PI) + 0.5;                 // [0, 1]
+   float pitch = asin(clamp(rayDir.y, -1.0, 1.0));         // [-PI/2, PI/2]
+   float pitchUnit = pitch / (2.0 * PI);                   // matches yawUnit scale 1:1!
+   float horizLen = max(length(rayDir.xz), 0.20);
+   float poleBlend = smoothstep(0.68, 0.90, abs(rayDir.y));
    float invProjH = 2.0 / max(abs(camUp.w) * resolution.y, 1.0);
 
-   // 6 logarithmically spaced 3D shells from 2.2 studs all the way out to maxReach (75..2000 studs)
-   float ratio = pow(max(maxReach / 2.2, 2.0), 1.0 / 5.0);
+   // World-origin-safe lateral walk parallax + constant angular wind drift (ZERO per-pixel shear
+   // even when the player is 100,000 studs from world origin!).
+   float walkProj = (origin.x * 0.7071 + origin.z * 0.7071);
+   float windHoriz = length(float2(windX, windZ));
+
+   // 12 logarithmic 3D depth shells spanning 2.2 studs out to maxReach (75..2000 studs):
+   // - Layers 0..2: sparse crisp-soft foreground bokeh snowballs (~10-16 visible on screen)
+   // - Layers 3..6: lush crisp medium round snowflakes across mid-air, crates, and tanks
+   // - Layers 7..11: dense sparkling fine snowfall dots across the entire winter sky & horizon
+   static const float kCols[12] = {
+      18.0, 26.0, 38.0, 56.0,
+      78.0, 106.0, 140.0, 182.0,
+      230.0, 286.0, 348.0, 420.0
+   };
+   static const float kOcc[12] = {
+      0.22, 0.28, 0.36, 0.44,
+      0.50, 0.56, 0.60, 0.64,
+      0.66, 0.64, 0.60, 0.56
+   };
+   static const float kRadPx[12] = {
+      6.8, 5.0, 3.7, 2.90,
+      2.30, 1.92, 1.64, 1.42,
+      1.26, 1.12, 1.02, 0.94
+   };
+   static const float kBright[12] = {
+      1.00, 0.99, 0.97, 0.94,
+      0.91, 0.88, 0.84, 0.80,
+      0.75, 0.69, 0.63, 0.55
+   };
+
+   float ratio = pow(max(maxReach / 2.2, 2.0), 1.0 / 11.0);
    float R = 2.2;
+   float sizeMul = lerp(0.65, 1.38, sizeScale);
 
    [unroll]
-   for (int i = 0; i < 6; ++i) {
+   for (int i = 0; i < 12; ++i) {
       if (R < maxDist && R <= maxReach) {
-         // Logarithmic 3D voxel size proportional to shell radius -> constant lush density at EVERY distance!
-         float cellSize = R * 0.32;
-         // Gentle perceptual drift speed scaling on distant shells so far snowfall stays visibly alive
-         float speedMul = 1.0 + float(i) * 0.28;
-         float3 adv = windAdv * speedMul;
+         float cols = kCols[i];
+         float cellWorld = (2.0 * PI * R) / cols;
+         float speedMul = 0.72 + float(i) * 0.24;
+         float pxWorld = R * invProjH;
+         float radWorld = kRadPx[i] * sizeMul * pxWorld;
+         float radCells = clamp(radWorld / max(cellWorld, 1e-4), 0.025, 0.19);
+         float softness = (i < 2) ? 0.25 : (i < 6 ? 0.34 : 0.42);
+         float halo = (i < 2) ? 0.34 : (i < 5 ? 0.20 : 0.10);
+         float layerSeed = float(i) * 19.37 + seed * 41.13;
 
-         float3 worldP = origin + rayDir * R + adv;
-         float3 cell = floor(worldP / cellSize);
-         float3 rnd = hash33(cell + float(i) * 19.7 + seed * 11.3);
+         float val = 0.0;
+         if (poleBlend < 0.999) {
+            float circum = max(2.0 * PI * R, 1.0);
+            float lateral = fmod(walkProj - windHoriz * time * speedMul * 0.65, circum);
+            float u = yawUnit * cols + (lateral / max(cellWorld, 1e-4));
+            float v = pitchUnit * cols + (origin.y + fallSpeed * time * speedMul) / max(cellWorld, 1e-4);
+            val += eval_snow_cell_2d(float2(u, v), cols, horizLen, layerSeed, kOcc[i], time, radCells, softness, halo) * (1.0 - poleBlend);
+         }
+         if (poleBlend > 0.001) {
+            float planeDist = R / max(abs(rayDir.y), 0.35);
+            float2 overPos = origin.xz + rayDir.xz * planeDist - float2(windX, windZ) * (time * speedMul * 0.55);
+            float2 overUv = overPos / max(cellWorld * 1.10, 1e-4);
+            float fallPhase = floor((origin.y + fallSpeed * time * speedMul) / max(cellWorld * 1.8, 1e-4));
+            val += eval_snow_cell_2d(overUv, 0.0, 1.0, layerSeed + fallPhase * 7.13 + 300.0, kOcc[i], time, radCells, softness, halo) * poleBlend;
+         }
 
-         if (rnd.x > 0.34) {
-            // Keep flake center strictly inside [0.30, 0.70] so it NEVER clips a voxel boundary
-            float3 localOff = float3(0.30, 0.30, 0.30) + rnd * 0.40;
-            localOff.x += sin(time * (1.2 + rnd.y * 1.4) + rnd.z * 25.0) * 0.06;
-            localOff.z += cos(time * (1.0 + rnd.z * 1.3) + rnd.y * 25.0) * 0.06;
-
-            float3 flakeWorld = (cell + localOff) * cellSize - adv;
-            float3 toFlake = flakeWorld - origin;
-            float along = dot(toFlake, rayDir);
-            if (along > 0.9 && along < maxDist && along <= maxReach) {
-               float3 perpVec = toFlake - rayDir * along;
-               float alongM = dot(perpVec, motionAxis);
-               float acrossM = length(perpVec - motionAxis * alongM);
-               float stretch = 1.0 + 0.50 * velPerpLen * saturate(length(float2(windX, windZ)) / 7.5);
-               float ellipDist = length(float2(acrossM, alongM / stretch));
-
-               float pxWorld = along * invProjH;
-               float bokeh = 1.0 + 1.45 * smoothstep(8.5, 2.0, along);
-               float physRadius = lerp(0.036, 0.088, sizeScale) * (0.60 + 0.75 * rnd.y) * bokeh;
-               float aaFloor = pxWorld * lerp(1.05, 1.45, float(i) / 5.0) * lerp(0.75, 1.35, sizeScale) * (0.75 + 0.50 * rnd.y);
-               float radius = min(max(physRadius, aaFloor), cellSize * 0.21);
-
-               float normR = ellipDist / max(radius, 0.002);
-               if (normR < 2.0) {
-                  float flake = exp(-normR * normR * 2.0) * smoothstep(2.0, 0.85, normR);
-                  float farFade = 1.0 - smoothstep(maxReach * 0.76, maxReach, along);
-                  float occFade = smoothstep(0.0, max(1.0, along * 0.03), maxDist - along);
-                  float layerWeight = lerp(1.05, 0.52, float(i) / 5.0);
-                  accum += flake * farFade * occFade * layerWeight * (0.55 + 0.45 * rnd.z);
-               }
-            }
+         if (val > 0.001) {
+            float farFade = 1.0 - smoothstep(maxReach * 0.78, maxReach, R);
+            float occFade = smoothstep(0.0, max(0.8, R * 0.03), maxDist - R);
+            accum += val * farFade * occFade * kBright[i];
          }
       }
       R *= ratio;
@@ -599,6 +680,7 @@ float4 main(VSOut inp) : SV_Target {
    const float intensity = params0.z;
    const float wind = params0.w;
    const float sizeScale = params1.x;
+   const float surfaceEff = params1.y;
    const float sunBloom = params1.w;
    const bool hasDepth = params2.z > 0.5;
    const float time = camPos.w;
@@ -610,6 +692,31 @@ float4 main(VSOut inp) : SV_Target {
 
    float3 rayDir = ray_from_uv(inp.uv);
    float3 camFwd = normalize(-camBack.xyz);
+
+   // 0. Post-SSR Soft Pillowy Snow Drift Veil on Horizontal Surfaces:
+   // Keeps bare reflective ground lanes 100% pure SSR while organic feathered white
+   // snow drifts rest gently ON TOP of the reflections (matching the Linux look!).
+   if (!isSky && surfaceEff > 0.01 && (preset == 3 || preset == 4)) {
+      float3 worldPos = world_pos_from_uv_depth(inp.uv, depth);
+      float3 normal = float3(0.0, 1.0, 0.0);
+      if (reconstruct_surface_normal(inp.uv, worldPos, linearDist, rayDir, normal)) {
+         float maxReach = clamp(params3.x, 75.0, 2000.0);
+         float3 driftInfo = eval_snow_drift_patch(worldPos, normal, inp.uv, linearDist, surfaceEff, maxReach);
+         float patchMask = driftInfo.x;
+         if (patchMask > 0.002) {
+            float fineWisp = driftInfo.z;
+            float luma = dot(col, float3(0.299, 0.587, 0.114));
+            bool darkSky = (skyMode == 4 || skyMode == 5 || skyMode == 6);
+            float ambientFloor = darkSky ? 0.34 : 0.72;
+            float snowLift = saturate(max(ambientFloor, pow(saturate(luma * 1.25 + 0.16), 0.78)));
+            float3 winterTone = lerp(float3(0.90, 0.92, 0.96), horizon_colour_for_mode(skyMode, preset), 0.18);
+            float3 softSnow = winterTone * snowLift * (0.94 + 0.10 * (fineWisp - 0.5));
+            // Feathered veil softly sits over SSR inside drifts, zero touch in glossy gaps
+            float veilAlpha = saturate(patchMask * lerp(0.56, 0.84, surfaceEff));
+            col = lerp(col, saturate(softSnow), veilAlpha);
+         }
+      }
+   }
 
    // 1. Volumetric Sun / Sky Bloom & 6-tap Depth-Occluded God-Rays
    if (sunBloom > 0.01) {
@@ -641,9 +748,9 @@ float4 main(VSOut inp) : SV_Target {
          float distToSun = length(diff);
          float radial = exp(-distToSun * 2.2) * 0.55 + exp(-distToSun * 7.5) * 0.70;
          float visFade = smoothstep(0.05, 0.35, viewZ);
-         float presetBoost = (preset == 1) ? 1.40 : (preset == 3 || preset == 2 ? 0.90 : 1.0);
+         float presetBoost = (preset == 1) ? 1.40 : (preset == 3 || preset == 4 ? 0.32 : (preset == 2 ? 0.55 : 1.0));
          float3 sunCol = sun_colour_for_mode(skyMode, preset);
-         col += sunCol * radial * (0.28 + 0.72 * shaft) * sunBloom * visFade * presetBoost * 0.52;
+         col += sunCol * radial * (0.28 + 0.72 * shaft) * sunBloom * visFade * presetBoost * 0.48;
       }
    }
 
@@ -659,17 +766,18 @@ float4 main(VSOut inp) : SV_Target {
       float3 sceneLightTint = lerp(float3(0.82, 0.86, 0.92), saturate(src.rgb * 1.45 + 0.18), 0.52);
 
       if (preset == 3 || preset == 4) {
-         float bliz = (preset == 4) ? 1.35 : 1.0;
-         float fall = (preset == 4) ? 7.0 : 3.8;
-         // Two offset 6-shell grids (12 cheap evaluations total vs 44 DDA steps before = ~4x faster & denser!)
-         float snow = eval_3d_snow_shells(camPos.xyz, rayDir, linearDist, maxReach, fall, wx * bliz, wz * bliz, time, sizeScale, 1.0)
-            + eval_3d_snow_shells(camPos.xyz, rayDir, linearDist, maxReach, fall * 0.88, wx * bliz * 0.92, wz * bliz * 1.08, time, sizeScale * 0.88, 2.0) * 0.72;
+         float bliz = (preset == 4) ? 1.32 : 1.0;
+         float fall = (preset == 4) ? 6.2 : 3.2;
+         // Two-tier 12-shell 3D volumetric snowfall: crisp round foreground bokeh + dense far pinpoints!
+         float snow = eval_3d_snow_shells(camPos.xyz, rayDir, linearDist, maxReach, fall, wx * bliz * 0.75, wz * bliz * 0.75, time, sizeScale, 1.0);
 
-         // Flakes softly adapt to scene brightness & streetlamp warmth (never glaring white stickers in pitch-dark night!)
-         float3 baseFlake = lerp(float3(0.88, 0.92, 0.96), sun_colour_for_mode(skyMode, preset), 0.16 + 0.30 * sunBacklit);
-         float3 litFlake = lerp(baseFlake * saturate(0.42 + sceneLuma * 0.85), sceneLightTint, 0.38);
-         float snowAlpha = saturate(snow * intensity * bliz);
-         col = lerp(col, litFlake, snowAlpha * 0.90);
+         // Bright luminous snow white lit by the winter sky (stays crisp even against dark crates/tanks!)
+         bool darkNight = (skyMode == 5 || skyMode == 6);
+         float3 skyFlakeCol = lerp(float3(0.95, 0.97, 1.00), sun_colour_for_mode(skyMode, preset), 0.12 + 0.22 * sunBacklit);
+         float nightScale = darkNight ? saturate(0.58 + sceneLuma * 0.50) : saturate(0.92 + sceneLuma * 0.12);
+         float3 litFlake = lerp(skyFlakeCol * nightScale, sceneLightTint, darkNight ? 0.28 : 0.08);
+         float snowAlpha = saturate(snow * lerp(0.55, 1.25, intensity) * bliz);
+         col = lerp(col, saturate(litFlake), snowAlpha * 0.94);
       } else if (preset == 5 || preset == 6) {
          float storm = (preset == 6) ? 1.35 : 1.0;
          float fall = (preset == 6) ? 28.0 : 22.0;
@@ -839,6 +947,10 @@ bool WeatherSystem::wants_post_fx() const
    if (settings_.enabled == 0u) return false;
    if (settings_.sun_bloom > 0.01f) return true;
    if (settings_.intensity > 0.01f && settings_.weather_preset != static_cast<uint32_t>(OverlayWeatherPreset::Off)) {
+      return true;
+   }
+   if (settings_.surface_effect > 0.01f
+       && (settings_.weather_preset == 3u || settings_.weather_preset == 4u)) {
       return true;
    }
    return false;
