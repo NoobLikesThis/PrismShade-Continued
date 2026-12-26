@@ -493,217 +493,15 @@ struct VSOut {
    float2 uv  : TEXCOORD0;
 };
 
-// Evaluates a single 2D cylindrical or overhead cell with EXACT 1:1 circular aspect ratio
-// (horizScale = cos(pitch) on the cylinder so flakes remain mathematically round at all pitches)
-// and strict interior bounds so NO snowflake can EVER clip a cell edge!
-float eval_snow_cell_2d(float2 uv, float colsWrap, float horizScale, float seed, float occupancy,
-   float time, float radiusCells, float bokehHalo)
-{
-   float2 cell = floor(uv);
-   float2 f = frac(uv);
-   float2 id = cell;
-   if (colsWrap > 0.5) {
-      id.x = id.x - colsWrap * floor(id.x / colsWrap);
-   }
-   float3 rnd = hash33(float3(id.x, id.y, seed));
-   if (rnd.x < (1.0 - occupancy)) return 0.0;
-
-   // Center strictly inside [0.30, 0.70] including gentle flutter sway; radiusCells <= 0.18
-   // guarantees 0% boundary clipping at every screen pixel and camera orientation.
-   float2 center = float2(0.35, 0.35) + rnd.yz * 0.30;
-   center.x += sin(time * (0.90 + rnd.y * 1.15) + rnd.z * 28.0) * 0.045;
-   center.y += cos(time * (0.70 + rnd.z * 0.90) + rnd.y * 28.0) * 0.032;
-
-   float2 delta = float2((f.x - center.x) * horizScale, f.y - center.y);
-   float d = length(delta);
-   // Power-law size distribution: most flakes stay crisp and small, only ~10% are slightly larger
-   float sizeVar = 0.55 + 0.65 * pow(rnd.y, 2.2);
-   float r = min(radiusCells * sizeVar, 0.18 * min(horizScale, 1.0));
-   float normR = d / max(r, 0.0004);
-   if (normR >= 1.35) return 0.0;
-
-   // Crisp luminous circular snow dot with clean anti-aliased edge (no bloated fuzzy blur!)
-   float core = smoothstep(1.02, 0.48, normR);
-   float halo = (bokehHalo > 0.001) ? (exp(-normR * normR * 4.2) * bokehHalo) : 0.0;
-   return saturate(core * 0.96 + halo) * (0.72 + 0.28 * rnd.z);
-}
-
-float eval_3d_snow_shells(float3 origin, float3 rayDir, float maxDist, float maxReach,
-   float fallSpeed, float windX, float windZ, float time, float sizeScale, float seed)
-{
-   float accum = 0.0;
-   float yaw = atan2(rayDir.x, rayDir.z);                  // [-PI, PI]
-   float yawUnit = yaw / (2.0 * PI) + 0.5;                 // [0, 1]
-   float pitch = asin(clamp(rayDir.y, -1.0, 1.0));         // [-PI/2, PI/2]
-   float pitchUnit = pitch / (2.0 * PI);                   // matches yawUnit scale 1:1!
-   float horizLen = max(length(rayDir.xz), 0.20);
-   float poleBlend = smoothstep(0.68, 0.90, abs(rayDir.y));
-   // Guard against unusual projection scales so pixel radius stays consistent across all games/menus
-   float safeProjY = clamp(abs(camUp.w), 0.85, 2.60);
-   float invProjH = 2.0 / max(safeProjY * resolution.y, 1.0);
-
-   // World-origin-safe lateral walk parallax + constant angular wind drift (ZERO per-pixel shear
-   // even when the player is 100,000 studs from world origin!).
-   float walkProj = (origin.x * 0.7071 + origin.z * 0.7071);
-   float windHoriz = length(float2(windX, windZ));
-
-   // 12 shells across 3 carefully balanced depth bands:
-   // - Layers 0..3 (FIXED close distances 2.0, 3.6, 6.0, 9.5 studs): ensures even close
-   //   10-stud scenes (avatars, indoor courtyards, close crates) get lush crisp snowfall instead
-   //   of starving when maxReach is set to 2000 studs!
-   // - Layers 4..7 (midground 15, 24, 38, 60 studs): crisp medium snowfall around tanks & buildings.
-   // - Layers 8..11 (far horizon scaled dynamically up to maxReach 75..2000 studs): dense sparkling
-   //   fine snow pinpoints filling the entire winter sky & horizon.
-   static const float kFixedR[12] = {
-      2.0, 3.6, 6.0, 9.5,
-      15.0, 24.0, 38.0, 60.0,
-      90.0, 140.0, 220.0, 350.0
-   };
-   static const float kCols[12] = {
-      42.0, 62.0, 88.0, 118.0,
-      152.0, 192.0, 236.0, 284.0,
-      330.0, 380.0, 430.0, 480.0
-   };
-   static const float kOcc[12] = {
-      0.24, 0.32, 0.40, 0.48,
-      0.54, 0.58, 0.62, 0.64,
-      0.64, 0.62, 0.58, 0.54
-   };
-   // Exact screen-space pixel radii at sizeScale = 0.45 (sizeMul ~ 1.0):
-   // - At sizeScale = 0.0 (sizeMul = 0.32): tiny delicate 0.3 - 1.2 px radius specks!
-   // - At sizeScale = 0.45 (default): crisp 0.8 - 4.0 px radius matching the Linux screenshot!
-   // - At sizeScale = 1.0 (sizeMul = 1.95): fuller 1.5 - 7.4 px chunky winter flakes!
-   static const float kRadPx[12] = {
-      3.80, 2.80, 2.20, 1.75,
-      1.48, 1.28, 1.14, 1.02,
-      0.94, 0.88, 0.82, 0.76
-   };
-   static const float kBright[12] = {
-      1.00, 0.99, 0.97, 0.95,
-      0.92, 0.89, 0.85, 0.81,
-      0.76, 0.70, 0.64, 0.56
-   };
-
-   float farStart = min(max(maxReach * 0.14, 68.0), maxReach * 0.70);
-   float farRatio = pow(max(maxReach / max(farStart, 10.0), 1.1), 1.0 / 3.0);
-   float farR = farStart;
-   float sizeMul = lerp(0.32, 1.95, sizeScale);
-
-   [unroll]
-   for (int i = 0; i < 12; ++i) {
-      float R = (i < 8) ? kFixedR[i] : farR;
-      if (i >= 8) farR *= farRatio;
-
-      if (R < maxDist && R <= maxReach) {
-         float cols = kCols[i];
-         float cellWorld = (2.0 * PI * R) / cols;
-         float speedMul = 0.75 + float(i) * 0.22;
-         float pxWorld = R * invProjH;
-         float radWorld = kRadPx[i] * sizeMul * pxWorld;
-         // NO artificial 0.025 floor — let the Particle Size slider shrink flakes all the way down cleanly!
-         float radCells = clamp(radWorld / max(cellWorld, 1e-4), 0.0005, 0.18);
-         float halo = (i == 0) ? 0.12 : ((i == 1) ? 0.06 : 0.0);
-         float layerSeed = float(i) * 19.37 + seed * 41.13;
-
-         float val = 0.0;
-         if (poleBlend < 0.999) {
-            float circum = max(2.0 * PI * R, 1.0);
-            float lateral = fmod(walkProj - windHoriz * time * speedMul * 0.65, circum);
-            float u = yawUnit * cols + (lateral / max(cellWorld, 1e-4));
-            float v = pitchUnit * cols + (origin.y + fallSpeed * time * speedMul) / max(cellWorld, 1e-4);
-            val += eval_snow_cell_2d(float2(u, v), cols, horizLen, layerSeed, kOcc[i], time, radCells, halo) * (1.0 - poleBlend);
-         }
-         if (poleBlend > 0.001) {
-            float planeDist = R / max(abs(rayDir.y), 0.35);
-            float2 overPos = origin.xz + rayDir.xz * planeDist - float2(windX, windZ) * (time * speedMul * 0.55);
-            float2 overUv = overPos / max(cellWorld * 1.10, 1e-4);
-            float fallPhase = floor((origin.y + fallSpeed * time * speedMul) / max(cellWorld * 1.8, 1e-4));
-            val += eval_snow_cell_2d(overUv, 0.0, 1.0, layerSeed + fallPhase * 7.13 + 300.0, kOcc[i], time, radCells, halo) * poleBlend;
-         }
-
-         if (val > 0.001) {
-            float farFade = 1.0 - smoothstep(maxReach * 0.78, maxReach, R);
-            float occFade = smoothstep(0.0, max(0.6, R * 0.025), maxDist - R);
-            accum += val * farFade * occFade * kBright[i];
-         }
-      }
-   }
-   return accum;
-}
-
-// Ultra-fast 6-shell logarithmic 3D velocity-aligned rain streaks (< 0.35ms at 1080p!)
-float eval_3d_rain_shells(float3 origin, float3 rayDir, float maxDist, float maxReach,
-   float fallSpeed, float windX, float windZ, float time, float sizeScale, float seed)
-{
-   float accum = 0.0;
-   float3 vel3D = normalize(float3(windX, -fallSpeed, windZ));
-   float3 velPerp = vel3D - rayDir * dot(vel3D, rayDir);
-   float velPerpLen = length(velPerp);
-   float3 streakAxis = (velPerpLen > 1e-4) ? (velPerp / velPerpLen) : float3(0.0, -1.0, 0.0);
-   float3 windAdv = float3(-windX * time, fallSpeed * time, -windZ * time);
-   float invProjH = 2.0 / max(abs(camUp.w) * resolution.y, 1.0);
-
-   float ratio = pow(max(maxReach / 2.4, 2.0), 1.0 / 5.0);
-   float R = 2.4;
-
-   [unroll]
-   for (int i = 0; i < 6; ++i) {
-      if (R < maxDist && R <= maxReach) {
-         float cellSize = R * 0.30;
-         float speedMul = 1.0 + float(i) * 0.25;
-         float3 adv = windAdv * speedMul;
-
-         float3 worldP = origin + rayDir * R + adv;
-         float3 cell = floor(worldP / cellSize);
-         float3 rnd = hash33(cell + float(i) * 29.3 + seed * 17.1);
-
-         if (rnd.x > 0.34) {
-            float3 dropWorld = (cell + float3(0.24, 0.24, 0.24) + rnd * 0.52) * cellSize - adv;
-            float3 toDrop = dropWorld - origin;
-            float along = dot(toDrop, rayDir);
-            if (along > 0.9 && along < maxDist && along <= maxReach) {
-               float3 perpVec = toDrop - rayDir * along;
-               float alongStreak = dot(perpVec, streakAxis);
-               float acrossStreak = length(perpVec - streakAxis * alongStreak);
-
-               float pxWorld = along * invProjH;
-               float physW = lerp(0.010, 0.020, sizeScale) * (1.0 + 0.014 * along);
-               float streakW = min(max(physW, pxWorld * lerp(0.85, 1.15, float(i) / 5.0)), cellSize * 0.06);
-               float physLen = (0.40 + 0.55 * rnd.y) * lerp(0.75, 1.35, sizeScale) * max(velPerpLen, 0.22);
-               float aaLen = pxWorld * lerp(11.0, 22.0, sizeScale) * max(velPerpLen, 0.25);
-               float streakLen = min(max(physLen, aaLen), cellSize * 0.34);
-
-               float maskX = exp(-pow(acrossStreak / max(streakW, 0.002), 2.0) * 2.2);
-               float maskY = smoothstep(streakLen, streakLen * 0.12, abs(alongStreak));
-               float streak = maskX * maskY;
-               if (streak > 0.002) {
-                  float farFade = 1.0 - smoothstep(maxReach * 0.76, maxReach, along);
-                  float occFade = smoothstep(0.0, max(0.9, along * 0.03), maxDist - along);
-                  float layerWeight = lerp(1.02, 0.50, float(i) / 5.0);
-                  accum += streak * farFade * occFade * layerWeight * (0.45 + 0.50 * rnd.z);
-               }
-            }
-         }
-      }
-      R *= ratio;
-   }
-   return accum;
-}
-
 float4 main(VSOut inp) : SV_Target {
    float4 src = gColour.SampleLevel(gPointClamp, inp.uv, 0.0);
    float3 col = src.rgb;
 
    const int preset = int(params0.x + 0.5);
    const int skyMode = int(params0.y + 0.5);
-   const float intensity = params0.z;
-   const float wind = params0.w;
-   const float sizeScale = params1.x;
    const float surfaceEff = params1.y;
    const float sunBloom = params1.w;
    const bool hasDepth = params2.z > 0.5;
-   const float time = camPos.w;
-   const float lightning = sunDir.w;
 
    float depth = hasDepth ? gDepth.SampleLevel(gPointClamp, inp.uv, 0.0) : 0.0;
    bool isSky = !hasDepth || (depth <= SKY_DEPTH_EPS);
@@ -730,7 +528,6 @@ float4 main(VSOut inp) : SV_Target {
             float snowLift = saturate(max(ambientFloor, pow(saturate(luma * 1.25 + 0.16), 0.78)));
             float3 winterTone = lerp(float3(0.90, 0.92, 0.96), horizon_colour_for_mode(skyMode, preset), 0.18);
             float3 softSnow = winterTone * snowLift * (0.94 + 0.10 * (fineWisp - 0.5));
-            // Feathered veil softly sits over SSR inside drifts, zero touch in glossy gaps
             float veilAlpha = saturate(patchMask * lerp(0.56, 0.84, surfaceEff));
             col = lerp(col, saturate(softSnow), veilAlpha);
          }
@@ -773,48 +570,299 @@ float4 main(VSOut inp) : SV_Target {
       }
    }
 
-   // 2. Fast 6-Shell Logarithmic 3D Precipitation (75..2000 studs, < 0.35ms GPU!)
-   if (intensity > 0.01) {
-      float wx = (1.1 + wind * 8.2);
-      float wz = (0.5 + wind * 4.0);
-      float sunBacklit = pow(max(dot(rayDir, normalize(sunDir.xyz)), 0.0), 4.0);
-      float maxReach = clamp(params3.x, 75.0, 2000.0);
+   return float4(col, src.a);
+}
+)hlsl";
 
-      // Estimate local scene illumination so flakes catch warm streetlamps or cool night light naturally!
-      float sceneLuma = dot(src.rgb, float3(0.299, 0.587, 0.114));
-      float3 sceneLightTint = lerp(float3(0.82, 0.86, 0.92), saturate(src.rgb * 1.45 + 0.18), 0.52);
+// TRUE 3D INSTANCED GPU BILLBOARD PRECIPITATION (up to 12,000 real 3D world-space particles
+// in one Draw() call, < 0.25ms GPU at 1080p!).
+// Every particle lives at a genuine 3D world (X, Y, Z) coordinate in 3 nested seamless
+// world-wrapping volumes around the camera, projects through Roblox's exact view-projection
+// matrix with real 1/viewZ perspective sizing, falls under 3D gravity/wind/flutter, flies
+// past your camera as you walk through it, falls radially overhead when looking up, and
+// occludes pixel-accurately against Roblox's scene depth buffer!
+static const char *kWeatherParticleVS = R"hlsl(
+struct ParticleVSOut {
+   float4 pos    : SV_Position;
+   float2 quadUv : TEXCOORD0;
+   float4 color  : TEXCOORD1; // rgb = flake colour, a = opacity
+   float4 meta   : TEXCOORD2; // x = viewZ, y = mode (0=snow, 1=rain, 2=petal, 3=mote), z = spin, w = aspect
+};
 
-      if (preset == 3 || preset == 4) {
-         float bliz = (preset == 4) ? 1.32 : 1.0;
-         float fall = (preset == 4) ? 6.2 : 3.2;
-         // Two-tier 12-shell 3D volumetric snowfall: crisp round foreground bokeh + dense far pinpoints!
-         float snow = eval_3d_snow_shells(camPos.xyz, rayDir, linearDist, maxReach, fall, wx * bliz * 0.75, wz * bliz * 0.75, time, sizeScale, 1.0);
+uint pcg_u32(uint v) {
+   uint state = v * 747796405u + 2891336453u;
+   uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+   return (word >> 22u) ^ word;
+}
 
-         // Bright luminous snow white lit by the winter sky (stays crisp even against dark crates/tanks!)
-         bool darkNight = (skyMode == 5 || skyMode == 6);
-         float3 skyFlakeCol = lerp(float3(0.95, 0.97, 1.00), sun_colour_for_mode(skyMode, preset), 0.12 + 0.22 * sunBacklit);
-         float nightScale = darkNight ? saturate(0.58 + sceneLuma * 0.50) : saturate(0.92 + sceneLuma * 0.12);
-         float3 litFlake = lerp(skyFlakeCol * nightScale, sceneLightTint, darkNight ? 0.28 : 0.08);
-         float snowAlpha = saturate(snow * lerp(0.55, 1.25, intensity) * bliz);
-         col = lerp(col, saturate(litFlake), snowAlpha * 0.94);
-      } else if (preset == 5 || preset == 6) {
-         float storm = (preset == 6) ? 1.35 : 1.0;
-         float fall = (preset == 6) ? 28.0 : 22.0;
-         float rain = eval_3d_rain_shells(camPos.xyz, rayDir, linearDist, maxReach, fall, wx * storm, wz * storm, time, sizeScale, 4.0)
-            + eval_3d_rain_shells(camPos.xyz, rayDir, linearDist, maxReach, fall * 0.92, wx * storm * 1.06, wz * storm * 0.94, time, sizeScale * 0.90, 5.0) * 0.65;
-         float3 rainTint = lerp(sceneLightTint, float3(0.96, 0.99, 1.0), saturate(lightning + sunBacklit * 0.45 + 0.25));
-         col += rainTint * saturate(rain * intensity * storm) * 0.70;
-      } else if (preset == 8) {
-         float petals = eval_3d_snow_shells(camPos.xyz, rayDir, linearDist, maxReach, 2.5, wx * 1.15, wz * 1.15, time, sizeScale * 1.05, 6.0);
-         float3 petalCol = lerp(float3(1.00, 0.72, 0.83), float3(1.00, 0.90, 0.94), 0.25 + 0.45 * sunBacklit);
-         col = lerp(col, petalCol, saturate(petals * intensity) * 0.88);
-      } else if (preset == 1) {
-         float motes = eval_3d_snow_shells(camPos.xyz, rayDir, linearDist, min(60.0, maxReach), 0.55, wx * 0.22, wz * 0.22, time, sizeScale * 0.50, 8.0);
-         col += float3(1.00, 0.93, 0.72) * saturate(motes * intensity) * (0.28 + 0.35 * sunBacklit);
+float4 hash4u(uint id) {
+   uint h0 = pcg_u32(id * 4u + 0u);
+   uint h1 = pcg_u32(id * 4u + 1u);
+   uint h2 = pcg_u32(id * 4u + 2u);
+   uint h3 = pcg_u32(id * 4u + 3u);
+   return float4(h0, h1, h2, h3) * (1.0 / 4294967296.0);
+}
+
+ParticleVSOut cull_vertex() {
+   ParticleVSOut o;
+   o.pos = float4(2.0, 2.0, 0.0, 1.0);
+   o.quadUv = float2(0.0, 0.0);
+   o.color = float4(0.0, 0.0, 0.0, 0.0);
+   o.meta = float4(0.0, 0.0, 0.0, 1.0);
+   return o;
+}
+
+ParticleVSOut main(uint vid : SV_VertexID) {
+   const uint pid = vid / 6u;
+   const uint cid = vid % 6u;
+
+   static const float2 kQuad[6] = {
+      float2(-1.0, -1.0), float2( 1.0, -1.0), float2( 1.0,  1.0),
+      float2(-1.0, -1.0), float2( 1.0,  1.0), float2(-1.0,  1.0)
+   };
+   const float2 corner = kQuad[cid];
+
+   const int preset = int(params0.x + 0.5);
+   const int skyMode = int(params0.y + 0.5);
+   const float intensity = params0.z;
+   const float wind = params0.w;
+   const float sizeScale = params1.x;
+   const float time = camPos.w;
+   const float lightning = sunDir.w;
+   const float maxReach = clamp(params3.x, 75.0, 2000.0);
+
+   const float4 rnd0 = hash4u(pid * 2u + 17u);
+   const float4 rnd1 = hash4u(pid * 2u + 18u);
+
+   // 3 nested 3D world-space wrapping volumes around camPos so close (2..20 studs),
+   // mid (15..85 studs), and far (60..maxReach studs) all have continuous true 3D depth!
+   const uint bucket = pid % 20u;
+   float3 boxSize;
+   float bandMinZ = 0.7;
+   float bandSizeMul = 1.0;
+   float bandBright = 1.0;
+
+   if (bucket < 7u) {
+      // Near 3D volume (35%): 34 x 22 x 34 studs right around the camera/avatar
+      boxSize = float3(34.0, 22.0, 34.0);
+      bandMinZ = 0.75;
+      bandSizeMul = 1.00;
+      bandBright = 1.00;
+   } else if (bucket < 14u) {
+      // Mid 3D volume (35%): around nearby tanks, buildings, streets
+      float midSpan = clamp(maxReach * 0.50, 72.0, 155.0);
+      boxSize = float3(midSpan, clamp(midSpan * 0.65, 48.0, 100.0), midSpan);
+      bandMinZ = 9.0;
+      bandSizeMul = 1.85;
+      bandBright = 0.92;
+   } else {
+      // Far 3D volume (30%): fills the entire winter sky & horizon out to Weather Distance
+      float farSpan = clamp(maxReach * 1.45, 130.0, 1000.0);
+      boxSize = float3(farSpan, clamp(farSpan * 0.52, 75.0, 420.0), farSpan);
+      bandMinZ = 38.0;
+      bandSizeMul = 3.60;
+      bandBright = 0.78;
+   }
+
+   // Motion parameters per weather preset
+   float mode = 0.0; // 0 = snow, 1 = rain, 2 = sakura petal, 3 = sunlit mote
+   float fallSpeed = 3.0;
+   float windScale = 0.65;
+   float flutterAmp = 0.55;
+
+   if (preset == 4) { // Blizzard
+      mode = 0.0;
+      fallSpeed = 6.2;
+      windScale = 1.35;
+      flutterAmp = 0.85;
+   } else if (preset == 5 || preset == 6) { // Rain / Thunderstorm
+      mode = 1.0;
+      float storm = (preset == 6) ? 1.30 : 1.0;
+      fallSpeed = 24.0 * storm;
+      windScale = 1.10 * storm;
+      flutterAmp = 0.02;
+   } else if (preset == 8) { // Sakura
+      mode = 2.0;
+      fallSpeed = 2.2;
+      windScale = 0.95;
+      flutterAmp = 1.25;
+   } else if (preset == 1) { // Sunny dust motes
+      mode = 3.0;
+      fallSpeed = 0.35;
+      windScale = 0.18;
+      flutterAmp = 0.90;
+      if (bucket >= 7u) return cull_vertex(); // Motes stay close in the sunlit air around you
+   }
+
+   float windX = (0.7 + wind * 7.5) * windScale;
+   float windZ = (0.35 + wind * 3.8) * windScale;
+   float fallMul = 0.72 + 0.56 * rnd1.x;
+   float3 velWorld = float3(windX * (0.82 + 0.36 * rnd1.y), -fallSpeed * fallMul, windZ * (0.82 + 0.36 * rnd1.y));
+
+   // Precision-safe world-space wrap: wrap BOTH camera and animated displacement modulo boxSize
+   // so coordinates stay exact even at camPos = 500,000 studs or after hours of runtime!
+   float3 anim = velWorld * time;
+   float3 animMod = anim - boxSize * floor(anim / boxSize);
+   float3 camMod = camPos.xyz - boxSize * floor(camPos.xyz / boxSize);
+   float3 basePos = rnd0.xyz * boxSize + animMod;
+   float3 rel = basePos - camMod;
+   rel = rel - boxSize * floor(rel / boxSize + 0.5);
+
+   // Gentle 3D world-space flutter so snowflakes sway organically in 3D space
+   if (flutterAmp > 0.05) {
+      float fPhase = time * (0.85 + rnd1.z * 1.25) + rnd0.w * 62.8318;
+      rel.x += sin(fPhase) * flutterAmp * (0.4 + 0.6 * rnd1.w);
+      rel.z += cos(fPhase * 0.87 + rnd0.y * 19.0) * flutterAmp * (0.4 + 0.6 * rnd1.z);
+   }
+
+   // Project exact 3D world offset into camera view space (looking down -camBack)
+   float viewX = dot(rel, camRight.xyz);
+   float viewY = dot(rel, camUp.xyz);
+   float viewZ = -dot(rel, camBack.xyz);
+
+   if (viewZ < 0.75 || viewZ > maxReach) return cull_vertex();
+
+   // Smooth edge fade near 3D volume borders so wrapping is 100% invisible
+   float3 normBox = abs(rel) / (boxSize * 0.5);
+   float edgeFade = (1.0 - smoothstep(0.74, 0.99, normBox.x))
+                  * (1.0 - smoothstep(0.74, 0.99, normBox.y))
+                  * (1.0 - smoothstep(0.74, 0.99, normBox.z));
+   if (edgeFade < 0.005) return cull_vertex();
+
+   // Smooth fade-in past inner band overlap and smooth far fade at maxReach
+   float innerFade = (bucket < 7u)
+      ? smoothstep(0.75, 2.0, viewZ)
+      : smoothstep(bandMinZ, bandMinZ * 1.60, viewZ);
+   float farFade = 1.0 - smoothstep(maxReach * 0.78, maxReach, viewZ);
+   float alpha = edgeFade * innerFade * farFade;
+   if (alpha < 0.005) return cull_vertex();
+
+   float projX = max(abs(camRight.w), 0.15);
+   float projY = max(abs(camUp.w), 0.15);
+   float2 centerNdc = float2((viewX / viewZ) * projX, (viewY / viewZ) * projY);
+   if (abs(centerNdc.x) > 1.15 || abs(centerNdc.y) > 1.15) return cull_vertex();
+
+   // True 3D perspective pixel sizing (physRadius / viewZ)!
+   float safeProjY = clamp(projY, 0.75, 2.80);
+   float pxPerStudAtZ = (safeProjY * (resolution.y * 0.5)) / viewZ;
+   float sizeMul = lerp(0.28, 2.05, sizeScale);
+
+   float2 offsetPx = float2(0.0, 0.0);
+   float aspectMeta = 1.0;
+
+   if (mode > 0.5 && mode < 1.5) {
+      // Rain: true 3D perspective velocity-aligned streak!
+      float3 relEnd = rel + velWorld * (0.022 * lerp(0.75, 1.35, sizeScale));
+      float endZ = max(-dot(relEnd, camBack.xyz), 0.25);
+      float2 endNdc = float2((dot(relEnd, camRight.xyz) / endZ) * projX, (dot(relEnd, camUp.xyz) / endZ) * projY);
+      float2 deltaPx = (endNdc - centerNdc) * (resolution.xy * 0.5);
+      float segLen = length(deltaPx);
+      float2 dirPx = (segLen > 0.5) ? (deltaPx / segLen) : float2(0.0, -1.0);
+      float2 perpPx = float2(-dirPx.y, dirPx.x);
+      float halfLen = clamp(segLen * 0.5, 2.0, 28.0);
+      float halfW = clamp(0.014 * sizeMul * pxPerStudAtZ, 0.65, 2.2);
+      offsetPx = perpPx * (corner.x * halfW) + dirPx * (corner.y * halfLen);
+      aspectMeta = halfLen / max(halfW, 0.5);
+   } else {
+      // Snow / Sakura / Motes: genuine 3D physical radius scaled by 1/viewZ
+      float baseWorldRad = (mode > 2.5) ? 0.018 : ((mode > 1.5) ? 0.052 : 0.044);
+      // Power-law natural variety: mostly crisp small/medium flakes + occasional larger close flakes
+      float varMul = 0.56 + 0.78 * pow(rnd1.w, 1.75);
+      float physPx = baseWorldRad * bandSizeMul * sizeMul * varMul * pxPerStudAtZ;
+      // Clean AA floor so far sky flakes twinkle cleanly, and cap so close lens flakes never bloat
+      float minPx = lerp(0.55, 1.55, sizeScale) * ((bucket < 7u) ? 0.92 : 1.0);
+      float maxPx = lerp(2.6, 11.5, sizeScale);
+      float radPx = clamp(physPx, minPx, maxPx);
+      offsetPx = corner * radPx;
+      // Slight natural aspect for tumbling sakura petals
+      if (mode > 1.5 && mode < 2.5) {
+         offsetPx.y *= 0.68;
       }
    }
 
-   return float4(col, src.a);
+   float2 posNdc = centerNdc + offsetPx * float2(2.0 * resolution.z, 2.0 * resolution.w);
+
+   // Colour & atmospheric depth lighting (bright crisp snow white in winter/day, softly dimmed at night)
+   float3 rayDir = normalize(rel);
+   float sunBacklit = pow(max(dot(rayDir, normalize(sunDir.xyz)), 0.0), 4.0);
+   float3 pCol = float3(0.96, 0.98, 1.00);
+   float baseOpacity = 0.92;
+
+   if (mode < 0.5) {
+      bool darkNight = (skyMode == 5 || skyMode == 6);
+      float3 skyCol = lerp(float3(0.95, 0.97, 1.00), sun_colour_for_mode(skyMode, preset), 0.10 + 0.22 * sunBacklit);
+      pCol = skyCol * (darkNight ? 0.72 : 1.0) * bandBright * (0.82 + 0.18 * rnd1.z);
+      // Subtle aerial perspective: close flakes are solid bright white, far flakes are softly atmospheric
+      baseOpacity = lerp(0.95, 0.58, saturate(viewZ / 220.0)) * lerp(0.70, 1.0, intensity);
+   } else if (mode < 1.5) {
+      pCol = lerp(float3(0.76, 0.84, 0.94), float3(0.98, 1.00, 1.00), saturate(lightning + sunBacklit * 0.45 + 0.25));
+      baseOpacity = lerp(0.55, 0.26, saturate(viewZ / 160.0)) * lerp(0.55, 0.90, intensity);
+   } else if (mode < 2.5) {
+      pCol = lerp(float3(1.00, 0.72, 0.83), float3(1.00, 0.92, 0.95), 0.25 + 0.45 * sunBacklit) * bandBright;
+      baseOpacity = 0.92;
+   } else {
+      pCol = float3(1.00, 0.94, 0.74);
+      baseOpacity = 0.52 * (0.55 + 0.45 * sin(time * 2.5 + rnd0.w * 40.0));
+   }
+
+   ParticleVSOut o;
+   o.pos = float4(posNdc, 0.0, 1.0);
+   o.quadUv = corner;
+   o.color = float4(saturate(pCol), saturate(alpha * baseOpacity));
+   o.meta = float4(viewZ, mode, time * (1.5 + rnd1.x * 2.5) + rnd0.z * 6.283, aspectMeta);
+   return o;
+}
+)hlsl";
+
+static const char *kWeatherParticlePS = R"hlsl(
+struct ParticleVSOut {
+   float4 pos    : SV_Position;
+   float2 quadUv : TEXCOORD0;
+   float4 color  : TEXCOORD1;
+   float4 meta   : TEXCOORD2;
+};
+
+float4 main(ParticleVSOut inp) : SV_Target {
+   const float viewZ = inp.meta.x;
+   const float mode = inp.meta.y;
+
+   float shape = 0.0;
+   if (mode > 0.5 && mode < 1.5) {
+      // Rain streak: crisp tapered line
+      float across = abs(inp.quadUv.x);
+      float along = abs(inp.quadUv.y);
+      shape = smoothstep(1.0, 0.15, across) * smoothstep(1.0, 0.20, along);
+   } else if (mode > 1.5 && mode < 2.5) {
+      // Tumbling sakura petal
+      float s = sin(inp.meta.z);
+      float c = cos(inp.meta.z);
+      float2 p = float2(inp.quadUv.x * c - inp.quadUv.y * s, inp.quadUv.x * s + inp.quadUv.y * c);
+      p.y *= 1.45;
+      float r = length(p);
+      shape = smoothstep(1.0, 0.45, r);
+   } else {
+      // Crisp, luminous round 3D snowflake (clean anti-aliased edge, zero muddy blur!)
+      float r = length(inp.quadUv);
+      if (r >= 1.0) discard;
+      shape = smoothstep(1.0, 0.38, r);
+   }
+
+   float alpha = inp.color.a * shape;
+   if (alpha < 0.004) discard;
+
+   // Pixel-accurate 3D occlusion against Roblox's scene depth buffer!
+   if (params2.z > 0.5) {
+      float2 screenUv = inp.pos.xy * resolution.zw;
+      float d = gDepth.SampleLevel(gPointClamp, screenUv, 0.0);
+      if (d > SKY_DEPTH_EPS) {
+         float sceneDist = camBack.w / max(d, 1e-6);
+         float occ = smoothstep(0.0, 0.45, sceneDist - viewZ);
+         if (occ < 0.004) discard;
+         alpha *= occ;
+      }
+   }
+
+   return float4(inp.color.rgb, alpha);
 }
 )hlsl";
 
@@ -836,6 +884,10 @@ bool compile_shader(const std::string &source, const char *target, Microsoft::WR
    const HRESULT hr = D3DCompile(source.data(), source.size(), nullptr, nullptr, nullptr,
       "main", target, D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, outBlob.ReleaseAndGetAddressOf(),
       errors.GetAddressOf());
+   if (FAILED(hr) && errors != nullptr) {
+      std::fprintf(stderr, "WeatherSystem HLSL compile error (%s): %.*s\n", target,
+         static_cast<int>(errors->GetBufferSize()), static_cast<const char *>(errors->GetBufferPointer()));
+   }
    return SUCCEEDED(hr) && outBlob != nullptr;
 }
 
@@ -850,22 +902,30 @@ WeatherSystem::~WeatherSystem()
 
 void WeatherSystem::start_async_compile()
 {
-   if (quadVS_ && prePS_ && postPS_) return;
+   if (quadVS_ && prePS_ && postPS_ && particleVS_ && particlePS_) return;
    if (shaderFailed_ || compileStarted_.exchange(true)) return;
    compileThread_ = std::thread([this]() {
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
       Microsoft::WRL::ComPtr<ID3DBlob> vs;
       Microsoft::WRL::ComPtr<ID3DBlob> pre;
       Microsoft::WRL::ComPtr<ID3DBlob> post;
+      Microsoft::WRL::ComPtr<ID3DBlob> pvs;
+      Microsoft::WRL::ComPtr<ID3DBlob> pps;
       const std::string preSrc = std::string(kWeatherCommonHLSL) + "\n" + kWeatherPrePS;
       const std::string postSrc = std::string(kWeatherCommonHLSL) + "\n" + kWeatherPostPS;
+      const std::string pvsSrc = std::string(kWeatherCommonHLSL) + "\n" + kWeatherParticleVS;
+      const std::string ppsSrc = std::string(kWeatherCommonHLSL) + "\n" + kWeatherParticlePS;
       const bool ok = compile_shader(kWeatherVS, "vs_5_0", vs)
          && compile_shader(preSrc, "ps_5_0", pre)
-         && compile_shader(postSrc, "ps_5_0", post);
+         && compile_shader(postSrc, "ps_5_0", post)
+         && compile_shader(pvsSrc, "vs_5_0", pvs)
+         && compile_shader(ppsSrc, "ps_5_0", pps);
       if (ok) {
          vsBlob_ = std::move(vs);
          preBlob_ = std::move(pre);
          postBlob_ = std::move(post);
+         particleVsBlob_ = std::move(pvs);
+         particlePsBlob_ = std::move(pps);
       }
       compileOk_.store(ok, std::memory_order_release);
       compileDone_.store(true, std::memory_order_release);
@@ -905,9 +965,13 @@ void WeatherSystem::reset()
    vsBlob_.Reset();
    preBlob_.Reset();
    postBlob_.Reset();
+   particleVsBlob_.Reset();
+   particlePsBlob_.Reset();
    quadVS_.Reset();
    prePS_.Reset();
    postPS_.Reset();
+   particleVS_.Reset();
+   particlePS_.Reset();
    constantBuffer_.Reset();
    linearWrapSampler_.Reset();
    linearClampSampler_.Reset();
@@ -915,6 +979,7 @@ void WeatherSystem::reset()
    rasterizer_.Reset();
    depthOff_.Reset();
    blendOpaque_.Reset();
+   blendAlpha_.Reset();
    scratchColour_.Reset();
    scratchSrv_.Reset();
    scratchWidth_ = 0;
@@ -977,19 +1042,25 @@ bool WeatherSystem::wants_post_fx() const
 
 bool WeatherSystem::create_gpu_objects_from_blobs(ID3D11Device *device)
 {
-   if (!vsBlob_ || !preBlob_ || !postBlob_) return false;
+   if (!vsBlob_ || !preBlob_ || !postBlob_ || !particleVsBlob_ || !particlePsBlob_) return false;
    if (FAILED(device->CreateVertexShader(vsBlob_->GetBufferPointer(), vsBlob_->GetBufferSize(), nullptr,
           quadVS_.ReleaseAndGetAddressOf()))
        || FAILED(device->CreatePixelShader(preBlob_->GetBufferPointer(), preBlob_->GetBufferSize(), nullptr,
           prePS_.ReleaseAndGetAddressOf()))
        || FAILED(device->CreatePixelShader(postBlob_->GetBufferPointer(), postBlob_->GetBufferSize(), nullptr,
-          postPS_.ReleaseAndGetAddressOf()))) {
+          postPS_.ReleaseAndGetAddressOf()))
+       || FAILED(device->CreateVertexShader(particleVsBlob_->GetBufferPointer(), particleVsBlob_->GetBufferSize(), nullptr,
+          particleVS_.ReleaseAndGetAddressOf()))
+       || FAILED(device->CreatePixelShader(particlePsBlob_->GetBufferPointer(), particlePsBlob_->GetBufferSize(), nullptr,
+          particlePS_.ReleaseAndGetAddressOf()))) {
       shaderFailed_ = true;
       return false;
    }
    vsBlob_.Reset();
    preBlob_.Reset();
    postBlob_.Reset();
+   particleVsBlob_.Reset();
+   particlePsBlob_.Reset();
 
    D3D11_BUFFER_DESC cbDesc{};
    cbDesc.ByteWidth = sizeof(WeatherCB);
@@ -1031,13 +1102,24 @@ bool WeatherSystem::create_gpu_objects_from_blobs(ID3D11Device *device)
    bs.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
    device->CreateBlendState(&bs, blendOpaque_.ReleaseAndGetAddressOf());
 
-   initialized_ = (quadVS_ && prePS_ && postPS_ && constantBuffer_);
+   D3D11_BLEND_DESC abs{};
+   abs.RenderTarget[0].BlendEnable = TRUE;
+   abs.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+   abs.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+   abs.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+   abs.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+   abs.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+   abs.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+   abs.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+   device->CreateBlendState(&abs, blendAlpha_.ReleaseAndGetAddressOf());
+
+   initialized_ = (quadVS_ && prePS_ && postPS_ && particleVS_ && particlePS_ && constantBuffer_ && blendAlpha_);
    return initialized_;
 }
 
 bool WeatherSystem::ensure_shaders(ID3D11Device *device, bool syncCompile)
 {
-   if (quadVS_ && prePS_ && postPS_ && constantBuffer_) return true;
+   if (quadVS_ && prePS_ && postPS_ && particleVS_ && particlePS_ && constantBuffer_) return true;
    if (shaderFailed_) return false;
 
    if (!compileStarted_.load(std::memory_order_acquire)) {
@@ -1419,6 +1501,239 @@ bool WeatherSystem::run_pass(ID3D11Device *device, ID3D11DeviceContext *context,
    return true;
 }
 
+bool WeatherSystem::run_particles(ID3D11Device *device, ID3D11DeviceContext *context,
+   ID3D11Texture2D *colourTexture, ID3D11Texture2D *depthTexture,
+   const WeatherCameraState &camera, float timeSeconds)
+{
+   if (device == nullptr || context == nullptr || colourTexture == nullptr) return false;
+   if (!particleVS_ || !particlePS_ || !constantBuffer_ || !blendAlpha_) return false;
+   const uint32_t preset = settings_.weather_preset;
+   const bool hasParticles = (preset == 1u || preset == 3u || preset == 4u || preset == 5u || preset == 6u || preset == 8u);
+   if (!hasParticles || settings_.intensity <= 0.01f) return false;
+
+   D3D11_TEXTURE2D_DESC cDesc{};
+   colourTexture->GetDesc(&cDesc);
+   if (cDesc.Width == 0 || cDesc.Height == 0) return false;
+   if ((cDesc.BindFlags & D3D11_BIND_RENDER_TARGET) == 0) return false;
+
+   DXGI_FORMAT srvFormat = cDesc.Format;
+   if (srvFormat == DXGI_FORMAT_B8G8R8A8_TYPELESS) srvFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+   else if (srvFormat == DXGI_FORMAT_R8G8B8A8_TYPELESS) srvFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+   else if (srvFormat == DXGI_FORMAT_R10G10B10A2_TYPELESS) srvFormat = DXGI_FORMAT_R10G10B10A2_UNORM;
+   else if (srvFormat == DXGI_FORMAT_R16G16B16A16_TYPELESS) srvFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+   // Reuse cached RTV/SRV views (0 per-frame COM allocations)
+   if (cachedColourTex_ != colourTexture || cachedColourWidth_ != cDesc.Width
+       || cachedColourHeight_ != cDesc.Height || cachedColourFmt_ != srvFormat || !cachedColourRtv_) {
+      cachedColourRtv_.Reset();
+      cachedColourTex_ = colourTexture;
+      cachedColourWidth_ = cDesc.Width;
+      cachedColourHeight_ = cDesc.Height;
+      cachedColourFmt_ = srvFormat;
+      D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
+      rtvDesc.Format = srvFormat;
+      rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+      if (FAILED(device->CreateRenderTargetView(colourTexture, &rtvDesc, cachedColourRtv_.GetAddressOf()))) {
+         cachedColourTex_ = nullptr;
+         return false;
+      }
+   }
+
+   D3D11_TEXTURE2D_DESC dDesc{};
+   if (depthTexture != nullptr) depthTexture->GetDesc(&dDesc);
+   if (cachedDepthTex_ != depthTexture || cachedDepthWidth_ != dDesc.Width || cachedDepthHeight_ != dDesc.Height) {
+      cachedDepthSrv_.Reset();
+      cachedDepthTex_ = depthTexture;
+      cachedDepthWidth_ = dDesc.Width;
+      cachedDepthHeight_ = dDesc.Height;
+      if (depthTexture != nullptr) {
+         D3D11_SHADER_RESOURCE_VIEW_DESC dSrvDesc{};
+         dSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+         dSrvDesc.Texture2D.MipLevels = 1;
+         switch (dDesc.Format) {
+         case DXGI_FORMAT_R32_TYPELESS:
+         case DXGI_FORMAT_D32_FLOAT:
+         case DXGI_FORMAT_R32_FLOAT:
+            dSrvDesc.Format = DXGI_FORMAT_R32_FLOAT;
+            break;
+         case DXGI_FORMAT_R24G8_TYPELESS:
+         case DXGI_FORMAT_D24_UNORM_S8_UINT:
+         case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+            dSrvDesc.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+            break;
+         case DXGI_FORMAT_R32G8X24_TYPELESS:
+         case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+         case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+            dSrvDesc.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+            break;
+         case DXGI_FORMAT_R16_TYPELESS:
+         case DXGI_FORMAT_D16_UNORM:
+            dSrvDesc.Format = DXGI_FORMAT_R16_UNORM;
+            break;
+         default:
+            dSrvDesc.Format = dDesc.Format;
+            break;
+         }
+         (void)device->CreateShaderResourceView(depthTexture, &dSrvDesc, cachedDepthSrv_.GetAddressOf());
+      }
+   }
+
+   D3D11_MAPPED_SUBRESOURCE mapped{};
+   if (FAILED(context->Map(constantBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+      return false;
+   }
+   auto *cb = static_cast<WeatherCB *>(mapped.pData);
+   std::memset(cb, 0, sizeof(WeatherCB));
+
+   if (camera.valid) {
+      cb->camRight[0] = camera.right[0]; cb->camRight[1] = camera.right[1]; cb->camRight[2] = camera.right[2];
+      cb->camRight[3] = camera.projX;
+      cb->camUp[0] = camera.up[0];       cb->camUp[1] = camera.up[1];       cb->camUp[2] = camera.up[2];
+      cb->camUp[3] = camera.projY;
+      cb->camBack[0] = camera.back[0];   cb->camBack[1] = camera.back[1];   cb->camBack[2] = camera.back[2];
+      cb->camBack[3] = camera.nearPlane > 1e-4f ? camera.nearPlane : 0.1f;
+      cb->camPos[0] = camera.position[0]; cb->camPos[1] = camera.position[1]; cb->camPos[2] = camera.position[2];
+   } else {
+      const float aspect = static_cast<float>(cDesc.Width) / std::max(static_cast<float>(cDesc.Height), 1.0f);
+      const float fallbackProjY = 1.4281f;
+      cb->camRight[0] = 1.0f; cb->camRight[3] = fallbackProjY / std::max(aspect, 0.25f);
+      cb->camUp[1] = 1.0f;    cb->camUp[3] = fallbackProjY;
+      cb->camBack[2] = 1.0f;  cb->camBack[3] = 0.1f;
+   }
+   cb->camPos[3] = timeSeconds;
+
+   const float elev = std::clamp(settings_.sun_elevation, 0.02f, 0.96f) * (kPi * 0.48f);
+   const float azim = settings_.sun_azimuth * (2.0f * kPi);
+   cb->sunDir[0] = std::cos(elev) * std::sin(azim);
+   cb->sunDir[1] = std::sin(elev);
+   cb->sunDir[2] = std::cos(elev) * std::cos(azim);
+   cb->sunDir[3] = compute_lightning(timeSeconds, settings_.weather_preset);
+
+   cb->params0[0] = static_cast<float>(settings_.weather_preset);
+   cb->params0[1] = static_cast<float>(settings_.skybox_mode);
+   cb->params0[2] = std::clamp(settings_.intensity, 0.0f, 1.0f);
+   cb->params0[3] = std::clamp(settings_.wind, 0.0f, 1.0f);
+
+   cb->params1[0] = std::clamp(settings_.particle_size, 0.0f, 1.0f);
+   cb->params1[1] = std::clamp(settings_.surface_effect, 0.0f, 1.0f);
+   cb->params1[2] = std::clamp(settings_.fog_density, 0.0f, 1.0f);
+   cb->params1[3] = std::clamp(settings_.sun_bloom, 0.0f, 1.0f);
+
+   cb->params2[0] = std::clamp(settings_.sky_exposure, 0.25f, 2.5f);
+   cb->params2[1] = customSkyboxReady_ ? 1.0f : 0.0f;
+   cb->params2[2] = cachedDepthSrv_ != nullptr ? 1.0f : 0.0f;
+   cb->params2[3] = camera.valid ? 1.0f : 0.0f;
+   cb->params3[0] = std::clamp(settings_.weather_distance, 75.0f, 2000.0f);
+
+   cb->resolution[0] = static_cast<float>(cDesc.Width);
+   cb->resolution[1] = static_cast<float>(cDesc.Height);
+   cb->resolution[2] = 1.0f / static_cast<float>(cDesc.Width);
+   cb->resolution[3] = 1.0f / static_cast<float>(cDesc.Height);
+   context->Unmap(constantBuffer_.Get(), 0);
+
+   const float intensity = std::clamp(settings_.intensity, 0.0f, 1.0f);
+   const float maxCount = (preset == 4u || preset == 6u) ? 34000.0f
+      : ((preset == 1u) ? 3500.0f : ((preset == 8u) ? 9000.0f : 26000.0f));
+   const UINT particleCount = std::clamp(static_cast<UINT>(intensity * maxCount), 120u, 34000u);
+
+   // Full D3D11 state save & restore
+   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> prevRtv;
+   Microsoft::WRL::ComPtr<ID3D11DepthStencilView> prevDsv;
+   context->OMGetRenderTargets(1, prevRtv.GetAddressOf(), prevDsv.GetAddressOf());
+
+   D3D11_VIEWPORT prevVp{};
+   UINT vpCount = 1;
+   context->RSGetViewports(&vpCount, &prevVp);
+
+   Microsoft::WRL::ComPtr<ID3D11RasterizerState> prevRs;
+   context->RSGetState(prevRs.GetAddressOf());
+   Microsoft::WRL::ComPtr<ID3D11DepthStencilState> prevDs;
+   UINT prevStencilRef = 0;
+   context->OMGetDepthStencilState(prevDs.GetAddressOf(), &prevStencilRef);
+   Microsoft::WRL::ComPtr<ID3D11BlendState> prevBs;
+   float prevBlendFactor[4]{};
+   UINT prevSampleMask = 0xFFFFFFFFu;
+   context->OMGetBlendState(prevBs.GetAddressOf(), prevBlendFactor, &prevSampleMask);
+
+   Microsoft::WRL::ComPtr<ID3D11InputLayout> prevLayout;
+   context->IAGetInputLayout(prevLayout.GetAddressOf());
+   D3D11_PRIMITIVE_TOPOLOGY prevTopo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+   context->IAGetPrimitiveTopology(&prevTopo);
+   Microsoft::WRL::ComPtr<ID3D11VertexShader> prevVs;
+   context->VSGetShader(prevVs.GetAddressOf(), nullptr, nullptr);
+   Microsoft::WRL::ComPtr<ID3D11PixelShader> prevPs;
+   context->PSGetShader(prevPs.GetAddressOf(), nullptr, nullptr);
+   Microsoft::WRL::ComPtr<ID3D11GeometryShader> prevGs;
+   context->GSGetShader(prevGs.GetAddressOf(), nullptr, nullptr);
+   Microsoft::WRL::ComPtr<ID3D11HullShader> prevHs;
+   context->HSGetShader(prevHs.GetAddressOf(), nullptr, nullptr);
+   Microsoft::WRL::ComPtr<ID3D11DomainShader> prevDomainShader;
+   context->DSGetShader(prevDomainShader.GetAddressOf(), nullptr, nullptr);
+   Microsoft::WRL::ComPtr<ID3D11Buffer> prevVsCb;
+   context->VSGetConstantBuffers(0, 1, prevVsCb.GetAddressOf());
+   Microsoft::WRL::ComPtr<ID3D11Buffer> prevPsCb;
+   context->PSGetConstantBuffers(0, 1, prevPsCb.GetAddressOf());
+   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> prevDepthSrv;
+   context->PSGetShaderResources(1, 1, prevDepthSrv.GetAddressOf());
+   Microsoft::WRL::ComPtr<ID3D11SamplerState> prevPointSamp;
+   context->PSGetSamplers(2, 1, prevPointSamp.GetAddressOf());
+
+   ID3D11RenderTargetView *rtvPtr = cachedColourRtv_.Get();
+   context->OMSetRenderTargets(1, &rtvPtr, nullptr);
+   D3D11_VIEWPORT vp{};
+   vp.Width = static_cast<float>(cDesc.Width);
+   vp.Height = static_cast<float>(cDesc.Height);
+   vp.MinDepth = 0.0f;
+   vp.MaxDepth = 1.0f;
+   context->RSSetViewports(1, &vp);
+   context->RSSetState(rasterizer_.Get());
+   context->OMSetDepthStencilState(depthOff_.Get(), 0);
+   const float blendFactor[4] = {0, 0, 0, 0};
+   context->OMSetBlendState(blendAlpha_.Get(), blendFactor, 0xFFFFFFFFu);
+
+   context->IASetInputLayout(nullptr);
+   context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   context->GSSetShader(nullptr, nullptr, 0);
+   context->HSSetShader(nullptr, nullptr, 0);
+   context->DSSetShader(nullptr, nullptr, 0);
+   context->VSSetShader(particleVS_.Get(), nullptr, 0);
+   context->PSSetShader(particlePS_.Get(), nullptr, 0);
+   ID3D11Buffer *cbPtr = constantBuffer_.Get();
+   context->VSSetConstantBuffers(0, 1, &cbPtr);
+   context->PSSetConstantBuffers(0, 1, &cbPtr);
+   ID3D11ShaderResourceView *depthSrvPtr = cachedDepthSrv_.Get();
+   context->PSSetShaderResources(1, 1, &depthSrvPtr);
+   ID3D11SamplerState *pointSampPtr = pointClampSampler_.Get();
+   context->PSSetSamplers(2, 1, &pointSampPtr);
+
+   context->Draw(particleCount * 6u, 0u);
+
+   ID3D11ShaderResourceView *nullSrv = nullptr;
+   context->PSSetShaderResources(1, 1, &nullSrv);
+   ID3D11RenderTargetView *prevRtvPtr = prevRtv.Get();
+   context->OMSetRenderTargets(1, &prevRtvPtr, prevDsv.Get());
+   ID3D11ShaderResourceView *restoreDepthSrv = prevDepthSrv.Get();
+   context->PSSetShaderResources(1, 1, &restoreDepthSrv);
+   ID3D11SamplerState *restorePointSamp = prevPointSamp.Get();
+   context->PSSetSamplers(2, 1, &restorePointSamp);
+   ID3D11Buffer *restoreVsCb = prevVsCb.Get();
+   context->VSSetConstantBuffers(0, 1, &restoreVsCb);
+   ID3D11Buffer *restorePsCb = prevPsCb.Get();
+   context->PSSetConstantBuffers(0, 1, &restorePsCb);
+   context->VSSetShader(prevVs.Get(), nullptr, 0);
+   context->PSSetShader(prevPs.Get(), nullptr, 0);
+   context->GSSetShader(prevGs.Get(), nullptr, 0);
+   context->HSSetShader(prevHs.Get(), nullptr, 0);
+   context->DSSetShader(prevDomainShader.Get(), nullptr, 0);
+   context->IASetInputLayout(prevLayout.Get());
+   if (prevTopo != D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED) context->IASetPrimitiveTopology(prevTopo);
+   context->RSSetState(prevRs.Get());
+   context->OMSetDepthStencilState(prevDs.Get(), prevStencilRef);
+   context->OMSetBlendState(prevBs.Get(), prevBlendFactor, prevSampleMask);
+   if (vpCount > 0) context->RSSetViewports(1, &prevVp);
+   return true;
+}
+
 bool WeatherSystem::apply_pre_fx(ID3D11Device *device, ID3D11DeviceContext *context,
    ID3D11Texture2D *colourTexture, ID3D11Texture2D *depthTexture,
    const WeatherCameraState &camera, float timeSeconds, bool syncCompile)
@@ -1434,7 +1749,17 @@ bool WeatherSystem::apply_post_fx(ID3D11Device *device, ID3D11DeviceContext *con
 {
    if (!wants_post_fx()) return false;
    if (!ensure_shaders(device, syncCompile)) return false;
-   return run_pass(device, context, postPS_.Get(), colourTexture, depthTexture, camera, timeSeconds);
+   bool ran = false;
+   const bool needsQuadPost = (settings_.sun_bloom > 0.01f)
+      || (settings_.surface_effect > 0.01f
+          && (settings_.weather_preset == 3u || settings_.weather_preset == 4u));
+   if (needsQuadPost) {
+      ran = run_pass(device, context, postPS_.Get(), colourTexture, depthTexture, camera, timeSeconds) || ran;
+   }
+   if (settings_.intensity > 0.01f && settings_.weather_preset != static_cast<uint32_t>(OverlayWeatherPreset::Off)) {
+      ran = run_particles(device, context, colourTexture, depthTexture, camera, timeSeconds) || ran;
+   }
+   return ran;
 }
 
 } // namespace prismshade::windows

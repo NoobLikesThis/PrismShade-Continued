@@ -65,6 +65,9 @@ private:
    bool run_pass(ID3D11Device *device, ID3D11DeviceContext *context,
       ID3D11PixelShader *ps, ID3D11Texture2D *colourTexture, ID3D11Texture2D *depthTexture,
       const WeatherCameraState &camera, float timeSeconds);
+   bool run_particles(ID3D11Device *device, ID3D11DeviceContext *context,
+      ID3D11Texture2D *colourTexture, ID3D11Texture2D *depthTexture,
+      const WeatherCameraState &camera, float timeSeconds);
 
    OverlayWeatherSettings settings_{};
    bool initialized_ = false;
@@ -78,10 +81,14 @@ private:
    Microsoft::WRL::ComPtr<ID3DBlob> vsBlob_;
    Microsoft::WRL::ComPtr<ID3DBlob> preBlob_;
    Microsoft::WRL::ComPtr<ID3DBlob> postBlob_;
+   Microsoft::WRL::ComPtr<ID3DBlob> particleVsBlob_;
+   Microsoft::WRL::ComPtr<ID3DBlob> particlePsBlob_;
 
    Microsoft::WRL::ComPtr<ID3D11VertexShader> quadVS_;
    Microsoft::WRL::ComPtr<ID3D11PixelShader> prePS_;
    Microsoft::WRL::ComPtr<ID3D11PixelShader> postPS_;
+   Microsoft::WRL::ComPtr<ID3D11VertexShader> particleVS_;
+   Microsoft::WRL::ComPtr<ID3D11PixelShader> particlePS_;
    Microsoft::WRL::ComPtr<ID3D11Buffer> constantBuffer_;
    Microsoft::WRL::ComPtr<ID3D11SamplerState> linearWrapSampler_;
    Microsoft::WRL::ComPtr<ID3D11SamplerState> linearClampSampler_;
@@ -89,6 +96,7 @@ private:
    Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizer_;
    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> depthOff_;
    Microsoft::WRL::ComPtr<ID3D11BlendState> blendOpaque_;
+   Microsoft::WRL::ComPtr<ID3D11BlendState> blendAlpha_;
 
    // Scratch copy of colourTexture so we can read colourTexture as SRV and write back cleanly.
    Microsoft::WRL::ComPtr<ID3D11Texture2D> scratchColour_;
