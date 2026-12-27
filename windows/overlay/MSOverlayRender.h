@@ -41,11 +41,16 @@ public:
    void set_mv_debug(bool enabled);
    void set_menu_open(bool open) { menuOpen_ = open; }
    void set_framegen_live_config(bool enabled, std::uint32_t numFramesToGenerate, bool allowUnderUi,
-      UpscaleMode upscaleMode = UpscaleMode::Off)
+      UpscaleMode upscaleMode = UpscaleMode::Off, bool autoBypass = false)
    {
       frameGenLiveEnabled_ = enabled;
       frameGenNumToGenerate_ = numFramesToGenerate > 0 ? numFramesToGenerate : 1u;
       frameGenAllowUnderUi_ = allowUnderUi;
+      frameGenAutoBypass_ = autoBypass;
+      if (!autoBypass) {
+         fgAutoBypassActive_ = false;
+         fgAutoBypassCandidateSince_ = 0;
+      }
       upscaleMode_ = upscaleMode;
       dlaaLiveEnabled_ = (upscaleMode != UpscaleMode::Off);
       if (upscaleMode == UpscaleMode::Off) underUiDlaaActive_ = false;
@@ -427,6 +432,12 @@ private:
    bool frameGenLiveEnabled_ = true;
    std::uint32_t frameGenNumToGenerate_ = 1;
    bool frameGenAllowUnderUi_ = true;
+   bool frameGenAutoBypass_ = false;
+   bool fgAutoBypassActive_ = false;
+   unsigned long long fgAutoBypassCandidateSince_ = 0;
+   double clientFrameIntervalMs_ = 0.0;
+   std::uint64_t lastClientFrameIndex_ = 0;
+   unsigned long long lastClientFrameTick_ = 0;
    bool dlaaLiveEnabled_ = false;
    UpscaleMode upscaleMode_ = UpscaleMode::Off;
    bool underUiDlaaActive_ = false;

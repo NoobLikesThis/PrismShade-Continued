@@ -4496,6 +4496,7 @@ void update_framegen_config()
       | (menu.prefs.raytracing_enabled ? 8u : 0u)
       | (menu.prefs.raytracing_world_cache ? 16u : 0u)
       | 32u
+      | (menu.prefs.framegen_auto_bypass ? 64u : 0u)
       | (num_gen << 8)
       | (up_mode << 16);
 
@@ -4822,6 +4823,14 @@ void frame_gen_card()
                         "Keep frame generation active with Under-UI effects", &prefs.framegen_under_ui)) {
       fg_changed = true;
    }
+
+   ImGui::BeginDisabled(!prefs.framegen_enabled);
+   if (shell_toggle_row("##fg_auto_bypass", "Auto-bypass at display refresh",
+                        "Pause frame gen when Roblox already reaches your display's refresh rate",
+                        &prefs.framegen_auto_bypass)) {
+      fg_changed = true;
+   }
+   ImGui::EndDisabled();
 
    ImGui::EndDisabled();
 

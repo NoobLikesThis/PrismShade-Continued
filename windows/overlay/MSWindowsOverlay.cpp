@@ -59,6 +59,7 @@ static bool frameGenerationEnabled = false;
 static bool liveFrameGenEnabled = true;
 static std::uint32_t liveFrameGenNumToGenerate = 1;
 static bool liveFrameGenAllowUnderUi = true;
+static bool liveFrameGenAutoBypass = true;
 static UpscaleMode liveUpscaleMode = UpscaleMode::Off;
 static bool liveRayTracingEnabled = false;
 static bool liveRayTracingWorldCache = true;
@@ -754,6 +755,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
          const std::uint32_t packed = static_cast<std::uint32_t>(data);
          liveFrameGenEnabled = (packed & 1u) != 0;
          liveFrameGenAllowUnderUi = (packed & 2u) != 0;
+         liveFrameGenAutoBypass = (packed & 64u) != 0;
          const std::uint32_t rawMode = (packed >> 16) & 0x0Fu;
          if (rawMode >= 1u && rawMode <= 6u) {
             liveUpscaleMode = static_cast<UpscaleMode>(rawMode);
@@ -2682,7 +2684,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // Automatically pause Frame Generation while recording a capture so
          // GPU/present bandwidth goes to clean, full-speed capture.
          renderer->set_framegen_live_config(liveFrameGenEnabled && !recorder.active(),
-            liveFrameGenNumToGenerate, liveFrameGenAllowUnderUi, liveUpscaleMode);
+            liveFrameGenNumToGenerate, liveFrameGenAllowUnderUi, liveUpscaleMode,
+            liveFrameGenAutoBypass);
          const bool drew = renderer->draw(currentDepth, !windowCapture && !clientColourFresh, driverDepthExposed);
          {
             static bool ringLogged = false;

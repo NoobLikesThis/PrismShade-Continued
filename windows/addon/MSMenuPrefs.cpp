@@ -214,6 +214,8 @@ void apply_key(std::string_view key, std::string_view value, Prefs &prefs)
       }
    } else if (key == "framegen_under_ui") {
       parse_flag(value, prefs.framegen_under_ui);
+   } else if (key == "framegen_auto_bypass") {
+      parse_flag(value, prefs.framegen_auto_bypass);
    } else if (key == "upscale_mode") {
       if (parse_int(value, integer)) {
          prefs.upscale_mode = std::clamp(integer, 0, 6);
@@ -391,6 +393,8 @@ std::string serialize_prefs(const Prefs &prefs)
    text += std::to_string(std::clamp(prefs.framegen_multiplier, 2, 6));
    text += "\nframegen_under_ui=";
    text += prefs.framegen_under_ui ? "1" : "0";
+   text += "\nframegen_auto_bypass=";
+   text += prefs.framegen_auto_bypass ? "1" : "0";
    text += "\nupscale_mode=";
    text += std::to_string(std::clamp(prefs.upscale_mode, 0, 6));
    text += "\nraytracing_enabled=";
@@ -617,6 +621,7 @@ bool same_prefs(const Prefs &left, const Prefs &right)
       && left.framegen_enabled == right.framegen_enabled
       && left.framegen_multiplier == right.framegen_multiplier
       && left.framegen_under_ui == right.framegen_under_ui
+      && left.framegen_auto_bypass == right.framegen_auto_bypass
       && left.upscale_mode == right.upscale_mode
       && left.raytracing_enabled == right.raytracing_enabled
       && left.raytracing_world_cache == right.raytracing_world_cache

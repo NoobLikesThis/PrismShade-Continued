@@ -1187,6 +1187,21 @@ bool OverlayRender::import_color(const ColorFrame &color)
          sourceIntervalMs_ = sourceIntervalMs_ > 0.0 ? sourceIntervalMs_ * 0.8 + delta * 0.2 : delta;
       }
       lastImportTick_ = now;
+      // True Roblox frame interval derived from the monotonic client Present
+      // index (accurate even while DLSS-G throttles overlay import rate).
+      if (lastClientFrameTick_ != 0 && frame.index > lastClientFrameIndex_
+          && now > lastClientFrameTick_ && now - lastClientFrameTick_ < 500) {
+         const std::uint64_t indexDelta = frame.index - lastClientFrameIndex_;
+         if (indexDelta <= 32u) {
+            const double trueMs = static_cast<double>(now - lastClientFrameTick_)
+               / static_cast<double>(indexDelta);
+            clientFrameIntervalMs_ = clientFrameIntervalMs_ > 0.0
+               ? clientFrameIntervalMs_ * 0.85 + trueMs * 0.15
+               : trueMs;
+         }
+      }
+      lastClientFrameIndex_ = frame.index;
+      lastClientFrameTick_ = now;
    }
    color_ = slot->shared;
    colorView_ = slot->sharedView;
@@ -2867,10 +2882,33 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          static_cast<std::uint64_t>(GetTickCount64()), haveDepthForMv);
    }
    const bool postUiUpscale = dlaaLiveEnabled_ && !(underUi && underUiDlaaActive_);
-   const bool fgPausedByState = menuOpen_ || (underUi && !frameGenAllowUnderUi_);
+   // Auto-bypass FrameGen when Roblox's true frame rate is already near the
+   // display's refresh rate, with hysteresis + 500 ms dwell so it never flickers.
+   if (frameGenAutoBypass_ && frameGenLiveEnabled_ && displayRefreshMs_ > 0.0
+       && clientFrameIntervalMs_ > 0.0) {
+      const ULONGLONG nowTick = GetTickCount64();
+      const bool wantBypass = fgAutoBypassActive_
+         ? (clientFrameIntervalMs_ < displayRefreshMs_ * 1.28)
+         : (clientFrameIntervalMs_ <= displayRefreshMs_ * 1.12);
+      if (wantBypass != fgAutoBypassActive_) {
+         if (fgAutoBypassCandidateSince_ == 0) {
+            fgAutoBypassCandidateSince_ = nowTick;
+         } else if (nowTick - fgAutoBypassCandidateSince_ >= 500) {
+            fgAutoBypassActive_ = wantBypass;
+            fgAutoBypassCandidateSince_ = 0;
+         }
+      } else {
+         fgAutoBypassCandidateSince_ = 0;
+      }
+   } else {
+      fgAutoBypassActive_ = false;
+      fgAutoBypassCandidateSince_ = 0;
+   }
+   const bool fgEffectiveEnabled = frameGenLiveEnabled_ && !fgAutoBypassActive_;
+   const bool fgPausedByState = menuOpen_ || (underUi && !frameGenAllowUnderUi_) || fgAutoBypassActive_;
    const bool needPresentMv = interop && motionVectorsEnabled_
       && (mvDebug_ || postUiUpscale
-          || (frameGenLiveEnabled_ && !fgPausedByState && presenter_->frame_gen_backend_active()));
+          || (fgEffectiveEnabled && !fgPausedByState && presenter_->frame_gen_backend_active()));
    auto present_interop = [&]() {
       LARGE_INTEGER presentStart{};
       LARGE_INTEGER presentEnd{};
@@ -2884,7 +2922,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       // when configured by the user.
       params.menuOpen = fgPausedByState;
       params.uiHasContent = lastUiHasContent_;
-      params.frameGenEnabled = frameGenLiveEnabled_;
+      params.frameGenEnabled = fgEffectiveEnabled;
       // When Under-UI DLSS/FSR is already running on the pre-UI 3D scene before
       // Roblox draws its UI, skip post-UI upscaling so Roblox's HUD stays crisp.
       params.dlaaEnabled = postUiUpscale;

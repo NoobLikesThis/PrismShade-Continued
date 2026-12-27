@@ -139,24 +139,9 @@ bool create_system_dxgi_factory2(Microsoft::WRL::ComPtr<IDXGIFactory2> &factory,
    return true;
 }
 
-bool factory_supports_tearing(IDXGIFactory2 *factory)
-{
-   if (factory == nullptr) return false;
-   Microsoft::WRL::ComPtr<IDXGIFactory5> factory5;
-   BOOL allowTearing = FALSE;
-   if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(factory5.GetAddressOf())))
-       && factory5 != nullptr
-       && SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-             &allowTearing, sizeof(allowTearing)))) {
-      return allowTearing != FALSE;
-   }
-   return false;
-}
-
 bool create_standard_d3d12_swapchain(IDXGIFactory2 *factory, ID3D12CommandQueue *queue,
    HWND window, UINT width, UINT height, DXGI_FORMAT format, UINT backBufferCount,
-   bool setMaxLatency, bool allowTearing,
-   Microsoft::WRL::ComPtr<IDXGISwapChain3> &swapchain, std::string *error)
+   bool setMaxLatency, Microsoft::WRL::ComPtr<IDXGISwapChain3> &swapchain, std::string *error)
 {
    DXGI_SWAP_CHAIN_DESC1 description{};
    description.Width = width;
@@ -170,15 +155,10 @@ bool create_standard_d3d12_swapchain(IDXGIFactory2 *factory, ID3D12CommandQueue 
    description.Scaling = DXGI_SCALING_STRETCH;
    description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
    description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-   description.Flags = allowTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+   description.Flags = 0;
    Microsoft::WRL::ComPtr<IDXGISwapChain1> swap1;
-   HRESULT created = factory->CreateSwapChainForHwnd(queue, window, &description,
+   const HRESULT created = factory->CreateSwapChainForHwnd(queue, window, &description,
       nullptr, nullptr, swap1.GetAddressOf());
-   if (FAILED(created) && description.Flags != 0u) {
-      description.Flags = 0u;
-      created = factory->CreateSwapChainForHwnd(queue, window, &description,
-         nullptr, nullptr, swap1.GetAddressOf());
-   }
    if (FAILED(created)) {
       if (error != nullptr) {
          char text[96]{};
@@ -231,9 +211,8 @@ public:
       if (!create_system_dxgi_factory2(factory, error)) {
          return false;
       }
-      const bool tearing = factory_supports_tearing(factory.Get());
       return create_standard_d3d12_swapchain(factory.Get(), queue.Get(), window, width, height,
-         format, backBufferCount, true, tearing, swapchain, error);
+         format, backBufferCount, true, swapchain, error);
    }
 
    void before_resize() override {}
@@ -832,11 +811,10 @@ public:
       }
       proxyFactory_.Attach(static_cast<IDXGIFactory2 *>(proxyFactoryPtr));
 
-      const bool tearing = factory_supports_tearing(nativeFactory.Get());
       // Streamline DLSS-G manages swapchain frame latency; do not call
       // SetMaximumFrameLatency while sl.dlss_g is loaded.
       if (!create_standard_d3d12_swapchain(proxyFactory_.Get(), queue.Get(), window, width, height,
-             format, backBufferCount, false, tearing, swapchain, error)) {
+             format, backBufferCount, false, swapchain, error)) {
          return false;
       }
 
@@ -1498,7 +1476,6 @@ public:
          return false;
       }
 
-      const bool tearing = factory_supports_tearing(factory.Get());
       DXGI_SWAP_CHAIN_DESC1 scDesc{};
       scDesc.Width = width;
       scDesc.Height = height;
@@ -1511,7 +1488,7 @@ public:
       scDesc.Scaling = DXGI_SCALING_STRETCH;
       scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
       scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-      scDesc.Flags = tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+      scDesc.Flags = 0;
 
       ffxCreateContextDescFrameGenerationSwapChainVersionDX12 verDesc{};
       verDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12;

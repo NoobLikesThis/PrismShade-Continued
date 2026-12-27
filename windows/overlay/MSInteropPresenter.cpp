@@ -235,13 +235,6 @@ bool InteropPresenter::initialize(ID3D11Device *device, ID3D11DeviceContext *con
       }
    }
 
-   allowTearing_ = false;
-   if (swap_) {
-      DXGI_SWAP_CHAIN_DESC1 scDesc{};
-      if (SUCCEEDED(swap_->GetDesc1(&scDesc))) {
-         allowTearing_ = (scDesc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0u;
-      }
-   }
    const DXGI_FORMAT ringFormats[] = {kFormat, kDepthFormat, kMotionFormat};
    for (const DXGI_FORMAT format : ringFormats) {
       D3D12_FEATURE_DATA_FORMAT_SUPPORT formatSupport{};
@@ -716,8 +709,7 @@ bool InteropPresenter::resize(UINT width, UINT height)
    backbufferFence_.fill(0);
    release_ring();
    release_swapchain();
-   const UINT resizeFlags = allowTearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
-   const HRESULT resized = swap_->ResizeBuffers(kBackBuffers, width, height, kFormat, resizeFlags);
+   const HRESULT resized = swap_->ResizeBuffers(kBackBuffers, width, height, kFormat, 0);
    if (FAILED(resized)) {
       char text[96]{};
       std::snprintf(text, sizeof(text), "swapchain ResizeBuffers failed HRESULT=0x%08lx",
@@ -1019,8 +1011,7 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, const 
    ID3D12CommandList *lists[] = {list};
    queue_->ExecuteCommandLists(1, lists);
    const UINT syncInterval = (!forceNoVsync && params.waitForRefresh) ? 1u : 0u;
-   const UINT presentFlags = (syncInterval == 0u && allowTearing_) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
-   const HRESULT presented = swap_->Present(syncInterval, presentFlags);
+   const HRESULT presented = swap_->Present(syncInterval, 0);
    if (backend_) backend_->after_present(presented);
 
    if (keepResourcesInPsrAcrossPresent) {
