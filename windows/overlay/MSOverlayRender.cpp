@@ -347,6 +347,9 @@ cbuffer Screen : register(b0) {
    // under dynamic resolution the scene sits in the top-left corner of a
    // full-size target and is upscaled when compositing.
    float4 depthRect;
+   // Exact dimensions of rawDepth (xy = width, height; zw = 1/width, 1/height)
+   // for edge-aware planar depth upsampling without per-pixel GetDimensions().
+   float4 depthTexel;
 };
 struct V { float4 position : SV_Position; float2 uv : TEXCOORD0; };
 V vs(uint index : SV_VertexID) {
@@ -355,13 +358,88 @@ V vs(uint index : SV_VertexID) {
    output.position = float4(output.uv * float2(2, -2) + float2(-1, 1), 0, 1);
    return output;
 }
+#if defined(DEPTH_ONLY) || (!defined(FINAL_PASS) && !defined(DEPTH_POINT))
+// Discontinuity-safe planar bilinear depth upsampling for reversed-Z depth.
+// In perspective projection, reversed-Z depth (near / z) is mathematically
+// linear in screen space across any flat plane or triangle. Nearest-neighbor
+// upsampling under Roblox <8 graphics quality DRS repeats every Nth row/column
+// (e.g. every 11th row at ~91% scale), snapping SSR/MXAO reconstructed normals
+// toward +Z and producing periodic horizontal/vertical stripes. Checking
+// 2nd-derivative planar continuity keeps continuous surfaces (including grazing
+// floors right up to the horizon) exact bilinear while isolating true silhouette
+// edges and sky boundaries with zero halos.
+float sample_depth_edge_aware(float2 depthUv) {
+   if (depthTexel.x < 1.0 || depthTexel.y < 1.0) {
+      return rawDepth.Sample(pointSampler, depthUv);
+   }
+   int2 texDims = int2(depthTexel.xy);
+   int2 rectMin = clamp(int2(floor(depthRect.xy * depthTexel.xy + 0.5)),
+      int2(0, 0), texDims - int2(1, 1));
+   int2 rectMax = clamp(int2(floor((depthRect.xy + depthRect.zw) * depthTexel.xy + 0.5)) - int2(1, 1),
+      rectMin, texDims - int2(1, 1));
+
+   float2 srcPos = depthUv * depthTexel.xy - 0.5;
+   int2 i0 = int2(floor(srcPos));
+   float2 f = frac(srcPos);
+
+   int2 p00 = clamp(i0,               rectMin, rectMax);
+   int2 p10 = clamp(i0 + int2(1, 0),  rectMin, rectMax);
+   int2 p01 = clamp(i0 + int2(0, 1),  rectMin, rectMax);
+   int2 p11 = clamp(i0 + int2(1, 1),  rectMin, rectMax);
+
+   float d00 = rawDepth.Load(int3(p00, 0));
+   float d10 = rawDepth.Load(int3(p10, 0));
+   float d01 = rawDepth.Load(int3(p01, 0));
+   float d11 = rawDepth.Load(int3(p11, 0));
+
+   float dMin = min(min(d00, d10), min(d01, d11));
+   float dMax = max(max(d00, d10), max(d01, d11));
+
+   // Fast path (~95% of pixels): non-sky continuous surface within 12% depth.
+   if (dMin > 1e-6 && (dMax - dMin) <= dMax * 0.12) {
+      return lerp(lerp(d00, d10, f.x), lerp(d01, d11, f.x), f.y);
+   }
+
+   // Grazing-plane continuity check (e.g. distant floor just below the horizon
+   // where reversed-Z depth changes smoothly by 15-50% per pixel): verify
+   // second-derivative continuity against outer neighbours before rejecting bilinear.
+   if (dMin > 1e-6) {
+      float dL = rawDepth.Load(int3(clamp(i0 + int2(-1, 0), rectMin, rectMax), 0));
+      float dR = rawDepth.Load(int3(clamp(i0 + int2( 2, 0), rectMin, rectMax), 0));
+      float dU = rawDepth.Load(int3(clamp(i0 + int2( 0,-1), rectMin, rectMax), 0));
+      float dD = rawDepth.Load(int3(clamp(i0 + int2( 0, 2), rectMin, rectMax), 0));
+      float dx = abs(d10 - d00);
+      float dy = abs(d01 - d00);
+      float twist = abs((d00 + d11) - (d10 + d01));
+      float maxDx = max(abs(d00 - dL), abs(dR - d10)) * 2.0 + dMax * 0.02;
+      float maxDy = max(abs(d00 - dU), abs(dD - d01)) * 2.0 + dMax * 0.02;
+      float maxTwist = max(dx, dy) * 0.5 + dMax * 0.02;
+      if (dx <= maxDx && dy <= maxDy && twist <= maxTwist) {
+         return lerp(lerp(d00, d10, f.x), lerp(d01, d11, f.x), f.y);
+      }
+   }
+
+   // True silhouette edge or sky boundary: anchor to nearest texel and blend
+   // only neighbours on the same surface (zero foreground-to-background halos).
+   float dNear = (f.y < 0.5) ? ((f.x < 0.5) ? d00 : d10) : ((f.x < 0.5) ? d01 : d11);
+   if (dNear <= 1e-6) return 0.0;
+
+   float tol = dNear * 0.12;
+   float w00 = (d00 > 1e-6 && abs(d00 - dNear) <= tol) ? (1.0 - f.x) * (1.0 - f.y) : 0.0;
+   float w10 = (d10 > 1e-6 && abs(d10 - dNear) <= tol) ? f.x * (1.0 - f.y) : 0.0;
+   float w01 = (d01 > 1e-6 && abs(d01 - dNear) <= tol) ? (1.0 - f.x) * f.y : 0.0;
+   float w11 = (d11 > 1e-6 && abs(d11 - dNear) <= tol) ? f.x * f.y : 0.0;
+   float wSum = w00 + w10 + w01 + w11;
+   return (wSum > 1e-5) ? ((d00 * w00 + d10 * w10 + d01 * w01 + d11 * w11) / wSum) : dNear;
+}
+#endif
 #ifdef DEPTH_ONLY
 struct P { float depth : SV_Depth; };
 P ps(V input) {
    P output;
    float2 uv = input.position.xy / screenSize;
    float2 depthUv = float2(depthRect.x + uv.x * depthRect.z, depthRect.y + uv.y * depthRect.w);
-   output.depth = rawDepth.Sample(pointSampler, depthUv);
+   output.depth = sample_depth_edge_aware(depthUv);
    return output;
 }
 #else
@@ -423,7 +501,7 @@ P ps(V input) {
    output.depth = blend.y > 0.5 ? rawDepth.Load(int3(clamp(pixel, int2(0, 0), limit), 0)) : 0.0;
 #else
    float2 depthUv = float2(depthRect.x + uv.x * depthRect.z, depthRect.y + uv.y * depthRect.w);
-   output.depth = blend.y > 0.5 ? rawDepth.Sample(pointSampler, depthUv) : 0.0;
+   output.depth = blend.y > 0.5 ? sample_depth_edge_aware(depthUv) : 0.0;
 #endif
 #endif
    // Interpolated present: the previous captured frame blended under this one.
@@ -482,7 +560,7 @@ P ps(V input) {
    sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
    if (!succeeded(device_->CreateSamplerState(&sampler, pointSampler_.GetAddressOf()))) return false;
    D3D11_BUFFER_DESC screen{};
-   screen.ByteWidth = sizeof(float) * 12;
+   screen.ByteWidth = sizeof(float) * 16;
    screen.Usage = D3D11_USAGE_DYNAMIC;
    screen.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
    screen.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -2077,11 +2155,13 @@ ID3D11Texture2D *OverlayRender::resample_scene_depth(ID3D11ShaderResourceView *c
    }
    D3D11_MAPPED_SUBRESOURCE mapped{};
    if (FAILED(context_->Map(screenBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return nullptr;
-   const float sizes[12] = {static_cast<float>(width_), static_cast<float>(height_),
+   const float sizes[16] = {static_cast<float>(width_), static_cast<float>(height_),
       0.0f, 0.0f,
       1.0f / static_cast<float>(sourceWidth), 1.0f / static_cast<float>(sourceHeight),
       0.0f, 1.0f,
-      rectUV[0], rectUV[1], rectUV[2], rectUV[3]};
+      rectUV[0], rectUV[1], rectUV[2], rectUV[3],
+      static_cast<float>(sourceWidth), static_cast<float>(sourceHeight),
+      1.0f / static_cast<float>(sourceWidth), 1.0f / static_cast<float>(sourceHeight)};
    std::memcpy(mapped.pData, sizes, sizeof(sizes));
    context_->Unmap(screenBuffer_.Get(), 0);
    // Depth-only pass: binds zero colour RTVs (never touches presented slots and
@@ -2208,12 +2288,13 @@ bool OverlayRender::blit_srv_to_rtv(ID3D11ShaderResourceView *srcSrv,
    if (FAILED(context_->Map(screenBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
       return false;
    }
-   const float sizes[12] = {
+   const float sizes[16] = {
       static_cast<float>(dstW), static_cast<float>(dstH),
       0.0f, 0.0f,
       1.0f / static_cast<float>(width_), 1.0f / static_cast<float>(height_),
       0.0f, 0.0f,
-      0.0f, 0.0f, 1.0f, 1.0f};
+      0.0f, 0.0f, 1.0f, 1.0f,
+      0.0f, 0.0f, 0.0f, 0.0f};
    std::memcpy(mapped.pData, sizes, sizeof(sizes));
    context_->Unmap(screenBuffer_.Get(), 0);
    context_->OMSetRenderTargets(1, &dstRtv, nullptr);
@@ -3087,12 +3168,28 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          // Post-effect output pass: 1:1 postFx texture; only output sharpening.
          sharpenX = ((upscale_ || sharpenOutput_) && !downscale_) ? 1.0f : 0.0f;
       }
-      const float sizes[12] = {static_cast<float>(width_), static_cast<float>(height_),
+      UINT depthTexW = width_;
+      UINT depthTexH = height_;
+      if (clientColour_ && pairedDepthWidth_ > 0 && pairedDepthHeight_ > 0) {
+         depthTexW = pairedDepthWidth_;
+         depthTexH = pairedDepthHeight_;
+      } else if (haveShared && sharedDepth_ != nullptr) {
+         D3D11_TEXTURE2D_DESC sd{};
+         sharedDepth_->GetDesc(&sd);
+         if (sd.Width > 0 && sd.Height > 0) {
+            depthTexW = sd.Width;
+            depthTexH = sd.Height;
+         }
+      }
+      const float sizes[16] = {static_cast<float>(width_), static_cast<float>(height_),
          sharpenX, sharpenY,
          sourceWidth_ > 0 ? 1.0f / static_cast<float>(sourceWidth_) : 0.0f,
          sourceHeight_ > 0 ? 1.0f / static_cast<float>(sourceHeight_) : 0.0f,
          blend, writeDepthSample ? 1.0f : 0.0f,
-         depthRectUV_[0], depthRectUV_[1], depthRectUV_[2], depthRectUV_[3]};
+         depthRectUV_[0], depthRectUV_[1], depthRectUV_[2], depthRectUV_[3],
+         static_cast<float>(depthTexW), static_cast<float>(depthTexH),
+         depthTexW > 0 ? 1.0f / static_cast<float>(depthTexW) : 0.0f,
+         depthTexH > 0 ? 1.0f / static_cast<float>(depthTexH) : 0.0f};
       std::memcpy(mapped.pData, sizes, sizeof(sizes));
       context_->Unmap(screenBuffer, 0);
    };
