@@ -4684,8 +4684,8 @@ void overlay_limit_card()
    std::string hint;
 
    if (prefs.frame_limit == FrameLimit::display) {
-      hint = "Draws each Roblox frame the moment it arrives, and once per refresh of your display (" + refresh_text(refresh)
-             + ") while Roblox shows none.";
+      hint = "Caps the overlay to your display's refresh rate (" + refresh_text(refresh)
+             + "), skipping extra frames when Roblox runs faster.";
    } else if (prefs.frame_limit == FrameLimit::match_game) {
       hint = "Draws only when Roblox shows a new frame, so the overlay never works harder than the game; at least ten "
              "times a second while the game is still.";

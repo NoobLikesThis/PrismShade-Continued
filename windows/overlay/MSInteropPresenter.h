@@ -277,6 +277,7 @@ private:
    UINT width_ = 0;
    UINT height_ = 0;
    bool mvDebug_ = false;
+   bool allowTearing_ = false;
    bool active_ = false;
    FrameGenMode requestedMode_ = FrameGenMode::Off;
    std::unique_ptr<IFrameGenBackend> backend_;

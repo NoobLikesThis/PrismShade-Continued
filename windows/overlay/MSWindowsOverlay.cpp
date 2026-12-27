@@ -2237,12 +2237,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       set_capture_exclusion(capture.needs_overlay_exclusion());
       if ((colorFeedWanted || clientColour) && hasColor) {
          if (clientColour) {
-            // Take one queued client frame right before its import.  A retry of
-            // a frame whose keyed mutex was busy keeps that frame instead of
-            // dropping it for a newer one.
-            if (!colourTakenThisPass && !colourAwaitingImport) {
+            // Always take the newest published client frame (dropping any
+            // superseded older frames in the ring) so high-FPS Roblox + Frame
+            // Generation never builds an 8-frame FIFO lag backlog, desyncs the
+            // live camera from stale pixels, or collides with ring wraparound.
+            // If a prior slot was busy and a newer frame arrived, supersede it.
+            if (!colourTakenThisPass && (!colourAwaitingImport || feed.bridge_color_pending())) {
                ColorFrame queued{};
-               if (feed.take_bridge_color(queued)) {
+               if (feed.take_latest_bridge_color(queued)) {
                   color = queued;
                   colourTakenThisPass = true;
                   colourAwaitingImport = true;
@@ -2956,12 +2958,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const double passEnd = steady_seconds();
          double untilDue = pacer.next_draw(passEnd, gameFramePending) - passEnd;
          if (untilDue < 0.0) untilDue = 0.0;
-         // The bridge queue event is manual-reset and stays signaled while
-         // frames are queued. Drain the FIFO with no sleep while anything is
-         // pending; once empty, reset and re-check so a publish between the
-         // reset and the sleep cannot lose its wakeup.
-         bool colourPending = feed.bridge_color_pending() || colourAwaitingImport;
-         if (!colourPending) {
+         // When the pacer just capped a high-FPS arrival (gameFramePending is
+         // already set and untilDue > 0), sleep cleanly until paceTimer fires
+         // instead of waking on every intermediate client frame just to veto it;
+         // when paceTimer fires, take_latest_bridge_color grabs the newest frame
+         // in one shot.
+         const bool pacedWait = !drawsThisPass && gameFramePending && !colourAwaitingImport && untilDue > 0.0005;
+         bool colourPending = !pacedWait && (feed.bridge_color_pending() || colourAwaitingImport);
+         if (!pacedWait && !colourPending) {
             ResetEvent(feed.bridge_color_event());
             colourPending = feed.bridge_color_pending();
          }
@@ -2972,7 +2976,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // wake often enough to service a request the bridge poll has not
          // published yet.
          if (feed.under_ui() && untilDue > 0.004) untilDue = 0.004;
-         wait_for_next_pass(feed.bridge_color_event(), feed.scene_request_event(), paceTimer.get(), untilDue);
+         wait_for_next_pass(pacedWait ? nullptr : feed.bridge_color_event(), feed.scene_request_event(), paceTimer.get(), untilDue);
       } else if (windowCapture) {
          const double passEnd = steady_seconds();
          double untilDue = pacer.next_draw(passEnd, gameFramePending) - passEnd;

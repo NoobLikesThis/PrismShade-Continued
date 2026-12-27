@@ -1134,18 +1134,24 @@ void OverlayFeed::receive_bridge()
       // MISC_SHARED texture every frame and publishes the legacy shared handle.
       // The renderer opens it once and samples it straight off the GPU, so the
       // 32x18 grid below is only a fallback for a host that never got a surface.
-      // The pass ring carries depth packets; it is drained after colour so its
-      // cost never delays the colour read at the top of the pass, and only every
-      // eighth pass: walking a whole ring per look is what kept the feed at half
-      // the client's rate at 240 fps.  When shared depth is live the ring is
-      // redundant anyway.
-      if ((++drainPass & 7u) == 0) drain_pass_ring(process, base);
+      // Only drain the legacy pass ring when shared GPU depth is NOT live.
       const bool gpuLive = gpuReadable && gpu[0] != 0 && gpu[1] != 0 && gpu[2] != 0;
+      if (!gpuLive && (++drainPass & 7u) == 0) drain_pass_ring(process, base);
       const bool underUiPoll = underUi_.load(std::memory_order_relaxed) != 0;
+      static thread_local unsigned idlePolls = 0;
+      const bool anyActivity = colourPollUrgent || (gpuLive && gpu[3] != lastGpuFrame) || underUiPoll;
+      if (anyActivity) {
+         idlePolls = 0;
+      } else if (idlePolls < 200u) {
+         ++idlePolls;
+      }
+      // Keep 1 ms steady polling during active gameplay, and back off to 4–8 ms
+      // when idle/paused to cut cross-process ReadProcessMemory syscalls ~8x.
+      const double steadyWait = idlePolls >= 100u ? 8.0 : (idlePolls >= 20u ? 4.0 : 1.0);
       const double pollWait = underUiPoll ? kUnderUiPollMilliseconds
-         : (colourPollUrgent ? kBurstPollMilliseconds : 1.0);
+         : (colourPollUrgent ? kBurstPollMilliseconds : steadyWait);
       const double fallbackWait = underUiPoll ? kUnderUiPollMilliseconds
-         : (colourPollUrgent ? kBurstPollMilliseconds : 4.0);
+         : (colourPollUrgent ? kBurstPollMilliseconds : std::max(4.0, steadyWait));
       if (gpuLive) {
          if (gpu[3] != lastGpuFrame) {
             lastGpuFrame = gpu[3];
@@ -1374,6 +1380,29 @@ bool OverlayFeed::take_bridge_color(ColorFrame &frame)
    bridgeColorPending_.store(0);
    if (bridgeColorEvent_) ResetEvent(bridgeColorEvent_.get());
    return false;
+}
+
+bool OverlayFeed::take_latest_bridge_color(ColorFrame &frame)
+{
+   std::lock_guard<std::mutex> guard(bridgeColorLock_);
+   const ULONGLONG now = GetTickCount64();
+   bool found = false;
+   ColorFrame latest{};
+   for (std::size_t i = bridgeQueueCount_; i > 0; --i) {
+      const ColorFrame &candidate = bridgeQueued_[(bridgeQueueHead_ + i - 1) % kBridgeColorQueue];
+      if (color_fresh(candidate, now, 1000)) {
+         latest = candidate;
+         found = true;
+         break;
+      }
+   }
+   bridgeQueueHead_ = 0;
+   bridgeQueueCount_ = 0;
+   bridgeColorPending_.store(0);
+   if (bridgeColorEvent_) ResetEvent(bridgeColorEvent_.get());
+   if (!found) return false;
+   frame = latest;
+   return true;
 }
 
 bool OverlayFeed::depth(DepthHeader &header, std::vector<float> &pixels)

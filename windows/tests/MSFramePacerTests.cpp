@@ -128,9 +128,23 @@ static void test_display()
    double slack = std::max(1.0 / 144.0 * FramePacer::kIdleSlackShare, FramePacer::kIdleSlackMinimumSeconds);
    double expected = 0.003 + 1.0 / 144.0 + slack;
    require(std::fabs(idle.next_draw(0.004, false) - expected) < 1e-9, "the first idle draw after a frame waits past the refresh");
-   require(std::fabs(idle.next_draw(0.004, true) - 0.004) < 1e-12, "a waiting frame is due at once");
+   double next_refresh = 0.003 + 1.0 / 144.0;
+   require(std::fabs(idle.next_draw(0.004, true) - next_refresh) < 1e-9, "a waiting frame in display mode waits for the next refresh");
+   require(!idle.should_draw(0.005, true, true), "a second frame inside the same refresh is capped in display mode");
    require(idle.should_draw(expected, false, false), "the idle draw comes when due");
    require(std::fabs(idle.next_draw(expected, false) - (expected + 1.0 / 144.0)) < 1e-9, "idle draws then follow the refresh");
+
+   // High-FPS producer (500 FPS) on a 144 Hz display must be capped to ~144 Hz
+   // in display mode instead of running the FX chain 500 times a second.
+   FramePacer high_fps;
+   high_fps.set_refresh_interval(1.0 / 144.0);
+   int high_draws = 0;
+   for (int f = 0; f < 500; ++f) {
+      if (high_fps.should_draw(static_cast<double>(f) / 500.0, true, true)) {
+         ++high_draws;
+      }
+   }
+   require(high_draws >= 143 && high_draws <= 146, "display mode caps a 500 FPS game to the 144 Hz display refresh");
 }
 
 static void test_display_capture()

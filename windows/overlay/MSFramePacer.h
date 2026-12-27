@@ -70,14 +70,16 @@ public:
 
    // `now` in seconds on a steady clock. `arrived` when a game frame arrived
    // during this pass; `waiting` when one arrived since the last draw. A
-   // limit draws an arriving frame at once or not at all: a frame held back
-   // for the allowance would reach the screen late, and every later one with
-   // it while the game runs at the limit's rate. Returns true when this pass
-   // draws.
+   // limit (or display-refresh cap) draws an arriving frame at once or not at
+   // all: a frame held back for the allowance would reach the screen late, and
+   // every later one with it while the game runs at the cap's rate. Returns
+   // true when this pass draws.
    bool should_draw(double now, bool arrived, bool waiting)
    {
       bool draws = false;
-      bool arrival_allowed = pacing_ != FramePacing::limited || allowance_at(now) + kDueToleranceSeconds * limit_rate() >= 1.0;
+      const bool capped = pacing_ == FramePacing::limited || display_capped();
+      const bool arrival_allowed = !capped
+         || allowance_at(now) + kDueToleranceSeconds * cap_rate() >= 1.0;
 
       if (arrived && arrival_allowed) {
          draws = true;
@@ -86,7 +88,7 @@ public:
       }
 
       if (draws) {
-         spend_allowance(now);
+         spend_allowance(now, arrived || waiting);
          last_draw_ = now;
          last_draw_brought_frame_ = arrived || waiting;
       }
@@ -126,6 +128,10 @@ public:
       }
 
       if (waiting) {
+         if (display_capped()) {
+            double allowance = allowance_at(now);
+            return allowance >= 1.0 ? now : now + (1.0 - allowance) / cap_rate();
+         }
          return now;
       }
 
@@ -139,6 +145,20 @@ public:
    }
 
 private:
+   bool display_capped() const
+   {
+      return pacing_ == FramePacing::display && refresh_interval_ > 0.0;
+   }
+
+   // Effective cap rate in Hz for allowance accounting.
+   double cap_rate() const
+   {
+      if (pacing_ == FramePacing::limited) {
+         return limit_rate();
+      }
+      return refresh_interval_ > 0.0 ? (1.0 / refresh_interval_) : rate_;
+   }
+
    // A draw without a new game frame, `interval` after the last draw, later
    // by the slack when that draw brought one.
    double idle_draw(double interval) const
@@ -162,14 +182,14 @@ private:
          return allowance_;
       }
 
-      double earned = std::max(now - allowance_time_, 0.0) * limit_rate();
+      double earned = std::max(now - allowance_time_, 0.0) * cap_rate();
 
       return std::min(allowance_ + earned, kLimitAllowance);
    }
 
-   void spend_allowance(double now)
+   void spend_allowance(double now, bool brought_frame)
    {
-      if (pacing_ != FramePacing::limited) {
+      if (pacing_ != FramePacing::limited && !(display_capped() && brought_frame)) {
          return;
       }
 

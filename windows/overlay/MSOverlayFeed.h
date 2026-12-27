@@ -147,6 +147,10 @@ public:
    // paired depth slot has been reused by a newer publish is evicted on arrival,
    // so every returned frame still names live colour and paired depth surfaces.
    bool take_bridge_color(ColorFrame &frame);
+   // Pops the newest unread published frame and drops older superseded frames.
+   // Prevents FIFO queue buildup (30+ ms lag, camera-vs-pixel desync, and ring
+   // wraparound collisions) when Roblox runs faster than Frame Generation presents.
+   bool take_latest_bridge_color(ColorFrame &frame);
    bool bridge_color_pending() const { return bridgeColorPending_.load() != 0; }
    // Manual-reset event: stays signaled while the queue has frames, so a
    // producer faster than the consumer wakes the render loop for every queued

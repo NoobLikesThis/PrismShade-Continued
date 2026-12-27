@@ -3116,7 +3116,6 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // still has to land somewhere, because the add-on samples exactly this
    // surface.  Unbinding it for the whole draw left that surface at whatever it
    // held when the attachment was last exposed: depth effects on a frozen frame.
-   context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
    // A copied depth is already exact; the shader's SV_Depth write would replace
    // it with a sampled copy of the same surface, so writes are masked off. With
    // no depth bound the attachment keeps its cleared far-plane (or previous
@@ -3126,10 +3125,18 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    ID3D11ShaderResourceView *depthBinding = clientColour_
       ? pairedDepthSrv_.Get()
       : (haveShared ? depthInput : (depthReady ? depthInput : nullptr));
-   const bool keepDepth = depthCopied || depthBinding == nullptr;
+   // Skip reading/writing SV_Depth (16.6 MB/frame at 1080p) when no active
+   // effect, motion-vector consumer, or driver depth attachment needs depth.
+   const bool engineNeedsDepth = (usesDepth_ == nullptr) || (usesDepth_() != 0);
+   const bool hostDepthNeeded = underUi
+      ? (needPresentMv || exposeDriverDepth)
+      : (engineNeedsDepth || needPresentMv || exposeDriverDepth);
+   const bool keepDepth = depthCopied || depthBinding == nullptr || !hostDepthNeeded;
    const bool sampleDepth = depthBinding != nullptr && !keepDepth;
    lastDepthSampled_ = sampleDepth;
-   context_->OMSetDepthStencilState(keepDepth ? depthKeepState_.Get() : depthState_.Get(), 0);
+   context_->OMSetRenderTargets(1, &output, hostDepthNeeded ? outputDepthView_.Get() : nullptr);
+   context_->OMSetDepthStencilState(!hostDepthNeeded ? depthOffState_.Get()
+      : (keepDepth ? depthKeepState_.Get() : depthState_.Get()), 0);
    context_->IASetInputLayout(nullptr);
    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
    context_->VSSetShader(vertex_.Get(), nullptr, 0);
@@ -3202,12 +3209,15 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // automatic Present path already runs the chain once per Present, with one
    // less full-frame pass.
    const bool engineDepthReady = sampleDepth || depthCopied;
-   // The bridge has no D3D11 swapchain for PrismShadeDrawFrame to draw into, so
-   // Over-UI bridge runs the engine chain in postFxTexture_[0] (preserving idle
-   // menu reuse). Under-UI bridge skips postFxTexture_ completely and draws the
-   // already-graded composite straight into the interop ring slot (1 pass instead
-   // of 2, saving 16.6 MB VRAM and 16.6 MB/frame).
-   const bool manualMode = (frameGeneration_ || (interop && !underUi))
+   // Over-UI bridge without legacy bitblt frame-gen or output sharpening draws
+   // the raw scene straight into interopColourTex_ and runs drawFrameTo_ in
+   // place there, avoiding postFxTexture_[0] (8.3 MB VRAM) and the extra
+   // final-blit fullscreen pass (16.6 MB/frame) every frame.
+   const bool directOverUiInterop = interop && !underUi && !frameGeneration_
+      && !upscale_ && !downscale_ && !sharpenOutput_
+      && drawFrameTo_ != nullptr && interopColourTex_ != nullptr;
+   const bool manualMode = !directOverUiInterop
+      && (frameGeneration_ || (interop && !underUi))
       && drawFrameTo_ != nullptr && ensure_postfx_targets();
    if (manualMode) {
       const int current = interop ? 0 : postFxCurrent_;
@@ -3421,17 +3431,18 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // the 2 FPS report. Bands are now reserved for an exposed attachment with a
    // reconstruction and nothing better to bind.
    if (depthCopied || haveShared || clientColour_ || depthBinding == nullptr || !exposeDriverDepth) {
-      // Under-UI + Interop fast path when no present-time MV or driver depth is needed:
-      // skip writing 16.6 MB/frame of unused SV_Depth into outputDepth_ (and use
-      // direct DMA CopyResource when source colour is 1:1 RGBA8!).
-      const bool skipUnderUiDepthWrite = interop && underUi && !needPresentMv && !exposeDriverDepth;
-      if (skipUnderUiDepthWrite && pointScene && !upscale_ && !downscale_ && !sharpenOutput_
+      // Interop fast path when no depth write is needed (Under-UI without
+      // present-time MV, or Over-UI with no depth-reading effects/MV): skip
+      // 16.6 MB/frame of unused SV_Depth and use direct DMA CopyResource when
+      // source colour is 1:1 RGBA8.
+      const bool skipHostDepthWrite = interop && !hostDepthNeeded;
+      if (skipHostDepthWrite && pointScene && !upscale_ && !downscale_ && !sharpenOutput_
           && !ringColour && haveColour && color_ && interopColourTex_
           && colorFormat_ == InteropPresenter::kFormat) {
          context_->CopyResource(interopColourTex_.Get(), color_.Get());
          lastDepthBands_ = 1;
       } else {
-         if (skipUnderUiDepthWrite && pointScene && !upscale_ && !downscale_ && !sharpenOutput_) {
+         if (skipHostDepthWrite && pointScene && !upscale_ && !downscale_ && !sharpenOutput_) {
             context_->OMSetRenderTargets(1, &output, nullptr);
             context_->OMSetDepthStencilState(depthOffState_.Get(), 0);
             context_->PSSetShader(pixelFinal_.Get(), nullptr, 0);
@@ -3473,7 +3484,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // under-UI is active.  Without an engine, draw the menu directly.
    if (interop) {
       release_ring_color();
-      if (underUi && drawFrameTo_ != nullptr && interopColourTex_ != nullptr) {
+      if ((underUi || directOverUiInterop) && drawFrameTo_ != nullptr && interopColourTex_ != nullptr) {
          context_->OMSetRenderTargets(0, nullptr, nullptr);
          try {
             drawFrameTo_(interopColourTex_.Get(),
