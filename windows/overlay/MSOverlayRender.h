@@ -415,6 +415,7 @@ private:
    std::uint64_t underUiMvSequence_ = 0;
    bool underUiMvFrameReady_ = false;
    bool underUiMvTextureReady_ = false;
+   bool underUiServicedThisDraw_ = false;
    ID3D11Texture2D *underUiRayTraceTexture_ = nullptr;
    ID3D11Texture2D *underUiRayTraceGiTexture_ = nullptr;
    bool motionVectorsEnabled_ = false;

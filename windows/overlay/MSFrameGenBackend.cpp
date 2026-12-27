@@ -1790,8 +1790,11 @@ private:
       ffxCreateContextDescUpscale upCreate{};
       upCreate.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
       upCreate.header.pNext = &backendDesc.header;
-      upCreate.flags = FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS
-         | FFX_UPSCALE_ENABLE_DEPTH_INVERTED
+      // Motion vectors are rendered at renderSize (renderW x renderH) with
+      // motionVectorScale = {renderW, renderH}, so do NOT set
+      // FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS (which would read
+      // outside [0..renderW, 0..renderH] during Quality/Balanced/Perf scaling).
+      upCreate.flags = FFX_UPSCALE_ENABLE_DEPTH_INVERTED
          | FFX_UPSCALE_ENABLE_DEPTH_INFINITE
          | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE
          | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;

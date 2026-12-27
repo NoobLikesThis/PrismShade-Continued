@@ -1644,7 +1644,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             // Frame generation / MV debug need the measured camera every frame
             // regardless of the menu's follow-camera and steady-effect prefs.
             const bool cameraWanted = (cameraWantedFn != nullptr && cameraWantedFn() != 0)
-               || (renderer->interop_active() && (frameGenRequested || mvDebug || liveRayTracingEnabled));
+               || (renderer->interop_active() && (frameGenRequested || mvDebug || liveRayTracingEnabled
+                  || liveUpscaleMode != UpscaleMode::Off));
             feed.set_camera_wanted(cameraWanted);
             float worldToView[12]{};
             float projectionX = 0.0f;

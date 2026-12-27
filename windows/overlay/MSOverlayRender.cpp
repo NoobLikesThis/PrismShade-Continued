@@ -92,11 +92,13 @@ P ps(V input) {
    float2 prevNdc = prevClip.xy / prevClip.w;
    float2 prevUv = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
    float2 motion = prevUv - uv;
-   // Reject non-finite reprojections and extreme jumps: a NaN here would turn
-   // debug pixels black/undefined and poison downstream frame-generation.
+   // Reject non-finite reprojections and extreme near-plane/grazing jumps:
+   // valid single-frame camera motion never exceeds ~1 screen width, whereas
+   // tiny prevClip.w values near edges would otherwise clamp to huge vectors
+   // and shake/warp the edges of the overlay in DLSS-G / FSR 3.1 / DLAA.
    if (!(motion.x == motion.x) || !(motion.y == motion.y)
-       || abs(motion.x) > 1000.0 || abs(motion.y) > 1000.0) return output;
-   output.motion = clamp(motion, float2(-4.0, -4.0), float2(4.0, 4.0));
+       || abs(motion.x) > 1.5 || abs(motion.y) > 1.5) return output;
+   output.motion = clamp(motion, float2(-1.0, -1.0), float2(1.0, 1.0));
    return output;
 }
 )";
@@ -348,7 +350,7 @@ P ps(V input) {
    P output;
    float2 uv = input.position.xy / screenSize;
    float2 depthUv = float2(depthRect.x + uv.x * depthRect.z, depthRect.y + uv.y * depthRect.w);
-   output.depth = rawDepth.Sample(linearSampler, depthUv);
+   output.depth = rawDepth.Sample(pointSampler, depthUv);
    return output;
 }
 #else
@@ -410,7 +412,7 @@ P ps(V input) {
    output.depth = blend.y > 0.5 ? rawDepth.Load(int3(clamp(pixel, int2(0, 0), limit), 0)) : 0.0;
 #else
    float2 depthUv = float2(depthRect.x + uv.x * depthRect.z, depthRect.y + uv.y * depthRect.w);
-   output.depth = blend.y > 0.5 ? rawDepth.Sample(linearSampler, depthUv) : 0.0;
+   output.depth = blend.y > 0.5 ? rawDepth.Sample(pointSampler, depthUv) : 0.0;
 #endif
 #endif
    // Interpolated present: the previous captured frame blended under this one.
@@ -2107,6 +2109,7 @@ void OverlayRender::release_under_ui_mv_targets()
    underUiMvTexture_.Reset();
    underUiMvFrameReady_ = false;
    underUiMvTextureReady_ = false;
+   underUiServicedThisDraw_ = false;
 }
 
 bool OverlayRender::ensure_under_ui_mv_targets()
@@ -2143,6 +2146,7 @@ bool OverlayRender::prepare_under_ui_motion(std::uint64_t frame, bool depthReady
    underUiMvTextureReady_ = false;
    underUiMvSequence_ = frame;
    underUiMvFrameReady_ = true;
+   underUiServicedThisDraw_ = true;
    underUiMvFrame_ = underUiCameraHistory_.update(cameraInput_, true, frame,
       static_cast<std::uint64_t>(GetTickCount64()), depthReady);
    if (!renderTexture || !depthReady || outputDepthSrv_ == nullptr || mvPixel_ == nullptr
@@ -2325,6 +2329,14 @@ bool OverlayRender::run_under_ui_dlaa(ID3D11Texture2D *sceneColour, std::uint64_
    } else {
       uMv = underUiCameraHistory_.update(cameraInput_, true, frame,
          static_cast<std::uint64_t>(GetTickCount64()), true);
+   }
+   if (scaledDown) {
+      // Clear full-size shared MV/depth targets before drawing the renderW x
+      // renderH subrect so upscaler filter taps near the right/bottom border
+      // cannot sample stale previous-resolution vectors or depth.
+      const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      context_->ClearRenderTargetView(view.mvRtv, zero);
+      context_->ClearRenderTargetView(view.depthRtv, zero);
    }
    (void)draw_standalone_motion(view.mvRtv, view.depthRtv, uMv, renderW, renderH);
 
@@ -2648,13 +2660,23 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // async-graded and the graded scene can lag a frame behind the depth/camera
    // motion vectors, so DLSS-G over it warps/flickers composite frames.
    const bool underUi = under_ui_active();
+   const bool underUiServicedThisPass = underUiServicedThisDraw_;
+   underUiServicedThisDraw_ = false;
    const bool haveDepthForMv = (clientColour_ && pairedDepthSrv_ != nullptr)
       || (!clientColour_ && depthReady && (sharedDepthSrv_ != nullptr || depthView_ != nullptr));
    if (interop && motionVectorsEnabled_) {
       // Camera history advances only on a genuinely new client frame; duplicate
       // or paused draws reuse the previous frame's reset flag and matrices.
+      // Under-UI services scene_request(T+1) (reading camera T+1) before draw()
+      // presents the already-completed colour(T), so use the previous under-UI
+      // camera when a fresh scene request was just serviced this pass to keep
+      // motion vectors locked to colour(T) instead of leading by 1 frame.
+      const CameraInput &mvCam = (underUi && underUiServicedThisPass
+         && underUiCameraHistory_.previous().valid)
+         ? underUiCameraHistory_.previous().input
+         : cameraInput_;
       const std::uint64_t mvSeq = ringColour ? ringPublishSeen_ : colorSequence_;
-      mvFrame_ = cameraHistory_.update(cameraInput_, newColour, mvSeq,
+      mvFrame_ = cameraHistory_.update(mvCam, newColour, mvSeq,
          static_cast<std::uint64_t>(GetTickCount64()), haveDepthForMv);
    }
    const bool postUiUpscale = dlaaLiveEnabled_ && !(underUi && underUiDlaaActive_);
