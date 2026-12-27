@@ -2514,7 +2514,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // that made the overlay impossible to photograph.  The overlay is owned
          // by the game window, so while the game is still shown it stays above
          // the game and below whatever took focus - nothing to hide from.
-         const bool gameShown = targetReady && window_shown_to_user(targetWindow);
+         const bool gameShown = !focused && !menuOpen && targetReady && window_shown_to_user(targetWindow);
          const bool active = focused || menuOpen || gameShown
             || now - inactiveSince < inactiveGraceMilliseconds;
          // Own the overlay to the game window: the window manager keeps an owned

@@ -916,6 +916,8 @@ struct MSEffectRuntime::Impl {
    bool cur_blend_known = false;
    bool cur_dss_known = false;
    bool cur_cs_bound = false;
+   uint32_t cur_vp_w = 0;
+   uint32_t cur_vp_h = 0;
    uint32_t color_source_samples = 1;
    std::atomic<bool> compile_active{false};
    std::atomic<bool> compile_cancelled{false};
@@ -973,6 +975,7 @@ struct MSEffectRuntime::Impl {
    ComPtr<ID3D11Texture2D> color_copy;
    ComPtr<ID3D11ShaderResourceView> color_srv;
    ComPtr<ID3D11ShaderResourceView> color_srv_srgb;
+   ComPtr<ID3D11RenderTargetView> color_copy_rtv;
    bool backbuffer_dirty = false;
    uint32_t color_copy_width = 0;
    uint32_t color_copy_height = 0;
@@ -1041,6 +1044,7 @@ struct MSEffectRuntime::Impl {
    // frame; consumed by the next render() to skip the screen-space fallback FX.
    ComPtr<ID3D11VertexShader> scene_colour_vertex_shader;
    ComPtr<ID3D11PixelShader> scene_encode_pixel_shader;
+   ComPtr<ID3D11PixelShader> scene_encode_mrt_pixel_shader;
    ComPtr<ID3D11PixelShader> scene_decode_pixel_shader;
    ComPtr<ID3D11Texture2D> scene_original;
    ComPtr<ID3D11ShaderResourceView> scene_original_srv;
@@ -1119,6 +1123,7 @@ struct MSEffectRuntime::Impl {
    void invalidate_frame_state_shadow();
    void refresh_active_semantics();
    void release_pass_bindings();
+   void release_pass_srvs(bool unbind_rtvs);
    void ensure_backbuffer_copy();
    bool load_settings_ini(const fs::path &path, std::string *out_errors);
    bool load_effects(uint32_t new_width, uint32_t new_height, std::string *out_errors);
@@ -1145,7 +1150,8 @@ struct MSEffectRuntime::Impl {
    bool ensure_scene_colour_pipeline();
    bool ensure_scene_original(ID3D11Texture2D *source);
    void draw_scene_colour(ID3D11PixelShader *pixel_shader, ID3D11ShaderResourceView *source_view,
-                          ID3D11ShaderResourceView *original_view);
+                          ID3D11ShaderResourceView *original_view,
+                          ID3D11RenderTargetView *second_target = nullptr);
    bool technique_reads_depth(const Effect &effect, const Technique &technique) const;
    MSEffectCamera current_camera() const;
    void release_steady();
@@ -1327,6 +1333,7 @@ void MSEffectRuntime::Impl::shutdown() {
    color_copy.Reset();
    color_srv.Reset();
    color_srv_srgb.Reset();
+   color_copy_rtv.Reset();
    color_copy_width = 0;
    color_copy_height = 0;
    color_copy_format = DXGI_FORMAT_UNKNOWN;
@@ -1360,6 +1367,7 @@ void MSEffectRuntime::Impl::shutdown() {
    distance_problem.clear();
    scene_colour_vertex_shader.Reset();
    scene_encode_pixel_shader.Reset();
+   scene_encode_mrt_pixel_shader.Reset();
    scene_decode_pixel_shader.Reset();
    scene_original.Reset();
    scene_original_srv.Reset();
@@ -1395,6 +1403,8 @@ void MSEffectRuntime::Impl::invalidate_frame_state_shadow() {
    cur_blend_known = false;
    cur_dss_known = false;
    cur_cs_bound = false;
+   cur_vp_w = 0;
+   cur_vp_h = 0;
 }
 
 void MSEffectRuntime::Impl::refresh_active_semantics() {
@@ -1667,6 +1677,37 @@ void MSEffectRuntime::Impl::restore_state(const SavedState &state) {
       }
       context->CSSetUnorderedAccessViews(0, state.saved_cs_uavs, access,
                                          state.compute_access_counts);
+   }
+}
+
+void MSEffectRuntime::Impl::release_pass_srvs(bool unbind_rtvs) {
+   if (context == nullptr) {
+      bound_vs_srvs = bound_ps_srvs = bound_cs_srvs = 0;
+      bound_cs_uavs = 0;
+      return;
+   }
+
+   ID3D11ShaderResourceView *no_srvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+   ID3D11UnorderedAccessView *no_uavs[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
+
+   if (bound_vs_srvs != 0) {
+      context->VSSetShaderResources(0, std::min<UINT>(bound_vs_srvs, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT), no_srvs);
+      bound_vs_srvs = 0;
+   }
+   if (bound_ps_srvs != 0) {
+      context->PSSetShaderResources(0, std::min<UINT>(bound_ps_srvs, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT), no_srvs);
+      bound_ps_srvs = 0;
+   }
+   if (bound_cs_srvs != 0) {
+      context->CSSetShaderResources(0, std::min<UINT>(bound_cs_srvs, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT), no_srvs);
+      bound_cs_srvs = 0;
+   }
+   if (bound_cs_uavs != 0) {
+      context->CSSetUnorderedAccessViews(0, std::min<UINT>(bound_cs_uavs, D3D11_PS_CS_UAV_REGISTER_COUNT), no_uavs, nullptr);
+      bound_cs_uavs = 0;
+   }
+   if (unbind_rtvs) {
+      context->OMSetRenderTargets(0, nullptr, nullptr);
    }
 }
 
@@ -2454,10 +2495,19 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
    bool sceneConverted = false;
 
    if (sceneConvert && ensure_scene_original(color)) {
-      ensure_backbuffer_copy();
+      // Copy linear scene once into scene_original and sample it directly during
+      // EncodePS (eliminating a wasted pre-encode CopyResource to color_copy).
+      // When color_copy_rtv is available, EncodeMrtPS populates BOTH color and
+      // color_copy in a single pass so pass 0 skips CopyResource(color_copy, color) too!
       context->CopyResource(scene_original.Get(), color);
-      draw_scene_colour(scene_encode_pixel_shader.Get(), color_srv.Get(), nullptr);
-      backbuffer_dirty = true;
+      if (color_copy_rtv != nullptr && scene_encode_mrt_pixel_shader != nullptr) {
+         draw_scene_colour(scene_encode_mrt_pixel_shader.Get(), scene_original_srv.Get(), nullptr,
+                           color_copy_rtv.Get());
+         backbuffer_dirty = false;
+      } else {
+         draw_scene_colour(scene_encode_pixel_shader.Get(), scene_original_srv.Get(), nullptr);
+         backbuffer_dirty = true;
+      }
       invalidate_frame_state_shadow();
       sceneConverted = true;
    }
@@ -2725,7 +2775,7 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
       // and color bound as its target; release both before copying between them.
       release_pass_bindings();
       context->OMSetRenderTargets(0, nullptr, nullptr);
-      context->CopyResource(color_copy.Get(), color);
+      ensure_backbuffer_copy();
       draw_scene_colour(scene_decode_pixel_shader.Get(), color_srv.Get(), scene_original_srv.Get());
    }
 
@@ -3692,9 +3742,10 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
       color_copy.Reset();
       color_srv.Reset();
       color_srv_srgb.Reset();
+      color_copy_rtv.Reset();
 
       D3D11_TEXTURE2D_DESC copy_desc = color_desc;
-      copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
       copy_desc.Usage = D3D11_USAGE_DEFAULT;
       copy_desc.CPUAccessFlags = 0;
       copy_desc.MiscFlags = 0;
@@ -3712,9 +3763,19 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
       ComPtr<ID3D11Texture2D> copy;
 
       if (FAILED(device->CreateTexture2D(&copy_desc, nullptr, copy.ReleaseAndGetAddressOf()))) {
-         errors = "could not create the effect's copy of the presented texture";
+         copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+         if (FAILED(device->CreateTexture2D(&copy_desc, nullptr, copy.ReleaseAndGetAddressOf()))) {
+            errors = "could not create the effect's copy of the presented texture";
 
-         return false;
+            return false;
+         }
+      }
+
+      if ((copy_desc.BindFlags & D3D11_BIND_RENDER_TARGET) != 0) {
+         D3D11_RENDER_TARGET_VIEW_DESC copy_rtv = {};
+         copy_rtv.Format = typed_format(copy_desc.Format);
+         copy_rtv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+         (void)device->CreateRenderTargetView(copy.Get(), &copy_rtv, color_copy_rtv.ReleaseAndGetAddressOf());
       }
 
       D3D11_SHADER_RESOURCE_VIEW_DESC srv = {};
@@ -4043,7 +4104,7 @@ VSOutput FullscreenVS(uint id : SV_VertexID)
 
 float4 EncodeDepthPS(VSOutput input) : SV_Target
 {
-    float roblox = raw_depth.SampleLevel(raw_sampler, input.texcoord, 0.0);
+    float roblox = raw_depth.Load(int3(int2(input.position.xy), 0));
     float distance_value = near_clip * far_clip / (near_clip + roblox * (far_clip - near_clip));
     float linear_depth = saturate(distance_value / far_plane);
     float value = linear_depth * far_plane / (1.0 + linear_depth * (far_plane - 1.0));
@@ -4051,7 +4112,7 @@ float4 EncodeDepthPS(VSOutput input) : SV_Target
 
     if (logarithmic != 0.0)
     {
-        value = log(0.01 * value + 1.0) / log(1.01);
+        value = log(0.01 * value + 1.0) * (1.0 / log(1.01));
     }
 
     return float4(value / multiplier, 0.0, 0.0, 1.0);
@@ -4187,6 +4248,23 @@ float4 EncodePS(VSOutput input) : SV_Target
     return float4(Display(value.rgb), value.a);
 }
 
+struct EncodeMrtOut
+{
+    float4 scene : SV_Target0;
+    float4 copy  : SV_Target1;
+};
+
+EncodeMrtOut EncodeMrtPS(VSOutput input)
+{
+    const int2 coord = int2(input.position.xy);
+    const float4 value = gSource.Load(int3(coord, 0));
+    const float4 encoded = float4(Display(value.rgb), value.a);
+    EncodeMrtOut o;
+    o.scene = encoded;
+    o.copy = encoded;
+    return o;
+}
+
 float4 DecodePS(VSOutput input) : SV_Target
 {
     const int2 coord = int2(input.position.xy);
@@ -4205,6 +4283,7 @@ float4 DecodePS(VSOutput input) : SV_Target
    const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
    ComPtr<ID3DBlob> vertex_blob;
    ComPtr<ID3DBlob> encode_blob;
+   ComPtr<ID3DBlob> encode_mrt_blob;
    ComPtr<ID3DBlob> decode_blob;
    ComPtr<ID3DBlob> error_blob;
 
@@ -4224,6 +4303,11 @@ float4 DecodePS(VSOutput input) : SV_Target
    if (FAILED(result) || encode_blob == nullptr) {
       return false;
    }
+
+   error_blob.Reset();
+   (void)D3DCompile(source, std::strlen(source), "prismfx_scene_colour",
+                    nullptr, nullptr, "EncodeMrtPS", "ps_5_0", flags, 0,
+                    encode_mrt_blob.GetAddressOf(), error_blob.GetAddressOf());
 
    error_blob.Reset();
    result = D3DCompile(source, std::strlen(source), "prismfx_scene_colour",
@@ -4246,13 +4330,20 @@ float4 DecodePS(VSOutput input) : SV_Target
       return false;
    }
 
+   if (encode_mrt_blob != nullptr) {
+      (void)device->CreatePixelShader(encode_mrt_blob->GetBufferPointer(),
+         encode_mrt_blob->GetBufferSize(), nullptr,
+         scene_encode_mrt_pixel_shader.ReleaseAndGetAddressOf());
+   }
+
    scene_colour_ready = true;
    return true;
 }
 
 void MSEffectRuntime::Impl::draw_scene_colour(ID3D11PixelShader *pixel_shader,
                                               ID3D11ShaderResourceView *source_view,
-                                              ID3D11ShaderResourceView *original_view) {
+                                              ID3D11ShaderResourceView *original_view,
+                                              ID3D11RenderTargetView *second_target) {
    if (context == nullptr || pixel_shader == nullptr || source_view == nullptr
        || backbuffer_rtv == nullptr || rasterizer_state == nullptr
        || scene_colour_vertex_shader == nullptr) {
@@ -4267,9 +4358,9 @@ void MSEffectRuntime::Impl::draw_scene_colour(ID3D11PixelShader *pixel_shader,
    viewport.Height = static_cast<float>(desc.Height);
    viewport.MaxDepth = 1.0f;
 
-   ID3D11RenderTargetView *target = backbuffer_rtv.Get();
+   ID3D11RenderTargetView *targets[2] = {backbuffer_rtv.Get(), second_target};
    ID3D11ShaderResourceView *views[2] = {source_view, original_view};
-   context->OMSetRenderTargets(1, &target, nullptr);
+   context->OMSetRenderTargets(second_target != nullptr ? 2u : 1u, targets, nullptr);
    context->RSSetViewports(1, &viewport);
    context->RSSetState(rasterizer_state.Get());
    context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
@@ -4610,7 +4701,10 @@ void MSEffectRuntime::Impl::render_technique(Effect &effect, Technique &techniqu
 }
 
 void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
-   release_pass_bindings();
+   // Unbind SRVs/UAVs (to avoid RTV/SRV hazards) without redundantly clearing
+   // sampler slots on every pass; only clear RTVs when entering compute or when
+   // refreshing the backbuffer copy.
+   release_pass_srvs(pass.compute || (backbuffer_dirty && pass.reads_backbuffer));
 
    // Refresh the back-buffer copy only when a pass actually reads COLOR/BACKBUFFER.
    if (backbuffer_dirty && pass.reads_backbuffer) {
@@ -4672,7 +4766,7 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
       if (pass.cs_uses_samplers && !pass.resolved_samplers.empty()) {
          const UINT samp_count = static_cast<UINT>(pass.resolved_samplers.size());
          context->CSSetSamplers(0, samp_count, pass.resolved_samplers.data());
-         bound_cs_samplers = samp_count;
+         bound_cs_samplers = std::max(bound_cs_samplers, samp_count);
       }
 
       if (!pass.resolved_uavs.empty()) {
@@ -4733,12 +4827,18 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
       }
    }
 
-   D3D11_VIEWPORT viewport = {};
-   viewport.Width = static_cast<float>(pass.viewport_width != 0 ? pass.viewport_width : target_width);
-   viewport.Height = static_cast<float>(pass.viewport_height != 0 ? pass.viewport_height : target_height);
-   viewport.MinDepth = 0.0f;
-   viewport.MaxDepth = 1.0f;
-   context->RSSetViewports(1, &viewport);
+   const uint32_t vp_w = pass.viewport_width != 0 ? pass.viewport_width : target_width;
+   const uint32_t vp_h = pass.viewport_height != 0 ? pass.viewport_height : target_height;
+   if (cur_vp_w != vp_w || cur_vp_h != vp_h) {
+      D3D11_VIEWPORT viewport = {};
+      viewport.Width = static_cast<float>(vp_w);
+      viewport.Height = static_cast<float>(vp_h);
+      viewport.MinDepth = 0.0f;
+      viewport.MaxDepth = 1.0f;
+      context->RSSetViewports(1, &viewport);
+      cur_vp_w = vp_w;
+      cur_vp_h = vp_h;
+   }
 
    // Set per-frame invariant graphics state once instead of every pass.
    if (!frame_common_state_set) {
@@ -4818,11 +4918,11 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
       const UINT samp_count = static_cast<UINT>(pass.resolved_samplers.size());
       if (pass.vs_uses_samplers) {
          context->VSSetSamplers(0, samp_count, pass.resolved_samplers.data());
-         bound_vs_samplers = samp_count;
+         bound_vs_samplers = std::max(bound_vs_samplers, samp_count);
       }
       if (pass.ps_uses_samplers) {
          context->PSSetSamplers(0, samp_count, pass.resolved_samplers.data());
-         bound_ps_samplers = samp_count;
+         bound_ps_samplers = std::max(bound_ps_samplers, samp_count);
       }
    }
 

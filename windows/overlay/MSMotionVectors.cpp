@@ -125,27 +125,68 @@ bool build_camera_state(const CameraInput &input, std::uint64_t sequence, std::u
       out.back[index] = back[index];
    }
 
-   // View matrix: rows right/up/back + translation, bottom row [0 0 0 1].
-   float view[16] = {
-      input.world_to_view[0], input.world_to_view[1], input.world_to_view[2], input.world_to_view[3],
-      input.world_to_view[4], input.world_to_view[5], input.world_to_view[6], input.world_to_view[7],
-      input.world_to_view[8], input.world_to_view[9], input.world_to_view[10], input.world_to_view[11],
-      0.0f, 0.0f, 0.0f, 1.0f,
-   };
-   // Reversed-Z infinite-far projection, column-vector clip = P * view:
+   // Reversed-Z infinite-far projection multiplied directly with view (no 4x4 loop):
    //   clip.x = projection_x * view.x
    //   clip.y = projection_y * view.y
    //   clip.z = near_plane
    //   clip.w = -view.z
-   // so ndc.z = clip.z / clip.w = near / view distance: near = 1, sky/far = 0.
-   float projection[16] = {
-      input.projection_x, 0.0f, 0.0f, 0.0f,
-      0.0f, input.projection_y, 0.0f, 0.0f,
-      0.0f, 0.0f, 0.0f, input.near_plane,
-      0.0f, 0.0f, -1.0f, 0.0f,
+   const double px = static_cast<double>(input.projection_x);
+   const double py = static_cast<double>(input.projection_y);
+   const double near_p = static_cast<double>(input.near_plane);
+   out.view_proj[0]  = static_cast<float>(px * static_cast<double>(input.world_to_view[0]));
+   out.view_proj[1]  = static_cast<float>(px * static_cast<double>(input.world_to_view[1]));
+   out.view_proj[2]  = static_cast<float>(px * static_cast<double>(input.world_to_view[2]));
+   out.view_proj[3]  = static_cast<float>(px * static_cast<double>(input.world_to_view[3]));
+   out.view_proj[4]  = static_cast<float>(py * static_cast<double>(input.world_to_view[4]));
+   out.view_proj[5]  = static_cast<float>(py * static_cast<double>(input.world_to_view[5]));
+   out.view_proj[6]  = static_cast<float>(py * static_cast<double>(input.world_to_view[6]));
+   out.view_proj[7]  = static_cast<float>(py * static_cast<double>(input.world_to_view[7]));
+   out.view_proj[8]  = 0.0f;
+   out.view_proj[9]  = 0.0f;
+   out.view_proj[10] = 0.0f;
+   out.view_proj[11] = input.near_plane;
+   out.view_proj[12] = -input.world_to_view[8];
+   out.view_proj[13] = -input.world_to_view[9];
+   out.view_proj[14] = -input.world_to_view[10];
+   out.view_proj[15] = -input.world_to_view[11];
+
+   // Analytical inverse inv(P * V) = inv(V) * inv(P) in double precision using
+   // exact 3x3 cofactor inverse of R (handles slightly non-orthonormal R identically
+   // to Gauss-Jordan with ~10x fewer operations and zero pivoting loops).
+   const double r00 = input.world_to_view[0], r01 = input.world_to_view[1], r02 = input.world_to_view[2];
+   const double r10 = input.world_to_view[4], r11 = input.world_to_view[5], r12 = input.world_to_view[6];
+   const double r20 = input.world_to_view[8], r21 = input.world_to_view[9], r22 = input.world_to_view[10];
+   const double c00 = r11 * r22 - r12 * r21;
+   const double c01 = -(r10 * r22 - r12 * r20);
+   const double c02 = r10 * r21 - r11 * r20;
+   const double det = r00 * c00 + r01 * c01 + r02 * c02;
+   if (std::fabs(det) < 1e-12) return false;
+   const double inv_det = 1.0 / det;
+   const double s[3][3] = {
+      {c00 * inv_det, -(r01 * r22 - r02 * r21) * inv_det, (r01 * r12 - r02 * r11) * inv_det},
+      {c01 * inv_det,  (r00 * r22 - r02 * r20) * inv_det, -(r00 * r12 - r02 * r10) * inv_det},
+      {c02 * inv_det, -(r00 * r21 - r01 * r20) * inv_det, (r00 * r11 - r01 * r10) * inv_det},
    };
-   multiply4(projection, view, out.view_proj);
-   if (!invert_matrix4(out.view_proj, out.inv_view_proj)) return false;
+   const double dt0 = static_cast<double>(t0);
+   const double dt1 = static_cast<double>(t1);
+   const double dt2 = static_cast<double>(t2);
+   const double inv_px = 1.0 / px;
+   const double inv_py = 1.0 / py;
+   const double inv_near = 1.0 / near_p;
+   for (int row = 0; row < 3; ++row) {
+      const double p_row = -(s[row][0] * dt0 + s[row][1] * dt1 + s[row][2] * dt2);
+      out.inv_view_proj[row * 4 + 0] = static_cast<float>(s[row][0] * inv_px);
+      out.inv_view_proj[row * 4 + 1] = static_cast<float>(s[row][1] * inv_py);
+      out.inv_view_proj[row * 4 + 2] = static_cast<float>(p_row * inv_near);
+      out.inv_view_proj[row * 4 + 3] = static_cast<float>(-s[row][2]);
+   }
+   out.inv_view_proj[12] = 0.0f;
+   out.inv_view_proj[13] = 0.0f;
+   out.inv_view_proj[14] = static_cast<float>(inv_near);
+   out.inv_view_proj[15] = 0.0f;
+   for (float value : out.inv_view_proj) {
+      if (!finite(value)) return false;
+   }
    out.valid = true;
    out.input = input;
    out.sequence = sequence;
@@ -317,35 +358,37 @@ MotionVectorFrame CameraHistory::update(const CameraInput &input, bool new_colou
       }
    }
 
-   // Live identity check: the stub's own camera matrices must invert and
-   // reproduce the current screen coordinates when previous == current.
-   float product[16]{};
-   multiply4(next.view_proj, next.inv_view_proj, product);
-   float max_error = 0.0f;
-   for (int row = 0; row < 4; ++row) {
-      for (int column = 0; column < 4; ++column) {
-         const float expected = row == column ? 1.0f : 0.0f;
-         max_error = std::max(max_error, std::fabs(product[row * 4 + column] - expected));
+   // Live identity check: run on startup, every reset/resize, and every 64th valid
+   // frame (~1 Hz) instead of burning a 4x4 matrix multiply + 3 reprojections every frame.
+   if (reset || (diagnostics_.camera_valid_frames & 63u) == 1u) {
+      float product[16]{};
+      multiply4(next.view_proj, next.inv_view_proj, product);
+      float max_error = 0.0f;
+      for (int row = 0; row < 4; ++row) {
+         for (int column = 0; column < 4; ++column) {
+            const float expected = row == column ? 1.0f : 0.0f;
+            max_error = std::max(max_error, std::fabs(product[row * 4 + column] - expected));
+         }
       }
+      diagnostics_.identity_max_error = max_error;
+      MotionVectorFrame identity{};
+      identity.reset = false;
+      identity.has_depth = true;
+      identity.current_valid = true;
+      identity.previous_valid = true;
+      for (int index = 0; index < 16; ++index) {
+         identity.current_inv_view_proj[index] = next.inv_view_proj[index];
+         identity.previous_view_proj[index] = next.view_proj[index];
+      }
+      float mv_x = 0.0f;
+      float mv_y = 0.0f;
+      motion_vector_for_pixel(identity, 0.5f, 0.5f, 0.1f, mv_x, mv_y);
+      diagnostics_.identity_center = std::sqrt(mv_x * mv_x + mv_y * mv_y);
+      motion_vector_for_pixel(identity, 0.5f, 0.1f, 0.1f, mv_x, mv_y);
+      diagnostics_.identity_top = std::sqrt(mv_x * mv_x + mv_y * mv_y);
+      motion_vector_for_pixel(identity, 0.5f, 0.5f, 0.0f, mv_x, mv_y);
+      diagnostics_.identity_sky = std::sqrt(mv_x * mv_x + mv_y * mv_y);
    }
-   diagnostics_.identity_max_error = max_error;
-   MotionVectorFrame identity{};
-   identity.reset = false;
-   identity.has_depth = true;
-   identity.current_valid = true;
-   identity.previous_valid = true;
-   for (int index = 0; index < 16; ++index) {
-      identity.current_inv_view_proj[index] = next.inv_view_proj[index];
-      identity.previous_view_proj[index] = next.view_proj[index];
-   }
-   float mv_x = 0.0f;
-   float mv_y = 0.0f;
-   motion_vector_for_pixel(identity, 0.5f, 0.5f, 0.1f, mv_x, mv_y);
-   diagnostics_.identity_center = std::sqrt(mv_x * mv_x + mv_y * mv_y);
-   motion_vector_for_pixel(identity, 0.5f, 0.1f, 0.1f, mv_x, mv_y);
-   diagnostics_.identity_top = std::sqrt(mv_x * mv_x + mv_y * mv_y);
-   motion_vector_for_pixel(identity, 0.5f, 0.5f, 0.0f, mv_x, mv_y);
-   diagnostics_.identity_sky = std::sqrt(mv_x * mv_x + mv_y * mv_y);
 
    frame.reset = reset;
    if (reset) {

@@ -50,6 +50,8 @@ cbuffer MotionVectors : register(b0) {
    float4 currentInv3;
    // x = width, y = height, z = has paired depth, w = camera reset.
    float4 params;
+   // x = depthW, y = depthH, z = 1/width, w = 1/height (eliminates per-pixel GetDimensions).
+   float4 depthParams;
 };
 struct V { float4 position : SV_Position; };
 V vs(uint id : SV_VertexID) {
@@ -67,11 +69,14 @@ float4 mul_rows(float4 r0, float4 r1, float4 r2, float4 r3, float4 v) {
 P ps(V input) {
    P output;
    int2 pixel = int2(input.position.xy);
-   float2 uv = (float2(pixel) + 0.5) / float2(params.x, params.y);
-   uint dw = 0, dh = 0;
-   depthTexture.GetDimensions(dw, dh);
-   int2 depthPixel = clamp(int2(uv * float2(dw, dh)), int2(0, 0),
-      int2(max(1u, dw) - 1u, max(1u, dh) - 1u));
+   float2 uv = (float2(pixel) + 0.5) * depthParams.zw;
+   int2 depthPixel;
+   if (depthParams.x == params.x && depthParams.y == params.y) {
+      depthPixel = pixel;
+   } else {
+      depthPixel = clamp(int2(uv * depthParams.xy), int2(0, 0),
+         int2(max(1, (int)depthParams.x) - 1, max(1, (int)depthParams.y) - 1));
+   }
    float depth = params.z > 0.5 ? depthTexture.Load(int3(depthPixel, 0)) : 0.0;
    if (!(depth == depth) || abs(depth) > 1000.0) depth = 0.0;
    output.depth = depth;
@@ -103,7 +108,8 @@ P ps(V input) {
 }
 )";
 
-void fill_mv_constants(float out[40], const MotionVectorFrame &frame, UINT width, UINT height)
+void fill_mv_constants(float out[44], const MotionVectorFrame &frame,
+   UINT width, UINT height, UINT depthWidth, UINT depthHeight)
 {
    const float *c = frame.current_inv_view_proj;
    const float *p = frame.previous_view_proj;
@@ -130,6 +136,10 @@ void fill_mv_constants(float out[40], const MotionVectorFrame &frame, UINT width
    out[37] = static_cast<float>(height);
    out[38] = frame.has_depth ? 1.0f : 0.0f;
    out[39] = frame.reset ? 1.0f : 0.0f;
+   out[40] = static_cast<float>(depthWidth > 0 ? depthWidth : width);
+   out[41] = static_cast<float>(depthHeight > 0 ? depthHeight : height);
+   out[42] = width > 0 ? (1.0f / static_cast<float>(width)) : 0.0f;
+   out[43] = height > 0 ? (1.0f / static_cast<float>(height)) : 0.0f;
 }
 
 double qpc_frequency()
@@ -183,6 +193,7 @@ OverlayRender::~OverlayRender()
    uiTarget_.Reset();
    mvTargetView_.Reset();
    depthTargetView_.Reset();
+   clear_cached_scene_views();
    release_under_ui_mv_targets();
    interopPending_ = false;
    if (presenter_) presenter_->shutdown();
@@ -477,7 +488,7 @@ P ps(V input) {
    screen.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
    if (!succeeded(device_->CreateBuffer(&screen, nullptr, screenBuffer_.GetAddressOf()))) return false;
    D3D11_BUFFER_DESC motion{};
-   motion.ByteWidth = sizeof(float) * 40;  // reproj(16) + sky(16) + currentInv3(4) + params(4)
+   motion.ByteWidth = sizeof(float) * 44;  // reproj(16) + sky(16) + currentInv3(4) + params(4) + depthParams(4)
    motion.Usage = D3D11_USAGE_DYNAMIC;
    motion.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
    motion.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -572,8 +583,8 @@ void OverlayRender::render_motion_vectors()
    }
    D3D11_MAPPED_SUBRESOURCE mapped{};
    if (FAILED(context_->Map(mvBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
-   float values[40]{};
-   fill_mv_constants(values, mvFrame_, width_, height_);
+   float values[44]{};
+   fill_mv_constants(values, mvFrame_, width_, height_, width_, height_);
    std::memcpy(mapped.pData, values, sizeof(values));
    context_->Unmap(mvBuffer_.Get(), 0);
 
@@ -803,6 +814,7 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    cameraHistory_.note_resize();
    underUiCameraHistory_.note_resize();
    mvFrame_ = MotionVectorFrame{};
+   clear_cached_scene_views();
    release_under_ui_mv_targets();
    weatherSystem_.invalidate_external_views();
    underUiRayTraceTexture_ = nullptr;
@@ -886,10 +898,8 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    depthSrv.Texture2D.MipLevels = 1;
    if (!succeeded(device_->CreateDepthStencilView(outputDepth_.Get(), &depthView, outputDepthView_.GetAddressOf()))
       || !succeeded(device_->CreateShaderResourceView(outputDepth_.Get(), &depthSrv, outputDepthSrv_.GetAddressOf()))) return false;
-   // The frame-back depth lives beside the attachment, same shape so a copy is a
-   // copy: the client's surface is D32 or typeless.
-   if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, previousDepth_.GetAddressOf()))
-      || !succeeded(device_->CreateShaderResourceView(previousDepth_.Get(), &depthSrv, previousDepthSrv_.GetAddressOf()))) return false;
+   // previousDepth_ is allocated lazily in draw() only on legacy delayed-capture paths
+   // (saves 8.3 MB VRAM at 1080p / 33.2 MB at 4K on every normal client-colour session).
    width_ = widthUsed;
    height_ = heightUsed;
    windowHeight_ = height;
@@ -2158,8 +2168,8 @@ bool OverlayRender::prepare_under_ui_motion(std::uint64_t frame, bool depthReady
    if (FAILED(context_->Map(mvBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
       return false;
    }
-   float values[40]{};
-   fill_mv_constants(values, underUiMvFrame_, width_, height_);
+   float values[44]{};
+   fill_mv_constants(values, underUiMvFrame_, width_, height_, width_, height_);
    std::memcpy(mapped.pData, values, sizeof(values));
    context_->Unmap(mvBuffer_.Get(), 0);
 
@@ -2233,6 +2243,66 @@ bool OverlayRender::blit_srv_to_rtv(ID3D11ShaderResourceView *srcSrv,
    return true;
 }
 
+void OverlayRender::clear_cached_scene_views()
+{
+   for (auto &entry : sceneViewCache_) {
+      entry.srv.Reset();
+      entry.rtv.Reset();
+      entry.texture = nullptr;
+   }
+   sceneViewCacheNext_ = 0;
+}
+
+ID3D11ShaderResourceView *OverlayRender::cached_scene_srv(ID3D11Texture2D *tex)
+{
+   if (tex == nullptr || !device_) return nullptr;
+   for (auto &entry : sceneViewCache_) {
+      if (entry.texture == tex) {
+         if (!entry.srv) {
+            if (FAILED(device_->CreateShaderResourceView(tex, nullptr, entry.srv.GetAddressOf()))) {
+               return nullptr;
+            }
+         }
+         return entry.srv.Get();
+      }
+   }
+   auto &slot = sceneViewCache_[sceneViewCacheNext_];
+   sceneViewCacheNext_ = (sceneViewCacheNext_ + 1) % kSceneViewCacheSize;
+   slot.srv.Reset();
+   slot.rtv.Reset();
+   slot.texture = tex;
+   if (FAILED(device_->CreateShaderResourceView(tex, nullptr, slot.srv.GetAddressOf()))) {
+      slot.texture = nullptr;
+      return nullptr;
+   }
+   return slot.srv.Get();
+}
+
+ID3D11RenderTargetView *OverlayRender::cached_scene_rtv(ID3D11Texture2D *tex)
+{
+   if (tex == nullptr || !device_) return nullptr;
+   for (auto &entry : sceneViewCache_) {
+      if (entry.texture == tex) {
+         if (!entry.rtv) {
+            if (FAILED(device_->CreateRenderTargetView(tex, nullptr, entry.rtv.GetAddressOf()))) {
+               return nullptr;
+            }
+         }
+         return entry.rtv.Get();
+      }
+   }
+   auto &slot = sceneViewCache_[sceneViewCacheNext_];
+   sceneViewCacheNext_ = (sceneViewCacheNext_ + 1) % kSceneViewCacheSize;
+   slot.srv.Reset();
+   slot.rtv.Reset();
+   slot.texture = tex;
+   if (FAILED(device_->CreateRenderTargetView(tex, nullptr, slot.rtv.GetAddressOf()))) {
+      slot.texture = nullptr;
+      return nullptr;
+   }
+   return slot.rtv.Get();
+}
+
 bool OverlayRender::draw_standalone_motion(ID3D11RenderTargetView *mvRtv,
    ID3D11RenderTargetView *depthRtv, const MotionVectorFrame &uMv, UINT renderW, UINT renderH)
 {
@@ -2242,8 +2312,8 @@ bool OverlayRender::draw_standalone_motion(ID3D11RenderTargetView *mvRtv,
    }
    D3D11_MAPPED_SUBRESOURCE mapped{};
    if (FAILED(context_->Map(mvBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
-   float values[40]{};
-   fill_mv_constants(values, uMv, renderW, renderH);
+   float values[44]{};
+   fill_mv_constants(values, uMv, renderW, renderH, width_, height_);
    std::memcpy(mapped.pData, values, sizeof(values));
    context_->Unmap(mvBuffer_.Get(), 0);
    ID3D11RenderTargetView *targets[2] = {mvRtv, depthRtv};
@@ -2311,9 +2381,8 @@ bool OverlayRender::run_under_ui_dlaa(ID3D11Texture2D *sceneColour, std::uint64_
    if (!scaledDown && sceneDesc.Format == InteropPresenter::kFormat) {
       context_->CopyResource(view.colour, sceneColour);
    } else {
-      Pointer<ID3D11ShaderResourceView> srcSrv;
-      if (FAILED(device_->CreateShaderResourceView(sceneColour, nullptr, srcSrv.GetAddressOf()))
-          || !blit_scaled(srcSrv.Get(), view.colourRtv, renderW, renderH, scaledDown)) {
+      ID3D11ShaderResourceView *srcSrv = cached_scene_srv(sceneColour);
+      if (srcSrv == nullptr || !blit_scaled(srcSrv, view.colourRtv, renderW, renderH, scaledDown)) {
          presenter_->cancel_standalone_dlaa();
          underUiDlaaActive_ = false;
          return false;
@@ -2321,8 +2390,6 @@ bool OverlayRender::run_under_ui_dlaa(ID3D11Texture2D *sceneColour, std::uint64_
    }
 
    // 2. Compute 0-lag motion vectors + R32_FLOAT depth at renderW x renderH.
-   // Reuse the frame prepare_under_ui_motion already advanced and built the
-   // MOTION texture from; updating the history twice would produce zero motion.
    MotionVectorFrame uMv;
    if (underUiMvFrameReady_ && underUiMvSequence_ == frame) {
       uMv = underUiMvFrame_;
@@ -2330,17 +2397,21 @@ bool OverlayRender::run_under_ui_dlaa(ID3D11Texture2D *sceneColour, std::uint64_
       uMv = underUiCameraHistory_.update(cameraInput_, true, frame,
          static_cast<std::uint64_t>(GetTickCount64()), true);
    }
-   if (scaledDown) {
-      // Clear full-size shared MV/depth targets before drawing the renderW x
-      // renderH subrect so upscaler filter taps near the right/bottom border
-      // cannot sample stale previous-resolution vectors or depth.
-      const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      context_->ClearRenderTargetView(view.mvRtv, zero);
-      context_->ClearRenderTargetView(view.depthRtv, zero);
+   if (!scaledDown && underUiMvTextureReady_ && underUiMvSequence_ == frame
+       && underUiMvTexture_ && outputDepth_ && view.mv != nullptr && view.depth != nullptr) {
+      // Reuse already-rendered Under-UI MV texture + outputDepth_ via DMA copy (0 PS work!).
+      context_->CopyResource(view.mv, underUiMvTexture_.Get());
+      context_->CopyResource(view.depth, outputDepth_.Get());
+   } else {
+      if (scaledDown) {
+         const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+         context_->ClearRenderTargetView(view.mvRtv, zero);
+         context_->ClearRenderTargetView(view.depthRtv, zero);
+      }
+      (void)draw_standalone_motion(view.mvRtv, view.depthRtv, uMv, renderW, renderH);
    }
-   (void)draw_standalone_motion(view.mvRtv, view.depthRtv, uMv, renderW, renderH);
 
-   // 3. Evaluate NVIDIA DLSS (DLAA / Quality / Balanced / Performance / Ultra Perf / 1.5x SS) or AMD FSR 3.1 on D3D12.
+   // 3. Evaluate NVIDIA DLSS or AMD FSR 3.1 on D3D12.
    InteropPresenter::PresentParams params{};
    params.newColour = true;
    params.reset = uMv.reset;
@@ -2360,9 +2431,9 @@ bool OverlayRender::run_under_ui_dlaa(ID3D11Texture2D *sceneColour, std::uint64_
       if (sceneDesc.Format == InteropPresenter::kFormat) {
          context_->CopyResource(sceneColour, view.out);
       } else {
-         Pointer<ID3D11RenderTargetView> dstRtv;
-         if (SUCCEEDED(device_->CreateRenderTargetView(sceneColour, nullptr, dstRtv.GetAddressOf()))) {
-            (void)blit_scaled(view.outSrv, dstRtv.Get(), width_, height_, false);
+         ID3D11RenderTargetView *dstRtv = cached_scene_rtv(sceneColour);
+         if (dstRtv != nullptr) {
+            (void)blit_scaled(view.outSrv, dstRtv, width_, height_, false);
          }
       }
    }
@@ -2471,13 +2542,23 @@ bool OverlayRender::run_under_ui_raytracing(ID3D11Texture2D *sceneColour, std::u
       context_->CopyResource(view.colour, sceneColour);
       copiedIn = true;
    } else {
-      Pointer<ID3D11ShaderResourceView> srcSrv;
-      if (SUCCEEDED(device_->CreateShaderResourceView(sceneColour, nullptr, srcSrv.GetAddressOf()))) {
-         copiedIn = blit_srv_to_rtv(srcSrv.Get(), view.colourRtv, width_, height_, false);
+      ID3D11ShaderResourceView *srcSrv = cached_scene_srv(sceneColour);
+      if (srcSrv != nullptr) {
+         copiedIn = blit_srv_to_rtv(srcSrv, view.colourRtv, width_, height_, false);
       }
    }
-   if (!copiedIn
-       || !draw_standalone_motion(view.mvRtv, view.depthRtv, underUiMvFrame_, width_, height_)) {
+   bool mvCopied = false;
+   if (copiedIn) {
+      if (underUiMvTextureReady_ && underUiMvSequence_ == frame
+          && underUiMvTexture_ && outputDepth_ && view.mv != nullptr && view.depth != nullptr) {
+         context_->CopyResource(view.mv, underUiMvTexture_.Get());
+         context_->CopyResource(view.depth, outputDepth_.Get());
+         mvCopied = true;
+      } else {
+         mvCopied = draw_standalone_motion(view.mvRtv, view.depthRtv, underUiMvFrame_, width_, height_);
+      }
+   }
+   if (!copiedIn || !mvCopied) {
       presenter_->cancel_standalone_dlaa();
       return false;
    }
@@ -2512,9 +2593,9 @@ bool OverlayRender::run_under_ui_raytracing(ID3D11Texture2D *sceneColour, std::u
       } else if (sceneDesc.Format == InteropPresenter::kFormat) {
          context_->CopyResource(sceneColour, view.out);
       } else {
-         Pointer<ID3D11RenderTargetView> dstRtv;
-         if (SUCCEEDED(device_->CreateRenderTargetView(sceneColour, nullptr, dstRtv.GetAddressOf()))) {
-            (void)blit_srv_to_rtv(view.outSrv, dstRtv.Get(), width_, height_, false);
+         ID3D11RenderTargetView *dstRtv = cached_scene_rtv(sceneColour);
+         if (dstRtv != nullptr) {
+            (void)blit_srv_to_rtv(view.outSrv, dstRtv, width_, height_, false);
          }
       }
    }
@@ -2528,10 +2609,10 @@ bool OverlayRender::run_under_ui_dlaa_and_raytracing(ID3D11Texture2D *sceneColou
    if (rtRanOut != nullptr) *rtRanOut = false;
    underUiRayTraceTexture_ = nullptr;
    underUiRayTraceGiTexture_ = nullptr;
-   // NativeAA (100%) shares the exact same full-resolution MV/Depth buffers as
-   // Hardware DXR, so fuse both into ONE D3D11->D3D12 submission (zero mid-frame
-   // CPU wait, zero duplicate MV pass, zero intermediate scene copies!).
-   const bool canFuse = (upscaleMode_ == UpscaleMode::NativeAA)
+   // Fuse ALL upscale modes (NativeAA, Quality, Balanced, Performance, UltraPerf,
+   // and 1.5x Supersample) with Hardware DXR in ONE D3D11->D3D12 submission:
+   // eliminates the mid-frame Flush, fence stall, and 33.2 MB BGRA<->RGBA round-trip!
+   const bool canFuse = dlaaLiveEnabled_ && (upscaleMode_ != UpscaleMode::Off)
       && raytracing_available() && presenter_ != nullptr && presenter_->dlaa_supported()
       && sceneColour != nullptr && outputDepthSrv_ != nullptr
       && mvPixel_ != nullptr && mvBuffer_ != nullptr && vertex_ != nullptr
@@ -2556,25 +2637,50 @@ bool OverlayRender::run_under_ui_dlaa_and_raytracing(ID3D11Texture2D *sceneColou
       return rtRan;
    }
 
+   UINT renderW = width_;
+   UINT renderH = height_;
+   UINT outW = width_;
+   UINT outH = height_;
+   compute_upscale_dimensions(upscaleMode_, width_, height_, renderW, renderH, outW, outH);
+   const bool scaledDown = (renderW != width_ || renderH != height_);
+
    const bool needRtLayer = (rtLayerMask != 0u) && ((rtLayerMask & 1u) != 0u);
    const bool needRtGiLayer = (rtLayerMask & 2u) != 0u;
    InteropPresenter::StandaloneDlaaView view{};
-   if (!presenter_->begin_standalone_raytracing(view, /*needOut=*/true, needRtLayer, needRtGiLayer)) {
+   if (!presenter_->begin_standalone_raytracing(view, /*needOut=*/true, needRtLayer, needRtGiLayer, scaledDown)) {
       underUiDlaaActive_ = false;
       return false;
    }
    bool copiedIn = false;
-   if (sceneDesc.Format == InteropPresenter::kFormat) {
+   if (!scaledDown && sceneDesc.Format == InteropPresenter::kFormat) {
       context_->CopyResource(view.colour, sceneColour);
       copiedIn = true;
    } else {
-      Pointer<ID3D11ShaderResourceView> srcSrv;
-      if (SUCCEEDED(device_->CreateShaderResourceView(sceneColour, nullptr, srcSrv.GetAddressOf()))) {
-         copiedIn = blit_srv_to_rtv(srcSrv.Get(), view.colourRtv, width_, height_, false);
+      ID3D11ShaderResourceView *srcSrv = cached_scene_srv(sceneColour);
+      if (srcSrv != nullptr) {
+         copiedIn = blit_srv_to_rtv(srcSrv, view.colourRtv, renderW, renderH, scaledDown);
       }
    }
-   if (!copiedIn
-       || !draw_standalone_motion(view.mvRtv, view.depthRtv, underUiMvFrame_, width_, height_)) {
+   bool mvReady = false;
+   if (copiedIn) {
+      // Full-res MV + Depth for Hardware DXR (and NativeAA / Supersample upscaler).
+      if (underUiMvTextureReady_ && underUiMvSequence_ == frame
+          && underUiMvTexture_ && outputDepth_ && view.mv != nullptr && view.depth != nullptr) {
+         context_->CopyResource(view.mv, underUiMvTexture_.Get());
+         context_->CopyResource(view.depth, outputDepth_.Get());
+         mvReady = true;
+      } else {
+         mvReady = draw_standalone_motion(view.mvRtv, view.depthRtv, underUiMvFrame_, width_, height_);
+      }
+      // Scaled MV + Depth for Quality/Balanced/Performance/UltraPerf upscaler.
+      if (mvReady && scaledDown && view.scaledMvRtv != nullptr && view.scaledDepthRtv != nullptr) {
+         const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+         context_->ClearRenderTargetView(view.scaledMvRtv, zero);
+         context_->ClearRenderTargetView(view.scaledDepthRtv, zero);
+         mvReady = draw_standalone_motion(view.scaledMvRtv, view.scaledDepthRtv, underUiMvFrame_, renderW, renderH);
+      }
+   }
+   if (!copiedIn || !mvReady) {
       presenter_->cancel_standalone_dlaa();
       underUiDlaaActive_ = false;
       return false;
@@ -2585,9 +2691,9 @@ bool OverlayRender::run_under_ui_dlaa_and_raytracing(ID3D11Texture2D *sceneColou
    params.reset = underUiMvFrame_.reset;
    params.hasDepth = underUiMvFrame_.has_depth;
    params.dlaaEnabled = true;
-   params.upscaleMode = UpscaleMode::NativeAA;
-   params.renderWidth = width_;
-   params.renderHeight = height_;
+   params.upscaleMode = upscaleMode_;
+   params.renderWidth = renderW;
+   params.renderHeight = renderH;
    params.mvFrame = &underUiMvFrame_;
    params.currentCamera = &underUiCameraHistory_.current();
    params.previousCamera = &underUiCameraHistory_.previous();
@@ -2615,9 +2721,9 @@ bool OverlayRender::run_under_ui_dlaa_and_raytracing(ID3D11Texture2D *sceneColou
       if (sceneDesc.Format == InteropPresenter::kFormat) {
          context_->CopyResource(sceneColour, view.out);
       } else {
-         Pointer<ID3D11RenderTargetView> dstRtv;
-         if (SUCCEEDED(device_->CreateRenderTargetView(sceneColour, nullptr, dstRtv.GetAddressOf()))) {
-            (void)blit_srv_to_rtv(view.outSrv, dstRtv.Get(), width_, height_, false);
+         ID3D11RenderTargetView *dstRtv = cached_scene_rtv(sceneColour);
+         if (dstRtv != nullptr) {
+            (void)blit_srv_to_rtv(view.outSrv, dstRtv, width_, height_, false);
          }
       }
    }
@@ -3218,9 +3324,25 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // the 2 FPS report. Bands are now reserved for an exposed attachment with a
    // reconstruction and nothing better to bind.
    if (depthCopied || haveShared || clientColour_ || depthBinding == nullptr || !exposeDriverDepth) {
-      context_->RSSetViewports(1, &full);
-      context_->Draw(3, 0);
-      lastDepthBands_ = 1;
+      // Under-UI + Interop fast path when no present-time MV or driver depth is needed:
+      // skip writing 16.6 MB/frame of unused SV_Depth into outputDepth_ (and use
+      // direct DMA CopyResource when source colour is 1:1 RGBA8!).
+      const bool skipUnderUiDepthWrite = interop && underUi && !needPresentMv && !exposeDriverDepth;
+      if (skipUnderUiDepthWrite && pointScene && !upscale_ && !downscale_ && !sharpenOutput_
+          && !ringColour && haveColour && color_ && interopColourTex_
+          && colorFormat_ == InteropPresenter::kFormat) {
+         context_->CopyResource(interopColourTex_.Get(), color_.Get());
+         lastDepthBands_ = 1;
+      } else {
+         if (skipUnderUiDepthWrite && pointScene && !upscale_ && !downscale_ && !sharpenOutput_) {
+            context_->OMSetRenderTargets(1, &output, nullptr);
+            context_->OMSetDepthStencilState(depthOffState_.Get(), 0);
+            context_->PSSetShader(pixelFinal_.Get(), nullptr, 0);
+         }
+         context_->RSSetViewports(1, &full);
+         context_->Draw(3, 0);
+         lastDepthBands_ = 1;
+      }
    } else {
       constexpr UINT kDepthBands = 32;
       for (UINT band = 0; band < kDepthBands; ++band) {

@@ -791,6 +791,8 @@ public:
          if (error != nullptr) *error = "Streamline proxy CreateCommandQueue failed";
          return false;
       }
+      nativeDevice_ = nativeDevice.Get();
+      queue_ = queue;
 
       Microsoft::WRL::ComPtr<IDXGIFactory2> nativeFactory;
       if (!create_system_dxgi_factory2(nativeFactory, error)) {
@@ -840,6 +842,9 @@ public:
          (void)api_.slFreeResources(sl::kFeatureDLSS, viewport_);
          (void)api_.slFreeResources(sl::kFeatureDLSS, dlaaViewport_);
       }
+      dlssgOptsCached_ = false;
+      presentDlssCached_ = false;
+      standaloneDlssCached_ = false;
       active_ = false;
       generatingThisFrame_ = false;
       wasGenerating_ = false;
@@ -937,20 +942,31 @@ public:
       const uint32_t requestedGen = input.numFramesToGenerate > 0 ? input.numFramesToGenerate : 1u;
       const uint32_t maxGen = maxFramesToGenerate_ > 0 ? maxFramesToGenerate_ : 1u;
       const uint32_t clampedGen = requestedGen < maxGen ? requestedGen : maxGen;
-      sl::DLSSGOptions opts{};
-      opts.mode = dlssgValid ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
-      opts.numFramesToGenerate = clampedGen;
-      opts.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
-      opts.numBackBuffers = backBufferCount_;
-      opts.mvecDepthWidth = input.width;
-      opts.mvecDepthHeight = input.height;
-      opts.colorWidth = input.width;
-      opts.colorHeight = input.height;
-      opts.colorBufferFormat = static_cast<uint32_t>(format_);
-      opts.mvecBufferFormat = static_cast<uint32_t>(DXGI_FORMAT_R16G16_FLOAT);
-      opts.depthBufferFormat = static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT);
-
-      const sl::Result optRes = api_.slDLSSGSetOptions(viewport_, opts);
+      const sl::DLSSGMode targetDlssgMode = dlssgValid ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
+      sl::Result optRes = sl::Result::eOk;
+      if (!dlssgOptsCached_ || lastDlssgMode_ != targetDlssgMode || lastDlssgNumGen_ != clampedGen
+          || lastDlssgW_ != input.width || lastDlssgH_ != input.height) {
+         sl::DLSSGOptions opts{};
+         opts.mode = targetDlssgMode;
+         opts.numFramesToGenerate = clampedGen;
+         opts.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+         opts.numBackBuffers = backBufferCount_;
+         opts.mvecDepthWidth = input.width;
+         opts.mvecDepthHeight = input.height;
+         opts.colorWidth = input.width;
+         opts.colorHeight = input.height;
+         opts.colorBufferFormat = static_cast<uint32_t>(format_);
+         opts.mvecBufferFormat = static_cast<uint32_t>(DXGI_FORMAT_R16G16_FLOAT);
+         opts.depthBufferFormat = static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT);
+         optRes = api_.slDLSSGSetOptions(viewport_, opts);
+         if (optRes == sl::Result::eOk) {
+            dlssgOptsCached_ = true;
+            lastDlssgMode_ = targetDlssgMode;
+            lastDlssgNumGen_ = clampedGen;
+            lastDlssgW_ = input.width;
+            lastDlssgH_ = input.height;
+         }
+      }
       (void)api_.slPCLSetMarker(sl::PCLMarker::eRenderSubmitEnd, *currentToken_);
       (void)api_.slPCLSetMarker(sl::PCLMarker::ePresentStart, *currentToken_);
 
@@ -992,18 +1008,9 @@ public:
       const UINT outW = input.outputWidth > 0 ? input.outputWidth : input.width;
       const UINT outH = input.outputHeight > 0 ? input.outputHeight : input.height;
 
-      sl::DLSSOptions dlssOpts{};
-      dlssOpts.mode = to_sl_dlss_mode(mode);
-      dlssOpts.outputWidth = outW;
-      dlssOpts.outputHeight = outH;
-      dlssOpts.colorBuffersHDR = sl::Boolean::eFalse;
-      dlssOpts.useAutoExposure = sl::Boolean::eTrue;
-      dlssOpts.dlaaPreset = sl::DLSSPreset::ePresetK;
-      dlssOpts.qualityPreset = sl::DLSSPreset::ePresetK;
-      dlssOpts.balancedPreset = sl::DLSSPreset::ePresetK;
-      dlssOpts.performancePreset = sl::DLSSPreset::ePresetM;
-      dlssOpts.ultraPerformancePreset = sl::DLSSPreset::ePresetL;
-      if (api_.slDLSSSetOptions(viewport_, dlssOpts) != sl::Result::eOk) {
+      const sl::DLSSMode slMode = to_sl_dlss_mode(mode);
+      if (!ensure_dlss_options(viewport_, slMode, outW, outH,
+             presentDlssCached_, presentDlssMode_, presentDlssOutW_, presentDlssOutH_)) {
          return false;
       }
 
@@ -1094,18 +1101,9 @@ public:
          return false;
       }
 
-      sl::DLSSOptions dlssOpts{};
-      dlssOpts.mode = to_sl_dlss_mode(mode);
-      dlssOpts.outputWidth = outW;
-      dlssOpts.outputHeight = outH;
-      dlssOpts.colorBuffersHDR = sl::Boolean::eFalse;
-      dlssOpts.useAutoExposure = sl::Boolean::eTrue;
-      dlssOpts.dlaaPreset = sl::DLSSPreset::ePresetK;
-      dlssOpts.qualityPreset = sl::DLSSPreset::ePresetK;
-      dlssOpts.balancedPreset = sl::DLSSPreset::ePresetK;
-      dlssOpts.performancePreset = sl::DLSSPreset::ePresetM;
-      dlssOpts.ultraPerformancePreset = sl::DLSSPreset::ePresetL;
-      if (api_.slDLSSSetOptions(dlaaViewport_, dlssOpts) != sl::Result::eOk) {
+      const sl::DLSSMode slMode = to_sl_dlss_mode(mode);
+      if (!ensure_dlss_options(dlaaViewport_, slMode, outW, outH,
+             standaloneDlssCached_, standaloneDlssMode_, standaloneDlssOutW_, standaloneDlssOutH_)) {
          return false;
       }
 
@@ -1194,6 +1192,8 @@ public:
          before_resize();
          deviceReady_ = false;
       }
+      queue_.Reset();
+      nativeDevice_ = nullptr;
       proxyFactory_.Reset();
       proxyDevice_.Reset();
       if (slInitialized_ && api_.slShutdown != nullptr) {
@@ -1233,6 +1233,57 @@ public:
    }
 
 private:
+   void drain_gpu_queue()
+   {
+      if (nativeDevice_ == nullptr || !queue_) return;
+      Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+      if (FAILED(nativeDevice_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())))) return;
+      HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      if (ev == nullptr) return;
+      if (SUCCEEDED(queue_->Signal(fence.Get(), 1))) {
+         if (fence->GetCompletedValue() < 1) {
+            if (SUCCEEDED(fence->SetEventOnCompletion(1, ev))) {
+               WaitForSingleObject(ev, 2000);
+            }
+         }
+      }
+      CloseHandle(ev);
+   }
+
+   bool ensure_dlss_options(sl::ViewportHandle vp, sl::DLSSMode slMode, UINT outW, UINT outH,
+      bool &cached, sl::DLSSMode &lastMode, UINT &lastOutW, UINT &lastOutH)
+   {
+      if (cached && lastMode == slMode && lastOutW == outW && lastOutH == outH) {
+         return true;
+      }
+      if (cached) {
+         // Free the previous DLSS mode/resolution's NGX model/scratch VRAM before
+         // switching modes so repeated mode changes never accumulate gigabytes of VRAM.
+         drain_gpu_queue();
+         (void)api_.slFreeResources(sl::kFeatureDLSS, vp);
+         cached = false;
+      }
+      sl::DLSSOptions dlssOpts{};
+      dlssOpts.mode = slMode;
+      dlssOpts.outputWidth = outW;
+      dlssOpts.outputHeight = outH;
+      dlssOpts.colorBuffersHDR = sl::Boolean::eFalse;
+      dlssOpts.useAutoExposure = sl::Boolean::eTrue;
+      dlssOpts.dlaaPreset = sl::DLSSPreset::ePresetK;
+      dlssOpts.qualityPreset = sl::DLSSPreset::ePresetK;
+      dlssOpts.balancedPreset = sl::DLSSPreset::ePresetK;
+      dlssOpts.performancePreset = sl::DLSSPreset::ePresetM;
+      dlssOpts.ultraPerformancePreset = sl::DLSSPreset::ePresetL;
+      if (api_.slDLSSSetOptions(vp, dlssOpts) != sl::Result::eOk) {
+         return false;
+      }
+      cached = true;
+      lastMode = slMode;
+      lastOutW = outW;
+      lastOutH = outH;
+      return true;
+   }
+
    static sl::DLSSMode to_sl_dlss_mode(UpscaleMode mode)
    {
       switch (mode) {
@@ -1249,10 +1300,25 @@ private:
 
    std::filesystem::path pluginDir_;
    StreamlineApi api_{};
+   ID3D12Device *nativeDevice_ = nullptr;
+   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
    Microsoft::WRL::ComPtr<ID3D12Device> proxyDevice_;
    Microsoft::WRL::ComPtr<IDXGIFactory2> proxyFactory_;
    sl::ViewportHandle viewport_{0};
    sl::ViewportHandle dlaaViewport_{1};
+   bool dlssgOptsCached_ = false;
+   sl::DLSSGMode lastDlssgMode_ = sl::DLSSGMode::eOff;
+   std::uint32_t lastDlssgNumGen_ = 0;
+   UINT lastDlssgW_ = 0;
+   UINT lastDlssgH_ = 0;
+   bool presentDlssCached_ = false;
+   sl::DLSSMode presentDlssMode_ = sl::DLSSMode::eOff;
+   UINT presentDlssOutW_ = 0;
+   UINT presentDlssOutH_ = 0;
+   bool standaloneDlssCached_ = false;
+   sl::DLSSMode standaloneDlssMode_ = sl::DLSSMode::eOff;
+   UINT standaloneDlssOutW_ = 0;
+   UINT standaloneDlssOutH_ = 0;
    sl::FrameToken *currentToken_ = nullptr;
    uint32_t frameIndex_ = 0;
    UINT width_ = 0;

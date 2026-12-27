@@ -160,20 +160,27 @@ Presets use PrismShade's format: `Techniques=Name@File.fx,...`,
   the exact VS/PS/CS SRV, sampler, constant buffer, UAV, and RTV ranges actually
   used by loaded effects. Per-pass targets, texture bindings, sampler arrays,
   `reads_backbuffer`, and mip-autogen flags are pre-resolved at `build_effect()`,
-  backbuffer `CopyResource` is deferred until a pass actually reads `COLOR`,
-  unchanged constant buffers skip `Map`/`Unmap`, and `uses_depth()` /
+  consecutive graphics passes skip redundant sampler/RTV clears and unchanged
+  viewports, backbuffer `CopyResource` is deferred until a pass actually reads
+  `COLOR`, Under-UI linear-to-sRGB `EncodeMrtPS` writes both `color` and
+  `color_copy` in one pass (eliminating two full-screen `CopyResource` blits per
+  frame), unchanged constant buffers skip `Map`/`Unmap`, and `uses_depth()` /
   `uses_motion()` / `uses_raytrace_mask()` read a lock-free atomic bitmask.
 - Compiled shader blobs are cached on disk under `IntermediateCachePath` (keyed
   by 128-bit request hash plus per-dependency `(path, size, mtime)` validation for
   the `.fx` and all `#include`s), checked before spawning the 64 MiB parser
   thread; intermediate `entry_points` bytecode/assembly is dropped immediately
   after D3D11 shader creation.
-- Steady effects reproject the previous frame with the measured camera, share a
-  single pair of spatial scratch targets across runs, and release all Steady
+- Steady effects (`MSSteady`) run LDS-cached SM 5.0 compute shaders
+  (`cs_steady_across` 64×1, `cs_steady_down` 8×16, unrolled `FIXED_REACH`
+  permutations) plus a single fused MRT `ps_steady_over_time_apply` pass with
+  CPU-precomputed relative camera reprojection (`cbuffer SteadyDerived`), share
+  a single pair of spatial scratch targets across runs, and release all Steady
   VRAM immediately via `trim(0)` when disabled. The measured FOV expires after
   500 ms without a fresh camera. Real Distances converts depth to metric
-  distance, but MXAO and Zeal_RimLight keep raw depth on purpose: metric depth
-  rescales their AO radius and normals by 5-8x.
+  distance via direct 1:1 `raw_depth.Load()`, while MXAO and Zeal_RimLight keep
+  raw depth on purpose: metric depth rescales their AO radius and normals by
+  5-8x.
 
 ## Special uniforms
 

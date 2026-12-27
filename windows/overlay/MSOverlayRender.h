@@ -381,6 +381,9 @@ private:
       UINT dstW, UINT dstH, bool bilinear);
    bool draw_standalone_motion(ID3D11RenderTargetView *mvRtv, ID3D11RenderTargetView *depthRtv,
       const MotionVectorFrame &uMv, UINT renderW, UINT renderH);
+   ID3D11ShaderResourceView *cached_scene_srv(ID3D11Texture2D *tex);
+   ID3D11RenderTargetView *cached_scene_rtv(ID3D11Texture2D *tex);
+   void clear_cached_scene_views();
    bool succeeded(HRESULT result) { lastResult_ = result; return SUCCEEDED(result); }
    HRESULT lastResult_ = S_OK;
    bool frameLatencyLimited_ = false;
@@ -662,6 +665,14 @@ private:
    std::uint64_t ringRequests_ = 0;
    std::uint64_t ringLayouts_ = 0;
    std::uint64_t ringClientEntries_ = 0;
+   struct CachedSceneView {
+      ID3D11Texture2D *texture = nullptr;
+      Pointer<ID3D11ShaderResourceView> srv;
+      Pointer<ID3D11RenderTargetView> rtv;
+   };
+   static constexpr std::size_t kSceneViewCacheSize = 4;
+   CachedSceneView sceneViewCache_[kSceneViewCacheSize]{};
+   std::size_t sceneViewCacheNext_ = 0;
    WeatherSystem weatherSystem_;
 };
 

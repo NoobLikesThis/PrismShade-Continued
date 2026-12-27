@@ -58,18 +58,19 @@ struct RayTracingFrameParams {
 //      - Live slot (mask 0x01, FORCE_OPAQUE, PREFER_FAST_BUILD) runs 100% in fixed-function
 //        RT Core hardware with zero shader callbacks.
 //      - Up to 7 cached world-space keyframe BLASes (mask 0x02, PREFER_FAST_TRACE)
-//        run inline live-depth free-space carving clamped to the live hit TMax.
-//   2. Checkerboard 2x1 native-sharpness reflections (TraceReflections, cs_6_5 RayQuery)
+//        run ALU-first candidate culling and inline live-depth free-space carving.
+//   2. Full-resolution LDS-cached reflections (TraceReflections, cs_6_5 RayQuery)
 //      + Half-resolution 2x2 Bayer diffuse GI/AO (TraceGiAo, cs_6_5 RayQuery).
-//   3. Persistent 64x32x64 toroidal 3D World-Space Radiance Voxel Clipmap +
-//      256x256 360-degree World-Space Octahedral Sky Probe fallbacks.
-//   4. LDS-cached full-resolution edge-aware checkerboard reconstruction, joint
-//      bilateral GI/AO upsampling, motion-vector temporal denoiser, and physical
-//      composite onto unblurred live ColourTex.
+//   3. Persistent 256x256 360-degree World-Space Octahedral Sky/Environment Probe
+//      with 1-threadgroup ring precomputation (ComputeSkyProbeRing + CompleteSkyProbe).
+//   4. Compile-time specialized LDS-cached bilateral denoise & composite permutations
+//      (composite / reflection-only / GI-only / both-layers) with 7x7 half-res GI LDS cache.
 class RayTracingRenderer {
 public:
    static constexpr UINT kKeyframeSlots = 8;
    static constexpr UINT kUploadFrames = 2;
+   static constexpr UINT kDescriptorsPerFrame = 56;
+   static constexpr UINT kDescriptorCount = kDescriptorsPerFrame * kUploadFrames;
 
    RayTracingRenderer();
    ~RayTracingRenderer();
@@ -104,11 +105,19 @@ private:
       bool valid = false;
    };
 
+   struct CachedDescriptor {
+      const void *resource = nullptr;
+      DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+      UINT param = 0;
+      std::uint8_t kind = 0;  // 0=empty, 1=tex2d_srv, 2=tex2d_uav, 3=tlas, 4=buf_uav
+   };
+
    bool ensure_size(UINT width, UINT height, std::string *reason);
    bool ensure_refl_resources(std::string *reason);
    bool ensure_gi_resources(std::string *reason);
    bool ensure_world_caches(std::string *reason);
    void invalidate_world_cache();
+   void invalidate_descriptor_cache();
    void release_pipeline();
    UINT pick_next_live_slot(const float camPos[3], const float camForward[3]) const;
    bool should_keep_as_keyframe(const float camPos[3], const float camForward[3]) const;
@@ -116,44 +125,39 @@ private:
    Microsoft::WRL::ComPtr<ID3D12Device5> device_;
    Microsoft::WRL::ComPtr<ID3D12RootSignature> computeRoot_;
    Microsoft::WRL::ComPtr<ID3D12RootSignature> rtRoot_;
-   Microsoft::WRL::ComPtr<ID3D12PipelineState> buildVerticesPso_;
-   Microsoft::WRL::ComPtr<ID3D12PipelineState> buildIndicesPso_;
+   Microsoft::WRL::ComPtr<ID3D12PipelineState> buildDepthMeshPso_;
    Microsoft::WRL::ComPtr<ID3D12PipelineState> copyKeyframePso_;
-   Microsoft::WRL::ComPtr<ID3D12PipelineState> clearWorldCachePso_;
+   Microsoft::WRL::ComPtr<ID3D12PipelineState> clearSkyProbePso_;
    Microsoft::WRL::ComPtr<ID3D12PipelineState> updateSkyProbePso_;
+   Microsoft::WRL::ComPtr<ID3D12PipelineState> computeSkyRingPso_;
    Microsoft::WRL::ComPtr<ID3D12PipelineState> completeSkyProbePso_;
-   Microsoft::WRL::ComPtr<ID3D12PipelineState> injectVoxelsPso_;
-   Microsoft::WRL::ComPtr<ID3D12PipelineState> scrollClearVoxelsPso_;
    Microsoft::WRL::ComPtr<ID3D12PipelineState> traceReflPso_;
    Microsoft::WRL::ComPtr<ID3D12PipelineState> traceGiAoPso_;
-   Microsoft::WRL::ComPtr<ID3D12PipelineState> denoiseCompositePso_;
+   Microsoft::WRL::ComPtr<ID3D12PipelineState> denoisePso_[4];
    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
    UINT descriptorSize_ = 0;
+   std::array<CachedDescriptor, kDescriptorCount> descriptorCache_{};
 
    // Double-buffered upload resources (persistently mapped) so pipelined GPU frames never race on CPU writes.
    Microsoft::WRL::ComPtr<ID3D12Resource> constants_[kUploadFrames];
    Microsoft::WRL::ComPtr<ID3D12Resource> keyframeConstants_[kUploadFrames];
-   Microsoft::WRL::ComPtr<ID3D12Resource> scrollConstants_[kUploadFrames];
    Microsoft::WRL::ComPtr<ID3D12Resource> instanceBuffer_[kUploadFrames];
    void *constantsMapped_[kUploadFrames] = {nullptr, nullptr};
    void *keyframeConstantsMapped_[kUploadFrames] = {nullptr, nullptr};
-   void *scrollConstantsMapped_[kUploadFrames] = {nullptr, nullptr};
    void *instanceBufferMapped_[kUploadFrames] = {nullptr, nullptr};
 
-   // Persistent world-space caches (size-independent) + 1x1 dummy textures for inactive lazy layers.
+   // Persistent world-space sky probe caches (size-independent) + 1x1 dummy textures for inactive lazy layers.
    Microsoft::WRL::ComPtr<ID3D12Resource> skyProbe_;
    Microsoft::WRL::ComPtr<ID3D12Resource> skyProbeResolved_;
-   Microsoft::WRL::ComPtr<ID3D12Resource> voxelGrid_;
+   Microsoft::WRL::ComPtr<ID3D12Resource> skyRingBuf_;
    Microsoft::WRL::ComPtr<ID3D12Resource> dummySrvTex_;
    Microsoft::WRL::ComPtr<ID3D12Resource> dummyUavTex_;
    D3D12_RESOURCE_STATES skyProbeState_ = D3D12_RESOURCE_STATE_COMMON;
    D3D12_RESOURCE_STATES skyProbeResolvedState_ = D3D12_RESOURCE_STATE_COMMON;
-   D3D12_RESOURCE_STATES voxelGridState_ = D3D12_RESOURCE_STATE_COMMON;
+   D3D12_RESOURCE_STATES skyRingBufState_ = D3D12_RESOURCE_STATE_COMMON;
    bool worldCachesReady_ = false;
    bool worldCachesNeedClear_ = true;
    bool skyProbeResolvedValid_ = false;
-   int voxelCellOrigin_[3] = {0, 0, 0};
-   bool voxelOriginValid_ = false;
 
    // Per-size buffers (rebuilt on resolution change).
    std::array<KeyframeSlot, kKeyframeSlots> keyframes_{};

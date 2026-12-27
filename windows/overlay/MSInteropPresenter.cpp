@@ -17,8 +17,8 @@ Texture2D<float2> motion : register(t2);
 Texture2D<float> depthTex : register(t3);
 SamplerState linearSampler : register(s0);
 cbuffer Flags : register(b0) {
-   // x = mode (>0.5 MV debug, <-0.5 scene-only downsample), y = camera reset / outW,
-   // z = valid depth / outH, w = +flow amplify when UI has content, -flow amplify when UI is empty.
+   // x = mode (>0.75 MV debug, >0.25 linear downsample+composite, <-0.5 pure linear downsample, else 1:1 load),
+   // y = camera reset, z = valid depth, w = +flow amplify when UI has content, -flow amplify when UI is empty.
    float4 flags;
 };
 struct VOut {
@@ -33,20 +33,16 @@ VOut vs(uint id : SV_VertexID) {
    return o;
 }
 float4 ps(VOut input) : SV_Target {
-   int2 pixel = int2(input.pos.xy);
    if (flags.x < -0.5f) {
       // Pure linear downsample (used for 1.5x Supersampling -> native output).
       return float4(scene.SampleLevel(linearSampler, input.uv, 0).rgb, 1.0f);
    }
-   uint sw = 0, sh = 0;
-   scene.GetDimensions(sw, sh);
-   uint uw = 0, uh = 0;
-   ui.GetDimensions(uw, uh);
-   float3 colour = (sw != uw || sh != uh)
+   int2 pixel = int2(input.pos.xy);
+   float3 colour = (flags.x > 0.25f && flags.x < 0.75f)
       ? scene.SampleLevel(linearSampler, input.uv, 0).rgb
       : scene.Load(int3(pixel, 0)).rgb;
    float3 finalColour = colour;
-   if (flags.x > 0.5f) {
+   if (flags.x > 0.75f) {
       // PRISMSHADE_MV_DEBUG visualization:
       // - Stationary (mv == 0): clean dark blue depth tint (no green wash).
       // - Motion: +X = Red, -X = Cyan, +Y = Green, -Y = Yellow (amplified).
@@ -647,6 +643,7 @@ void InteropPresenter::release_ring()
    ssOutput_.Reset();
    ssWidth_ = 0;
    ssHeight_ = 0;
+   dlaaRtvHeap_.Reset();
    dlaaOutput_.Reset();
    for (Slot &slot : slots_) {
       slot.postList.Reset();
@@ -878,108 +875,131 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, const 
       keepResourcesInPsrAcrossPresent = backend_->prepare_present(fgInput, forceNoVsync);
    }
 
-   D3D12_RESOURCE_BARRIER before[5] = {
-      transition_barrier(slot.colour.Get(), D3D12_RESOURCE_STATE_COMMON,
-         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-      transition_barrier(slot.ui.Get(), D3D12_RESOURCE_STATE_COMMON,
-         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-      transition_barrier(slot.mv.Get(), D3D12_RESOURCE_STATE_COMMON,
-         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-      transition_barrier(slot.depth.Get(), D3D12_RESOURCE_STATE_COMMON,
-         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-      transition_barrier(backbuffers_[backbufferIndex].Get(), D3D12_RESOURCE_STATE_PRESENT,
-         D3D12_RESOURCE_STATE_RENDER_TARGET),
+   // Local resource state tracking eliminates redundant COMMON->PSR->ALL_SR->PSR->COMMON
+   // double transitions and skips barriers for unused resources (UI/MV/Depth).
+   D3D12_RESOURCE_STATES stColour = D3D12_RESOURCE_STATE_COMMON;
+   D3D12_RESOURCE_STATES stUi = D3D12_RESOURCE_STATE_COMMON;
+   D3D12_RESOURCE_STATES stMv = D3D12_RESOURCE_STATE_COMMON;
+   D3D12_RESOURCE_STATES stDepth = D3D12_RESOURCE_STATE_COMMON;
+   D3D12_RESOURCE_STATES stBackbuf = D3D12_RESOURCE_STATE_PRESENT;
+   auto push_tr = [](D3D12_RESOURCE_BARRIER *arr, UINT &n, ID3D12Resource *res,
+                     D3D12_RESOURCE_STATES &cur, D3D12_RESOURCE_STATES next) {
+      if (cur == next || res == nullptr) return;
+      arr[n++] = transition_barrier(res, cur, next);
+      cur = next;
    };
-   list->ResourceBarrier(5, before);
 
    bool dlaaRan = false;
    bool ssRan = false;
+   ID3D12Resource *targetOut = nullptr;
+   D3D12_RESOURCE_STATES stTargetOut = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
    if (backend_ && effectiveUpscale != UpscaleMode::Off && backend_->dlaa_supported()) {
       const bool useSs = (effectiveUpscale == UpscaleMode::Supersample) && ensure_ss_output(upOutW, upOutH);
-      ID3D12Resource *targetOut = useSs ? ssOutput_.Get()
-         : (ensure_dlaa_output() ? dlaaOutput_.Get() : nullptr);
+      targetOut = useSs ? ssOutput_.Get() : (ensure_dlaa_output() ? dlaaOutput_.Get() : nullptr);
       if (targetOut != nullptr) {
-         D3D12_RESOURCE_BARRIER toDlaa[4] = {
-            transition_barrier(slot.colour.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
-            transition_barrier(slot.mv.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
-            transition_barrier(slot.depth.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
-            transition_barrier(targetOut, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-         };
-         list->ResourceBarrier(4, toDlaa);
+         D3D12_RESOURCE_BARRIER toDlaa[4]{};
+         UINT nb = 0;
+         push_tr(toDlaa, nb, slot.colour.Get(), stColour, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+         push_tr(toDlaa, nb, slot.mv.Get(), stMv, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+         push_tr(toDlaa, nb, slot.depth.Get(), stDepth, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+         push_tr(toDlaa, nb, targetOut, stTargetOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         if (nb > 0) list->ResourceBarrier(nb, toDlaa);
          dlaaRan = backend_->evaluate_dlaa(list, fgInput, targetOut);
          ssRan = dlaaRan && useSs;
-         D3D12_RESOURCE_BARRIER fromDlaa[4] = {
-            transition_barrier(targetOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-            transition_barrier(slot.colour.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-            transition_barrier(slot.mv.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-            transition_barrier(slot.depth.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-         };
-         list->ResourceBarrier(4, fromDlaa);
-         // Streamline/FFX mutates command list state; rebind our PSO.
-         list->SetPipelineState(pipeline_.Get());
       }
    }
 
-   ID3D12DescriptorHeap *heaps[] = {srvHeap_.Get()};
-   list->SetDescriptorHeaps(1, heaps);
-   list->SetGraphicsRootSignature(root_.Get());
-   D3D12_GPU_DESCRIPTOR_HANDLE table = srvHeap_->GetGPUDescriptorHandleForHeapStart();
-   const std::size_t tableSlot = ssRan ? (2 * kSlots + slotIndex)
-      : dlaaRan ? (kSlots + slotIndex) : slotIndex;
-   table.ptr += static_cast<UINT64>(tableSlot * 4) * srvSize_;
-   list->SetGraphicsRootDescriptorTable(0, table);
-   const float flags[4] = {mvDebug_ ? 1.0f : 0.0f, params.reset ? 1.0f : 0.0f,
-      params.hasDepth ? 1.0f : 0.0f, params.uiHasContent ? 10.0f : -10.0f};
-   list->SetGraphicsRoot32BitConstants(1, 4, flags, 0);
+   const bool needFsrPrepare = backend_ && backend_->is_frame_gen() && !keepResourcesInPsrAcrossPresent
+      && fgInput.frameGenEnabled && fgInput.hasDepth && !mvDebug_ && !params.menuOpen;
+   const bool needMvDepthPsr = keepResourcesInPsrAcrossPresent || needFsrPrepare || mvDebug_;
+   const bool dmaPresent = !mvDebug_ && !ssRan && !params.uiHasContent;
 
-   D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
-   rtv.ptr += static_cast<SIZE_T>(backbufferIndex) * rtvSize_;
-   list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+   if (dmaPresent) {
+      // Closed-menu 1:1 fast path: direct DMA CopyResource to backbuffer skips
+      // fullscreen rasterization, PSO/RTV binding, and UI texture transitions!
+      ID3D12Resource *srcTex = dlaaRan ? targetOut : slot.colour.Get();
+      D3D12_RESOURCE_STATES &stSrc = dlaaRan ? stTargetOut : stColour;
+      D3D12_RESOURCE_BARRIER prepCopy[4]{};
+      UINT nb = 0;
+      push_tr(prepCopy, nb, srcTex, stSrc, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      push_tr(prepCopy, nb, backbuffers_[backbufferIndex].Get(), stBackbuf, D3D12_RESOURCE_STATE_COPY_DEST);
+      if (needMvDepthPsr) {
+         push_tr(prepCopy, nb, slot.mv.Get(), stMv, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+         push_tr(prepCopy, nb, slot.depth.Get(), stDepth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      }
+      if (nb > 0) list->ResourceBarrier(nb, prepCopy);
+      list->CopyResource(backbuffers_[backbufferIndex].Get(), srcTex);
+   } else {
+      D3D12_RESOURCE_BARRIER prepDraw[6]{};
+      UINT nb = 0;
+      if (dlaaRan) {
+         push_tr(prepDraw, nb, targetOut, stTargetOut, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      } else {
+         push_tr(prepDraw, nb, slot.colour.Get(), stColour, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      }
+      if (params.uiHasContent) {
+         push_tr(prepDraw, nb, slot.ui.Get(), stUi, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      }
+      if (needMvDepthPsr) {
+         push_tr(prepDraw, nb, slot.mv.Get(), stMv, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+         push_tr(prepDraw, nb, slot.depth.Get(), stDepth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      }
+      push_tr(prepDraw, nb, backbuffers_[backbufferIndex].Get(), stBackbuf, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      if (nb > 0) list->ResourceBarrier(nb, prepDraw);
 
-   D3D12_VIEWPORT viewport{};
-   viewport.TopLeftX = 0.0f;
-   viewport.TopLeftY = 0.0f;
-   viewport.Width = static_cast<float>(width_);
-   viewport.Height = static_cast<float>(height_);
-   viewport.MinDepth = 0.0f;
-   viewport.MaxDepth = 1.0f;
-   D3D12_RECT scissor{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
-   list->RSSetViewports(1, &viewport);
-   list->RSSetScissorRects(1, &scissor);
-   list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-   list->DrawInstanced(3, 1, 0, 0);
+      if (targetOut != nullptr) {
+         // Streamline/FFX mutates command list state; rebind our PSO.
+         list->SetPipelineState(pipeline_.Get());
+      }
+      ID3D12DescriptorHeap *heaps[] = {srvHeap_.Get()};
+      list->SetDescriptorHeaps(1, heaps);
+      list->SetGraphicsRootSignature(root_.Get());
+      D3D12_GPU_DESCRIPTOR_HANDLE table = srvHeap_->GetGPUDescriptorHandleForHeapStart();
+      const std::size_t tableSlot = ssRan ? (2 * kSlots + slotIndex)
+         : dlaaRan ? (kSlots + slotIndex) : slotIndex;
+      table.ptr += static_cast<UINT64>(tableSlot * 4) * srvSize_;
+      list->SetGraphicsRootDescriptorTable(0, table);
+      const float modeFlag = mvDebug_ ? 1.0f : (ssRan ? 0.5f : 0.0f);
+      const float flags[4] = {modeFlag, params.reset ? 1.0f : 0.0f,
+         params.hasDepth ? 1.0f : 0.0f, params.uiHasContent ? 10.0f : -10.0f};
+      list->SetGraphicsRoot32BitConstants(1, 4, flags, 0);
+
+      D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
+      rtv.ptr += static_cast<SIZE_T>(backbufferIndex) * rtvSize_;
+      list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+
+      D3D12_VIEWPORT viewport{};
+      viewport.TopLeftX = 0.0f;
+      viewport.TopLeftY = 0.0f;
+      viewport.Width = static_cast<float>(width_);
+      viewport.Height = static_cast<float>(height_);
+      viewport.MinDepth = 0.0f;
+      viewport.MaxDepth = 1.0f;
+      D3D12_RECT scissor{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
+      list->RSSetViewports(1, &viewport);
+      list->RSSetScissorRects(1, &scissor);
+      list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      list->DrawInstanced(3, 1, 0, 0);
+   }
 
    if (backend_) {
       backend_->record_pre_present(list, fgInput);
    }
 
-   if (keepResourcesInPsrAcrossPresent) {
-      D3D12_RESOURCE_BARRIER bbPresent = transition_barrier(
-         backbuffers_[backbufferIndex].Get(),
-         D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
-      list->ResourceBarrier(1, &bbPresent);
-   } else {
-      D3D12_RESOURCE_BARRIER after[5] = {
-         transition_barrier(backbuffers_[backbufferIndex].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
-            D3D12_RESOURCE_STATE_PRESENT),
-         transition_barrier(slot.colour.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON),
-         transition_barrier(slot.ui.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON),
-         transition_barrier(slot.mv.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON),
-         transition_barrier(slot.depth.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON),
-      };
-      list->ResourceBarrier(5, after);
+   {
+      D3D12_RESOURCE_BARRIER after[6]{};
+      UINT nb = 0;
+      push_tr(after, nb, backbuffers_[backbufferIndex].Get(), stBackbuf, D3D12_RESOURCE_STATE_PRESENT);
+      if (targetOut != nullptr) {
+         push_tr(after, nb, targetOut, stTargetOut, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      }
+      push_tr(after, nb, slot.colour.Get(), stColour, D3D12_RESOURCE_STATE_COMMON);
+      push_tr(after, nb, slot.ui.Get(), stUi, D3D12_RESOURCE_STATE_COMMON);
+      if (!keepResourcesInPsrAcrossPresent) {
+         push_tr(after, nb, slot.mv.Get(), stMv, D3D12_RESOURCE_STATE_COMMON);
+         push_tr(after, nb, slot.depth.Get(), stDepth, D3D12_RESOURCE_STATE_COMMON);
+      }
+      if (nb > 0) list->ResourceBarrier(nb, after);
    }
    const HRESULT closed = list->Close();
    if (FAILED(closed)) {
@@ -1006,20 +1026,16 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, const 
       }
       if (SUCCEEDED(slot.postAllocator->Reset())
           && SUCCEEDED(slot.postList->Reset(slot.postAllocator.Get(), nullptr))) {
-         D3D12_RESOURCE_BARRIER postAfter[4] = {
-            transition_barrier(slot.colour.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_COMMON),
-            transition_barrier(slot.ui.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_COMMON),
-            transition_barrier(slot.mv.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_COMMON),
-            transition_barrier(slot.depth.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_COMMON),
-         };
-         slot.postList->ResourceBarrier(4, postAfter);
-         if (SUCCEEDED(slot.postList->Close())) {
-            ID3D12CommandList *postLists[] = {slot.postList.Get()};
-            queue_->ExecuteCommandLists(1, postLists);
+         D3D12_RESOURCE_BARRIER postAfter[2]{};
+         UINT nb = 0;
+         push_tr(postAfter, nb, slot.mv.Get(), stMv, D3D12_RESOURCE_STATE_COMMON);
+         push_tr(postAfter, nb, slot.depth.Get(), stDepth, D3D12_RESOURCE_STATE_COMMON);
+         if (nb > 0) {
+            slot.postList->ResourceBarrier(nb, postAfter);
+            if (SUCCEEDED(slot.postList->Close())) {
+               ID3D12CommandList *postLists[] = {slot.postList.Get()};
+               queue_->ExecuteCommandLists(1, postLists);
+            }
          }
       }
    }
@@ -1057,12 +1073,20 @@ bool InteropPresenter::ensure_dlaa_output()
    dlaaDesc.Format = kFormat;
    dlaaDesc.SampleDesc.Count = 1;
    dlaaDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-   dlaaDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+   dlaaDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
    if (FAILED(device12_->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE,
           &dlaaDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
           IID_PPV_ARGS(dlaaOutput_.ReleaseAndGetAddressOf())))) {
       dlaaOutput_.Reset();
       return false;
+   }
+   D3D12_DESCRIPTOR_HEAP_DESC dRtvDesc{};
+   dRtvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+   dRtvDesc.NumDescriptors = 1;
+   dRtvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+   if (SUCCEEDED(device12_->CreateDescriptorHeap(&dRtvDesc, IID_PPV_ARGS(dlaaRtvHeap_.ReleaseAndGetAddressOf())))) {
+      device12_->CreateRenderTargetView(dlaaOutput_.Get(), nullptr,
+         dlaaRtvHeap_->GetCPUDescriptorHandleForHeapStart());
    }
    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
    srv.Format = kFormat;
@@ -1079,7 +1103,8 @@ bool InteropPresenter::ensure_dlaa_output()
    return true;
 }
 
-bool InteropPresenter::ensure_standalone_dlaa_slot(bool needOut, bool needRtLayer, bool needRtGiLayer)
+bool InteropPresenter::ensure_standalone_dlaa_slot(bool needOut, bool needRtLayer,
+   bool needRtGiLayer, bool needScaledInputs)
 {
    if (!active_ || !device12_ || !device1_ || !device5_ || !device_ || width_ == 0 || height_ == 0) {
       return false;
@@ -1210,6 +1235,20 @@ bool InteropPresenter::ensure_standalone_dlaa_slot(bool needOut, bool needRtLaye
          return false;
       }
    }
+   if (needScaledInputs && (!standalone_.scaledMv || !standalone_.scaledDepth)) {
+      if (!make_shared_tex(standalone_.scaledMv, standalone_.scaledMv11, kMotionFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+          || !make_shared_tex(standalone_.scaledDepth, standalone_.scaledDepth11, kDepthFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+          || FAILED(device_->CreateRenderTargetView(standalone_.scaledMv11.Get(), nullptr, standalone_.scaledMvRtv.ReleaseAndGetAddressOf()))
+          || FAILED(device_->CreateRenderTargetView(standalone_.scaledDepth11.Get(), nullptr, standalone_.scaledDepthRtv.ReleaseAndGetAddressOf()))) {
+         standalone_.scaledMvRtv.Reset();
+         standalone_.scaledDepthRtv.Reset();
+         standalone_.scaledMv11.Reset();
+         standalone_.scaledDepth11.Reset();
+         standalone_.scaledMv.Reset();
+         standalone_.scaledDepth.Reset();
+         return false;
+      }
+   }
    return true;
 }
 
@@ -1286,15 +1325,21 @@ void InteropPresenter::release_standalone_dlaa_slot()
    standalone_.colourRtv.Reset();
    standalone_.mvRtv.Reset();
    standalone_.depthRtv.Reset();
+   standalone_.scaledMvRtv.Reset();
+   standalone_.scaledDepthRtv.Reset();
    standalone_.colour11.Reset();
    standalone_.mv11.Reset();
    standalone_.depth11.Reset();
+   standalone_.scaledMv11.Reset();
+   standalone_.scaledDepth11.Reset();
    standalone_.out11.Reset();
    standalone_.rtLayer11.Reset();
    standalone_.rtGiLayer11.Reset();
    standalone_.colour.Reset();
    standalone_.mv.Reset();
    standalone_.depth.Reset();
+   standalone_.scaledMv.Reset();
+   standalone_.scaledDepth.Reset();
    standalone_.out.Reset();
    standalone_.rtLayer.Reset();
    standalone_.rtGiLayer.Reset();
@@ -1309,7 +1354,6 @@ bool InteropPresenter::begin_standalone_dlaa(StandaloneDlaaView &view)
 {
    if (!active_ || !backend_ || !backend_->dlaa_supported() || standalone_.inFlight) return false;
    if (!ensure_standalone_dlaa_slot(/*needOut=*/true, /*needRtLayer=*/false, /*needRtGiLayer=*/false)) return false;
-   if (!ensure_dlaa_output()) return false;
    if (standalone_.d12DoneValue != 0 && standalone_.d12Done11) {
       if (FAILED(context4_->Wait(standalone_.d12Done11.Get(), standalone_.d12DoneValue))) {
          return false;
@@ -1318,8 +1362,12 @@ bool InteropPresenter::begin_standalone_dlaa(StandaloneDlaaView &view)
    standalone_.inFlight = true;
    view.colour = standalone_.colour11.Get();
    view.colourRtv = standalone_.colourRtv.Get();
+   view.mv = standalone_.mv11.Get();
    view.mvRtv = standalone_.mvRtv.Get();
+   view.depth = standalone_.depth11.Get();
    view.depthRtv = standalone_.depthRtv.Get();
+   view.scaledMvRtv = standalone_.scaledMvRtv.Get();
+   view.scaledDepthRtv = standalone_.scaledDepthRtv.Get();
    view.out = standalone_.out11.Get();
    view.outSrv = standalone_.outSrv.Get();
    view.rtLayer = standalone_.rtLayer11.Get();
@@ -1331,7 +1379,7 @@ bool InteropPresenter::finish_standalone_dlaa(const PresentParams &params)
 {
    const bool wasInFlight = standalone_.inFlight;
    standalone_.inFlight = false;
-   if (!active_ || !standalone_.ready || !wasInFlight || !ensure_dlaa_output()) return false;
+   if (!active_ || !standalone_.ready || !wasInFlight || !standalone_.out) return false;
 
    const std::uint64_t value = standalone_.counter + 1;
    if (FAILED(context4_->Signal(standalone_.d11Done11.Get(), value))) return false;
@@ -1362,8 +1410,12 @@ bool InteropPresenter::finish_standalone_dlaa(const PresentParams &params)
       upRenderH = params.renderHeight;
    }
    const bool useSs = (effectiveUpscale == UpscaleMode::Supersample) && ensure_ss_output(upOutW, upOutH);
-   ID3D12Resource *targetOut = useSs ? ssOutput_.Get() : dlaaOutput_.Get();
-   if (targetOut == nullptr) return false;
+   // Direct UAV write straight into standalone_.out for all non-Supersample modes:
+   // eliminates the 16.6 MB/frame CopyResource hop, 8.3 MB dlaaOutput_ VRAM, and 2 barrier batches!
+   ID3D12Resource *targetOut = useSs ? ssOutput_.Get() : standalone_.out.Get();
+   const D3D12_RESOURCE_STATES targetInitial = useSs
+      ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+      : D3D12_RESOURCE_STATE_COMMON;
 
    ID3D12GraphicsCommandList *list = standalone_.list.Get();
    D3D12_RESOURCE_BARRIER toDlaa[4] = {
@@ -1373,7 +1425,7 @@ bool InteropPresenter::finish_standalone_dlaa(const PresentParams &params)
          D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
       transition_barrier(standalone_.depth.Get(), D3D12_RESOURCE_STATE_COMMON,
          D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
-      transition_barrier(targetOut, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+      transition_barrier(targetOut, targetInitial,
          D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
    };
    list->ResourceBarrier(4, toDlaa);
@@ -1438,32 +1490,9 @@ bool InteropPresenter::finish_standalone_dlaa(const PresentParams &params)
             D3D12_RESOURCE_STATE_COMMON),
       };
       list->ResourceBarrier(4, fromDownsample);
-   } else if (ran) {
-      D3D12_RESOURCE_BARRIER toCopy[2] = {
-         transition_barrier(targetOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_COPY_SOURCE),
-         transition_barrier(standalone_.out.Get(), D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_COPY_DEST),
-      };
-      list->ResourceBarrier(2, toCopy);
-      list->CopyResource(standalone_.out.Get(), targetOut);
-      D3D12_RESOURCE_BARRIER fromCopy[5] = {
-         transition_barrier(targetOut, D3D12_RESOURCE_STATE_COPY_SOURCE,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-         transition_barrier(standalone_.out.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COMMON),
-         transition_barrier(standalone_.colour.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON),
-         transition_barrier(standalone_.mv.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON),
-         transition_barrier(standalone_.depth.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON),
-      };
-      list->ResourceBarrier(5, fromCopy);
    } else {
       D3D12_RESOURCE_BARRIER fromDlaa[4] = {
-         transition_barrier(targetOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+         transition_barrier(targetOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, targetInitial),
          transition_barrier(standalone_.colour.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_COMMON),
          transition_barrier(standalone_.mv.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
@@ -1505,10 +1534,10 @@ UINT InteropPresenter::raytracing_keyframes() const
 }
 
 bool InteropPresenter::begin_standalone_raytracing(StandaloneDlaaView &view,
-   bool needOut, bool needRtLayer, bool needRtGiLayer)
+   bool needOut, bool needRtLayer, bool needRtGiLayer, bool needScaledInputs)
 {
    if (!active_ || !raytracing_supported() || standalone_.inFlight) return false;
-   if (!ensure_standalone_dlaa_slot(needOut, needRtLayer, needRtGiLayer)) return false;
+   if (!ensure_standalone_dlaa_slot(needOut, needRtLayer, needRtGiLayer, needScaledInputs)) return false;
    if (standalone_.d12DoneValue != 0 && standalone_.d12Done11) {
       if (FAILED(context4_->Wait(standalone_.d12Done11.Get(), standalone_.d12DoneValue))) {
          return false;
@@ -1517,8 +1546,12 @@ bool InteropPresenter::begin_standalone_raytracing(StandaloneDlaaView &view,
    standalone_.inFlight = true;
    view.colour = standalone_.colour11.Get();
    view.colourRtv = standalone_.colourRtv.Get();
+   view.mv = standalone_.mv11.Get();
    view.mvRtv = standalone_.mvRtv.Get();
+   view.depth = standalone_.depth11.Get();
    view.depthRtv = standalone_.depthRtv.Get();
+   view.scaledMvRtv = standalone_.scaledMvRtv.Get();
+   view.scaledDepthRtv = standalone_.scaledDepthRtv.Get();
    view.out = standalone_.out11.Get();
    view.outSrv = standalone_.outSrv.Get();
    view.rtLayer = standalone_.rtLayer11.Get();
@@ -1646,18 +1679,48 @@ bool InteropPresenter::finish_standalone_dlaa_and_raytracing(const PresentParams
    if (rtRanOut != nullptr) *rtRanOut = false;
    const bool wasInFlight = standalone_.inFlight;
    standalone_.inFlight = false;
-   if (!active_ || !standalone_.ready || !wasInFlight || !ensure_dlaa_output()
+   if (!active_ || !standalone_.ready || !wasInFlight
        || !raytracing_ || !raytracing_->available()
        || params.mvFrame == nullptr || params.currentCamera == nullptr
        || !params.currentCamera->valid || !params.hasDepth) {
       if (context_ != nullptr) context_->Flush();
       return false;
    }
-   const std::uint32_t reqLayerMask = params.rtLayerMask != 0u
+   const std::uint32_t layerMask = params.rtLayerMask != 0u
       ? params.rtLayerMask : (params.rtLayerOnly ? 1u : 0u);
-   const bool reqLayerOnly = reqLayerMask != 0u;
-   if (!ensure_standalone_dlaa_slot(/*needOut=*/true, reqLayerOnly && ((reqLayerMask & 1u) != 0u),
-          (reqLayerMask & 2u) != 0u)) {
+   const bool layerOnly = layerMask != 0u;
+   const bool wantRefl = !layerOnly || ((layerMask & 1u) != 0u);
+   const bool wantGi = (layerMask & 2u) != 0u;
+
+   const UpscaleMode effectiveUpscale = params.upscaleMode != UpscaleMode::Off
+      ? params.upscaleMode
+      : (params.dlaaEnabled ? UpscaleMode::NativeAA : UpscaleMode::Off);
+   UINT upRenderW = width_;
+   UINT upRenderH = height_;
+   UINT upOutW = width_;
+   UINT upOutH = height_;
+   compute_upscale_dimensions(effectiveUpscale, width_, height_, upRenderW, upRenderH, upOutW, upOutH);
+   if (params.renderWidth > 0 && params.renderHeight > 0) {
+      upRenderW = params.renderWidth;
+      upRenderH = params.renderHeight;
+   }
+   const bool scaledDown = (upRenderW != width_ || upRenderH != height_);
+   const bool useSs = (effectiveUpscale == UpscaleMode::Supersample) && ensure_ss_output(upOutW, upOutH);
+
+   if (!ensure_standalone_dlaa_slot(/*needOut=*/true, layerOnly && wantRefl, wantGi, scaledDown)) {
+      if (context_ != nullptr) context_->Flush();
+      return false;
+   }
+   // In layer-only mode (qUINT_ssr etc.), non-SS upscaling writes DIRECTLY into
+   // standalone_.out (zero dlaaOutput_ VRAM and zero 16.6 MB/frame CopyResource!).
+   // In composite mode (layerMask == 0), DXR writes standalone_.out so upscaling
+   // targets dlaaOutput_ (or ssOutput_ -> downsample -> dlaaOutput_).
+   const bool directOutUav = layerOnly && !useSs;
+   if (!directOutUav && !useSs && !ensure_dlaa_output()) {
+      if (context_ != nullptr) context_->Flush();
+      return false;
+   }
+   if (useSs && !layerOnly && !ensure_dlaa_output()) {
       if (context_ != nullptr) context_->Flush();
       return false;
    }
@@ -1679,66 +1742,130 @@ bool InteropPresenter::finish_standalone_dlaa_and_raytracing(const PresentParams
    }
 
    ID3D12GraphicsCommandList *list = standalone_.list.Get();
-   D3D12_RESOURCE_BARRIER toInputs[4] = {
-      transition_barrier(standalone_.colour.Get(), D3D12_RESOURCE_STATE_COMMON,
-         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
-      transition_barrier(standalone_.mv.Get(), D3D12_RESOURCE_STATE_COMMON,
-         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
-      transition_barrier(standalone_.depth.Get(), D3D12_RESOURCE_STATE_COMMON,
-         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
-      transition_barrier(dlaaOutput_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-         D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-   };
-   list->ResourceBarrier(4, toInputs);
+   ID3D12Resource *upTarget = useSs ? ssOutput_.Get()
+      : (directOutUav ? standalone_.out.Get() : dlaaOutput_.Get());
+   const D3D12_RESOURCE_STATES upTargetInitial = directOutUav
+      ? D3D12_RESOURCE_STATE_COMMON
+      : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
-   // 1. Evaluate NativeAA DLAA/FSR into dlaaOutput_.
+   const bool useScaledMvDepth = scaledDown && standalone_.scaledMv && standalone_.scaledDepth;
+   {
+      D3D12_RESOURCE_BARRIER toInputs[6]{};
+      UINT nb = 0;
+      toInputs[nb++] = transition_barrier(standalone_.colour.Get(), D3D12_RESOURCE_STATE_COMMON,
+         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      toInputs[nb++] = transition_barrier(standalone_.mv.Get(), D3D12_RESOURCE_STATE_COMMON,
+         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      toInputs[nb++] = transition_barrier(standalone_.depth.Get(), D3D12_RESOURCE_STATE_COMMON,
+         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      if (useScaledMvDepth) {
+         toInputs[nb++] = transition_barrier(standalone_.scaledMv.Get(), D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+         toInputs[nb++] = transition_barrier(standalone_.scaledDepth.Get(), D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      }
+      toInputs[nb++] = transition_barrier(upTarget, upTargetInitial,
+         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      list->ResourceBarrier(nb, toInputs);
+   }
+
+   // 1. Evaluate DLSS / FSR 3.1 (any mode: NativeAA, Quality, Balanced, Perf, UltraPerf, 1.5x SS).
    FrameGenFrameInput fgInput{};
    fgInput.colour = standalone_.colour.Get();
-   fgInput.motionVectors = standalone_.mv.Get();
-   fgInput.depth = standalone_.depth.Get();
+   fgInput.motionVectors = useScaledMvDepth ? standalone_.scaledMv.Get() : standalone_.mv.Get();
+   fgInput.depth = useScaledMvDepth ? standalone_.scaledDepth.Get() : standalone_.depth.Get();
    fgInput.width = width_;
    fgInput.height = height_;
-   fgInput.renderWidth = width_;
-   fgInput.renderHeight = height_;
-   fgInput.outputWidth = width_;
-   fgInput.outputHeight = height_;
+   fgInput.renderWidth = upRenderW;
+   fgInput.renderHeight = upRenderH;
+   fgInput.outputWidth = upOutW;
+   fgInput.outputHeight = upOutH;
    fgInput.newColour = true;
    fgInput.hasDepth = params.hasDepth;
    fgInput.mvDebug = false;
    fgInput.menuOpen = false;
    fgInput.frameGenEnabled = false;
-   fgInput.dlaaEnabled = true;
-   fgInput.upscaleMode = UpscaleMode::NativeAA;
+   fgInput.dlaaEnabled = effectiveUpscale != UpscaleMode::Off;
+   fgInput.upscaleMode = effectiveUpscale;
    fgInput.mvFrame = params.mvFrame;
    fgInput.currentCamera = params.currentCamera;
    fgInput.previousCamera = params.previousCamera;
    fgInput.hasPreviousCamera = params.hasPreviousCamera;
 
-   const bool dlaaRan = backend_ && backend_->evaluate_dlaa_standalone(list, fgInput, dlaaOutput_.Get());
+   const bool dlaaRan = backend_ && backend_->evaluate_dlaa_standalone(list, fgInput, upTarget);
 
-   // 2. Immediately run Hardware DXR reading dlaaOutput_ (if DLAA ran, else standalone_.colour).
-   //    In layer mode, Hardware DXR writes RAYTRACE/RAYTRACE_GI layers while clean
-   //    DLAA colour is copied into standalone_.out.
-   const std::uint32_t layerMask = params.rtLayerMask != 0u
-      ? params.rtLayerMask : (params.rtLayerOnly ? 1u : 0u);
-   const bool layerOnly = layerMask != 0u;
-   const bool wantRefl = !layerOnly || ((layerMask & 1u) != 0u);
-   const bool wantGi = (layerMask & 2u) != 0u;
+   // Determine the full-resolution upscaled colour texture that DXR will sample.
+   ID3D12Resource *upscaledFullRes = nullptr;
+   bool upscaledIsStandaloneOut = false;
+   if (dlaaRan && useSs && pipeline_ && root_ && srvHeap_) {
+      // Downsample 1.5x Supersample ssOutput_ -> standalone_.out (if layerOnly) or dlaaOutput_ (if composite).
+      ID3D12Resource *dsDest = layerOnly ? standalone_.out.Get() : dlaaOutput_.Get();
+      ID3D12DescriptorHeap *dsHeap = layerOnly ? standaloneRtvHeap_.Get() : dlaaRtvHeap_.Get();
+      const D3D12_RESOURCE_STATES dsInitial = layerOnly
+         ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+      if (dsDest != nullptr && dsHeap != nullptr) {
+         D3D12_RESOURCE_BARRIER toDs[2] = {
+            transition_barrier(ssOutput_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            transition_barrier(dsDest, dsInitial, D3D12_RESOURCE_STATE_RENDER_TARGET),
+         };
+         list->ResourceBarrier(2, toDs);
+         list->SetPipelineState(pipeline_.Get());
+         ID3D12DescriptorHeap *heaps[] = {srvHeap_.Get()};
+         list->SetDescriptorHeaps(1, heaps);
+         list->SetGraphicsRootSignature(root_.Get());
+         D3D12_GPU_DESCRIPTOR_HANDLE table = srvHeap_->GetGPUDescriptorHandleForHeapStart();
+         table.ptr += static_cast<UINT64>((2 * kSlots) * 4) * srvSize_;
+         list->SetGraphicsRootDescriptorTable(0, table);
+         const float dsFlags[4] = {-1.0f, 0.0f, 0.0f, 0.0f};
+         list->SetGraphicsRoot32BitConstants(1, 4, dsFlags, 0);
+         D3D12_CPU_DESCRIPTOR_HANDLE rtv = dsHeap->GetCPUDescriptorHandleForHeapStart();
+         list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+         D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f};
+         D3D12_RECT sc{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
+         list->RSSetViewports(1, &vp);
+         list->RSSetScissorRects(1, &sc);
+         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+         list->DrawInstanced(3, 1, 0, 0);
+         upscaledFullRes = dsDest;
+         upscaledIsStandaloneOut = layerOnly;
+      } else {
+         D3D12_RESOURCE_BARRIER revertSs = transition_barrier(ssOutput_.Get(),
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+         list->ResourceBarrier(1, &revertSs);
+      }
+   } else if (useSs) {
+      D3D12_RESOURCE_BARRIER revertSs = transition_barrier(ssOutput_.Get(),
+         D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      list->ResourceBarrier(1, &revertSs);
+   } else if (dlaaRan) {
+      upscaledFullRes = upTarget;
+      upscaledIsStandaloneOut = directOutUav;
+   }
+
+   // 2. Immediately run Hardware DXR reading upscaledFullRes (or standalone_.colour fallback).
    ID3D12Resource *rtDest = layerOnly
       ? (wantRefl ? standalone_.rtLayer.Get() : standalone_.rtGiLayer.Get())
       : standalone_.out.Get();
    ID3D12Resource *rtGiDest = (wantGi && rtDest != standalone_.rtGiLayer.Get())
       ? standalone_.rtGiLayer.Get() : nullptr;
    const bool separateGi = rtGiDest != nullptr;
-   D3D12_RESOURCE_BARRIER toRt[3] = {
-      transition_barrier(dlaaOutput_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
-      transition_barrier(rtDest, D3D12_RESOURCE_STATE_COMMON,
-         D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-      separateGi ? transition_barrier(rtGiDest, D3D12_RESOURCE_STATE_COMMON,
-         D3D12_RESOURCE_STATE_UNORDERED_ACCESS) : D3D12_RESOURCE_BARRIER{},
-   };
-   list->ResourceBarrier(separateGi ? 3u : 2u, toRt);
+   {
+      D3D12_RESOURCE_BARRIER toRt[4]{};
+      UINT nb = 0;
+      if (upscaledFullRes != nullptr) {
+         const D3D12_RESOURCE_STATES prevSt = (useSs && dlaaRan)
+            ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+         toRt[nb++] = transition_barrier(upscaledFullRes, prevSt, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      } else if (!useSs) {
+         toRt[nb++] = transition_barrier(upTarget, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, upTargetInitial);
+      }
+      toRt[nb++] = transition_barrier(rtDest, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      if (separateGi) {
+         toRt[nb++] = transition_barrier(rtGiDest, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      }
+      if (nb > 0) list->ResourceBarrier(nb, toRt);
+   }
 
    float camForward[3] = {
       -params.currentCamera->back[0],
@@ -1766,92 +1893,67 @@ bool InteropPresenter::finish_standalone_dlaa_and_raytracing(const PresentParams
       rt.aoSamples = params.rtAoSamples;
       rt.worldCacheEnabled = params.rtWorldCacheEnabled;
    }
-   ID3D12Resource *rtColourIn = dlaaRan ? dlaaOutput_.Get() : standalone_.colour.Get();
+   ID3D12Resource *rtColourIn = (upscaledFullRes != nullptr) ? upscaledFullRes : standalone_.colour.Get();
    const bool rtRan = raytracing_->render(list, rtColourIn, kFormat,
       standalone_.depth.Get(), standalone_.mv.Get(), rtDest, rt,
       wantGi ? standalone_.rtGiLayer.Get() : nullptr);
 
-   if (layerOnly) {
-      if (dlaaRan) {
-         D3D12_RESOURCE_BARRIER copyPrep[4] = {
-            transition_barrier(rtDest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-               D3D12_RESOURCE_STATE_COMMON),
-            transition_barrier(dlaaOutput_.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_COPY_SOURCE),
-            transition_barrier(standalone_.out.Get(), D3D12_RESOURCE_STATE_COMMON,
-               D3D12_RESOURCE_STATE_COPY_DEST),
-            separateGi ? transition_barrier(rtGiDest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-               D3D12_RESOURCE_STATE_COMMON) : D3D12_RESOURCE_BARRIER{},
-         };
-         list->ResourceBarrier(separateGi ? 4u : 3u, copyPrep);
-         list->CopyResource(standalone_.out.Get(), dlaaOutput_.Get());
-         D3D12_RESOURCE_BARRIER copyDone[5] = {
-            transition_barrier(standalone_.out.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-               D3D12_RESOURCE_STATE_COMMON),
-            transition_barrier(dlaaOutput_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-            transition_barrier(standalone_.colour.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_COMMON),
-            transition_barrier(standalone_.mv.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_COMMON),
-            transition_barrier(standalone_.depth.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_COMMON),
-         };
-         list->ResourceBarrier(5, copyDone);
-      } else {
-         D3D12_RESOURCE_BARRIER finishLayer[6] = {
-            transition_barrier(rtDest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-               D3D12_RESOURCE_STATE_COMMON),
-            transition_barrier(dlaaOutput_.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-            transition_barrier(standalone_.colour.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_COMMON),
-            transition_barrier(standalone_.mv.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_COMMON),
-            transition_barrier(standalone_.depth.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-               D3D12_RESOURCE_STATE_COMMON),
-            separateGi ? transition_barrier(rtGiDest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-               D3D12_RESOURCE_STATE_COMMON) : D3D12_RESOURCE_BARRIER{},
-         };
-         list->ResourceBarrier(separateGi ? 6u : 5u, finishLayer);
-      }
-   } else if (!rtRan && dlaaRan) {
-      // RT failed unexpectedly, but DLAA succeeded: preserve DLAA output into standalone_.out.
+   // 3. Finalize & restore all resource states to their resting states.
+   if (!layerOnly && !rtRan && upscaledFullRes != nullptr && !upscaledIsStandaloneOut) {
+      // RT failed unexpectedly in composite mode, preserve upscaled colour into standalone_.out.
       D3D12_RESOURCE_BARRIER fallbackCopy[2] = {
-         transition_barrier(dlaaOutput_.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+         transition_barrier(upscaledFullRes, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_COPY_SOURCE),
          transition_barrier(standalone_.out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_COPY_DEST),
       };
       list->ResourceBarrier(2, fallbackCopy);
-      list->CopyResource(standalone_.out.Get(), dlaaOutput_.Get());
-      D3D12_RESOURCE_BARRIER finishFallback[5] = {
-         transition_barrier(standalone_.out.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COMMON),
-         transition_barrier(dlaaOutput_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-         transition_barrier(standalone_.colour.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON),
-         transition_barrier(standalone_.mv.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON),
-         transition_barrier(standalone_.depth.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON),
-      };
-      list->ResourceBarrier(5, finishFallback);
+      list->CopyResource(standalone_.out.Get(), upscaledFullRes);
+      D3D12_RESOURCE_BARRIER finishFallback[7]{};
+      UINT nb = 0;
+      finishFallback[nb++] = transition_barrier(standalone_.out.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+         D3D12_RESOURCE_STATE_COMMON);
+      finishFallback[nb++] = transition_barrier(upscaledFullRes, D3D12_RESOURCE_STATE_COPY_SOURCE,
+         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      finishFallback[nb++] = transition_barrier(standalone_.colour.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+         D3D12_RESOURCE_STATE_COMMON);
+      finishFallback[nb++] = transition_barrier(standalone_.mv.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+         D3D12_RESOURCE_STATE_COMMON);
+      finishFallback[nb++] = transition_barrier(standalone_.depth.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+         D3D12_RESOURCE_STATE_COMMON);
+      if (useScaledMvDepth) {
+         finishFallback[nb++] = transition_barrier(standalone_.scaledMv.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON);
+         finishFallback[nb++] = transition_barrier(standalone_.scaledDepth.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON);
+      }
+      list->ResourceBarrier(nb, finishFallback);
    } else {
-      D3D12_RESOURCE_BARRIER finish[5] = {
-         transition_barrier(standalone_.out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_COMMON),
-         transition_barrier(dlaaOutput_.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-         transition_barrier(standalone_.colour.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON),
-         transition_barrier(standalone_.mv.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON),
-         transition_barrier(standalone_.depth.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON),
-      };
-      list->ResourceBarrier(5, finish);
+      D3D12_RESOURCE_BARRIER finish[8]{};
+      UINT nb = 0;
+      finish[nb++] = transition_barrier(rtDest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+         D3D12_RESOURCE_STATE_COMMON);
+      if (separateGi) {
+         finish[nb++] = transition_barrier(rtGiDest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON);
+      }
+      if (upscaledFullRes != nullptr) {
+         finish[nb++] = transition_barrier(upscaledFullRes, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+            upscaledIsStandaloneOut ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      }
+      finish[nb++] = transition_barrier(standalone_.colour.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+         D3D12_RESOURCE_STATE_COMMON);
+      finish[nb++] = transition_barrier(standalone_.mv.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+         D3D12_RESOURCE_STATE_COMMON);
+      finish[nb++] = transition_barrier(standalone_.depth.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+         D3D12_RESOURCE_STATE_COMMON);
+      if (useScaledMvDepth) {
+         finish[nb++] = transition_barrier(standalone_.scaledMv.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON);
+         finish[nb++] = transition_barrier(standalone_.scaledDepth.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON);
+      }
+      list->ResourceBarrier(nb, finish);
    }
    if (FAILED(list->Close())) return false;
 

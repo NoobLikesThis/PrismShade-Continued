@@ -5,10 +5,8 @@
 
 #include <d3d11.h>
 #include <wrl/client.h>
-#include <atomic>
 #include <cstdint>
 #include <string>
-#include <thread>
 
 namespace prismshade::windows {
 
@@ -33,10 +31,10 @@ struct WeatherCameraState {
 class WeatherSystem {
 public:
    WeatherSystem() = default;
-   ~WeatherSystem();
+   ~WeatherSystem() = default;
 
    bool initialize(ID3D11Device *device);
-   void start_async_compile();
+   void start_async_compile() {}
    void invalidate_external_views();
    void reset();
 
@@ -57,32 +55,18 @@ public:
       const WeatherCameraState &camera, float timeSeconds, bool syncCompile = false);
 
 private:
-   bool ensure_shaders(ID3D11Device *device, bool syncCompile);
-   bool create_gpu_objects_from_blobs(ID3D11Device *device);
+   bool ensure_shaders(ID3D11Device *device);
    bool ensure_scratch(ID3D11Device *device, UINT width, UINT height, DXGI_FORMAT format);
    void ensure_custom_skybox(ID3D11Device *device);
    bool load_skybox_image(ID3D11Device *device, const std::string &path);
-   bool run_pass(ID3D11Device *device, ID3D11DeviceContext *context,
-      ID3D11PixelShader *ps, ID3D11Texture2D *colourTexture, ID3D11Texture2D *depthTexture,
-      const WeatherCameraState &camera, float timeSeconds);
-   bool run_particles(ID3D11Device *device, ID3D11DeviceContext *context,
+   bool prepare_targets_and_cb(ID3D11Device *device, ID3D11DeviceContext *context,
       ID3D11Texture2D *colourTexture, ID3D11Texture2D *depthTexture,
-      const WeatherCameraState &camera, float timeSeconds);
+      const WeatherCameraState &camera, float timeSeconds,
+      bool needScratch, bool needCustomSky, UINT &outWidth, UINT &outHeight);
 
    OverlayWeatherSettings settings_{};
    bool initialized_ = false;
    bool shaderFailed_ = false;
-
-   // Background CPU HLSL compilation so the overlay NEVER freezes when weather kicks in
-   std::thread compileThread_;
-   std::atomic<bool> compileStarted_{false};
-   std::atomic<bool> compileDone_{false};
-   std::atomic<bool> compileOk_{false};
-   Microsoft::WRL::ComPtr<ID3DBlob> vsBlob_;
-   Microsoft::WRL::ComPtr<ID3DBlob> preBlob_;
-   Microsoft::WRL::ComPtr<ID3DBlob> postBlob_;
-   Microsoft::WRL::ComPtr<ID3DBlob> particleVsBlob_;
-   Microsoft::WRL::ComPtr<ID3DBlob> particlePsBlob_;
 
    Microsoft::WRL::ComPtr<ID3D11VertexShader> quadVS_;
    Microsoft::WRL::ComPtr<ID3D11PixelShader> prePS_;

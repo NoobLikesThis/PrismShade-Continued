@@ -13,6 +13,9 @@ bool OverlayFeed::start(FILE *log)
    log_ = log;
    stopped_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
    if (!stopped_) return false;
+   bridgeWakeEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+   if (!bridgeWakeEvent_) return false;
+   bridgeWakeHandle_.store(bridgeWakeEvent_.get(), std::memory_order_release);
    bridgeColorEvent_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
    if (!bridgeColorEvent_) return false;
    sceneRequestEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
@@ -48,17 +51,25 @@ bool OverlayFeed::start(FILE *log)
 
 void OverlayFeed::stop()
 {
+   bridgeWakeHandle_.store(nullptr, std::memory_order_release);
    if (stopped_) SetEvent(stopped_.get());
    if (colorWorker_.joinable()) colorWorker_.join();
    if (depthWorker_.joinable()) depthWorker_.join();
    if (bridgeWorker_.joinable()) bridgeWorker_.join();
    close_pass_ring();
    stopped_.reset();
+   bridgeWakeEvent_.reset();
    bridgeColorEvent_.reset();
    sceneRequestEvent_.reset();
    sceneDoneEvent_.reset();
-   std::lock_guard<std::mutex> guard(cameraLock_);
-   cameraProcess_.reset();
+   {
+      std::lock_guard<std::mutex> guard(cameraLock_);
+      cameraProcess_.reset();
+   }
+   {
+      std::lock_guard<std::mutex> guard(cameraCacheLock_);
+      cachedCamera_ = CachedCamera{};
+   }
 }
 
 void OverlayFeed::receive_color()
@@ -299,20 +310,6 @@ void OverlayFeed::receive_bridge()
    // of rounding the 1 ms/4 ms polling waits up to the 15.6 ms system tick.
    Handle bridgeTimer(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
    if (!bridgeTimer) bridgeTimer.reset(CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS));
-   const auto wait_ms = [&](double milliseconds) {
-      if (bridgeTimer) {
-         LARGE_INTEGER due{};
-         due.QuadPart = -static_cast<LONGLONG>(milliseconds * 10000.0);
-         if (SetWaitableTimer(bridgeTimer.get(), &due, 0, nullptr, nullptr, FALSE)) {
-            HANDLE handles[2] = {stopped_.get(), bridgeTimer.get()};
-            WaitForMultipleObjects(2, handles, FALSE, static_cast<DWORD>(milliseconds) + 50);
-            return;
-         }
-      }
-      DWORD fallback = static_cast<DWORD>(milliseconds);
-      if (fallback == 0) fallback = 1;
-      WaitForSingleObject(stopped_.get(), fallback);
-   };
    // One process handle for the life of the feed: opening one every 16 ms was
    // the bridge thread's own 30 a second ceiling, and it starved colour.
    HANDLE cachedProcess = nullptr;
@@ -349,6 +346,26 @@ void OverlayFeed::receive_bridge()
    const std::uint64_t kSceneWriteUnknown = ~static_cast<std::uint64_t>(0);
    std::uint64_t writtenSceneDone = kSceneWriteUnknown;
    std::uint64_t writtenSceneReady = kSceneWriteUnknown;
+   const auto wait_ms = [&](double milliseconds) {
+      // Never sleep if the render thread already published a new sceneDone frame!
+      if (sceneDone_.load(std::memory_order_acquire) != writtenSceneDone
+          && writeProcess != nullptr && cachedBase != 0) {
+         return;
+      }
+      if (bridgeTimer) {
+         LARGE_INTEGER due{};
+         due.QuadPart = -static_cast<LONGLONG>(milliseconds * 10000.0);
+         if (SetWaitableTimer(bridgeTimer.get(), &due, 0, nullptr, nullptr, FALSE)) {
+            HANDLE handles[3] = {stopped_.get(), bridgeWakeEvent_.get(), bridgeTimer.get()};
+            WaitForMultipleObjects(3, handles, FALSE, static_cast<DWORD>(milliseconds) + 50);
+            return;
+         }
+      }
+      DWORD fallback = static_cast<DWORD>(milliseconds);
+      if (fallback == 0) fallback = 1;
+      HANDLE handles[2] = {stopped_.get(), bridgeWakeEvent_.get()};
+      WaitForMultipleObjects(2, handles, FALSE, fallback);
+   };
    const auto forget_bridge_writer = [&]() {
       if (writeProcess != nullptr) {
          // Tell the stub to stop before the handle goes: the switch alone
@@ -388,10 +405,34 @@ void OverlayFeed::receive_bridge()
    constexpr std::uintptr_t kSnapEnd = ::psbridge::kUnderUiScene + 8 * sizeof(std::uint64_t);
    constexpr std::size_t kSnapBytes = static_cast<std::size_t>(kSnapEnd - kSnapStart);
    static_assert(kSnapStart < kSnapEnd && kSnapBytes <= 4096, "bridge snapshot must fit in one page");
+   constexpr std::uintptr_t kCamStart = ::psbridge::kCamera;
+   constexpr std::uintptr_t kCamEnd = ::psbridge::kCameraSequence + sizeof(std::uint64_t);
+   constexpr std::size_t kCamBytes = static_cast<std::size_t>(kCamEnd - kCamStart);
+   static_assert(kCamStart >= kSnapStart && kCamEnd <= kSnapEnd, "camera block must sit inside bridge snapshot");
    std::uint8_t snapA[kSnapBytes]{};
    std::uint8_t snapB[kSnapBytes]{};
    auto snap_copy = [](const std::uint8_t *buf, std::uintptr_t absOffset, void *dst, std::size_t bytes) {
       std::memcpy(dst, buf + (absOffset - kSnapStart), bytes);
+   };
+   const auto cache_camera_from_pair = [&](const std::uint8_t *camBufA, const std::uint8_t *camBufB) {
+      if (std::memcmp(camBufA, camBufB, kCamBytes) != 0) return;
+      std::uint64_t seq = 0;
+      std::memcpy(&seq, camBufB + (::psbridge::kCameraSequence - kCamStart), sizeof(seq));
+      if ((seq & 1ULL) != 0) return;
+      std::uint64_t valid = 0;
+      std::uint64_t tick = 0;
+      std::memcpy(&valid, camBufB + (::psbridge::kCameraValid - kCamStart), sizeof(valid));
+      std::memcpy(&tick, camBufB + (::psbridge::kCameraTick - kCamStart), sizeof(tick));
+      CachedCamera next{};
+      next.sequence = seq;
+      next.tick = tick;
+      next.capturedMs = GetTickCount64();
+      if (valid == 1) {
+         std::memcpy(next.values, camBufB, sizeof(next.values));
+         next.valid = true;
+      }
+      std::lock_guard<std::mutex> guard(cameraCacheLock_);
+      cachedCamera_ = next;
    };
    const auto service_under_ui = [&](std::uintptr_t base, std::uintptr_t size,
       const std::uint8_t *snapshot) {
@@ -423,6 +464,16 @@ void OverlayFeed::receive_bridge()
                ackMissSince = 0;
             }
             lastSceneRequestFrame = scene[0];
+            // Refresh tear-checked camera cache BEFORE waking the Under-UI render thread
+            // so OverlayFeed::camera() serves the exact current frame with 0 render-thread syscalls.
+            if (snapshot != nullptr && cameraWanted_.load(std::memory_order_relaxed) != 0) {
+               std::uint8_t camVerify[kCamBytes]{};
+               SIZE_T camGot = 0;
+               if (ReadProcessMemory(cachedProcess, reinterpret_cast<LPCVOID>(base + kCamStart),
+                      camVerify, kCamBytes, &camGot) && camGot == kCamBytes) {
+                  cache_camera_from_pair(snapshot + (kCamStart - kSnapStart), camVerify);
+               }
+            }
             SceneRequest request{};
             request.frame = scene[0];
             request.colourHandle = scene[2];
@@ -662,6 +713,23 @@ void OverlayFeed::receive_bridge()
             }
          }
       }
+      // Fast-path flush of Under-UI sceneDone BEFORE taking snapA so the client
+      // stub unblocks in <10 us instead of waiting for a full bridge read cycle.
+      if (writeProcess != nullptr && cachedBase != 0 && sceneWriteBase == cachedBase) {
+         const std::uint64_t pendingDone = sceneDone_.load(std::memory_order_acquire);
+         if (pendingDone != writtenSceneDone) {
+            SIZE_T wrote = 0;
+            if (WriteProcessMemory(writeProcess,
+                   reinterpret_cast<LPVOID>(cachedBase + ::psbridge::kUnderUiScene + sizeof(std::uint64_t)),
+                   &pendingDone, sizeof(pendingDone), &wrote) && wrote == sizeof(pendingDone)) {
+               writtenSceneDone = pendingDone;
+               if (sceneDoneEvent_) SetEvent(sceneDoneEvent_.get());
+            } else {
+               underUiRetryAt = GetTickCount64() + 2000;
+               forget_bridge_writer();
+            }
+         }
+      }
       // Runs before the pipe check: the under-UI switch belongs to the stub's
       // bridge page whether or not the depth pipe is also producing.  The scene
       // request block sits beside the switch, so open the read handle first.
@@ -739,6 +807,11 @@ void OverlayFeed::receive_bridge()
                snap_copy(curr, ::psbridge::kGpuHandle, g2, sizeof(g2));
                if (std::memcmp(col1, col2, sizeof(col1)) == 0
                    && std::memcmp(g1, g2, sizeof(g1)) == 0) {
+                  // Reuse the already-captured tear-free snapshot pair to refresh the
+                  // camera cache at zero extra syscall cost.
+                  if (cameraWanted_.load(std::memory_order_relaxed) != 0) {
+                     cache_camera_from_pair(prev + (kCamStart - kSnapStart), curr + (kCamStart - kSnapStart));
+                  }
                   snap_copy(curr, ::psbridge::kColourHandle, colour, sizeof(colour));
                   std::memcpy(gpu, g2, sizeof(gpu));
                   gpuReadable = true;
@@ -1197,17 +1270,32 @@ bool OverlayFeed::camera(float world_to_view[12], float *projection_x, float *pr
 {
    const std::uintptr_t base = bridgeBase_.load(std::memory_order_acquire);
    if (base == 0 || world_to_view == nullptr) return false;
+   const std::uint64_t now = GetTickCount64();
+   {
+      // Fast path: serve tear-checked camera cached by receive_bridge()'s
+      // coalesced page snapshot (0 render-thread ReadProcessMemory syscalls!).
+      std::lock_guard<std::mutex> cacheGuard(cameraCacheLock_);
+      if (cachedCamera_.valid && now >= cachedCamera_.capturedMs
+          && now - cachedCamera_.capturedMs <= 50
+          && cachedCamera_.tick != 0 && now >= cachedCamera_.tick
+          && now - cachedCamera_.tick <= 500) {
+         for (int index = 0; index < 12; ++index) world_to_view[index] = cachedCamera_.values[index];
+         if (projection_x != nullptr) *projection_x = cachedCamera_.values[12];
+         if (projection_y != nullptr) *projection_y = cachedCamera_.values[13];
+         if (near_plane != nullptr) *near_plane = cachedCamera_.values[14];
+         if (vertical_fov_radians != nullptr) *vertical_fov_radians = cachedCamera_.values[15];
+         if (aspect != nullptr) *aspect = cachedCamera_.values[16];
+         return true;
+      }
+   }
    std::lock_guard<std::mutex> guard(cameraLock_);
-   // One read handle for the session: the overlay asks every frame, and an
-   // OpenProcess per frame is the kind of cost that shows up as pacing jitter.
+   // Fallback when bridge worker has not observed a moving frame in >50 ms:
+   // 2 contiguous 96-byte reads verifying even sequence + payload stability.
    if (!cameraProcess_) {
       cameraProcess_.reset(OpenProcess(PROCESS_VM_READ, FALSE, process_));
       if (!cameraProcess_) return false;
    }
    HANDLE process = cameraProcess_.get();
-   // Coalesce the 5 separate ReadProcessMemory syscalls into 2 contiguous
-   // 96-byte reads (kCamera..kCameraSequence+8) verifying even sequence + exact
-   // payload stability across both snapshots.
    constexpr std::uintptr_t kCamStart = ::psbridge::kCamera;
    constexpr std::uintptr_t kCamEnd = ::psbridge::kCameraSequence + sizeof(std::uint64_t);
    constexpr std::size_t kCamBytes = static_cast<std::size_t>(kCamEnd - kCamStart);
@@ -1233,8 +1321,16 @@ bool OverlayFeed::camera(float world_to_view[12], float *projection_x, float *pr
    std::memcpy(&valid, camB + (::psbridge::kCameraValid - kCamStart), sizeof(valid));
    std::memcpy(&tick, camB + (::psbridge::kCameraTick - kCamStart), sizeof(tick));
    if (valid != 1) return false;
-   const std::uint64_t now = GetTickCount64();
-   if (tick == 0 || now < tick || now - tick > 500) return false;
+   const std::uint64_t checkNow = GetTickCount64();
+   if (tick == 0 || checkNow < tick || checkNow - tick > 500) return false;
+   {
+      std::lock_guard<std::mutex> cacheGuard(cameraCacheLock_);
+      std::memcpy(cachedCamera_.values, values, sizeof(values));
+      cachedCamera_.tick = tick;
+      cachedCamera_.sequence = sequenceBefore;
+      cachedCamera_.capturedMs = checkNow;
+      cachedCamera_.valid = true;
+   }
    for (int index = 0; index < 12; ++index) world_to_view[index] = values[index];
    if (projection_x != nullptr) *projection_x = values[12];
    if (projection_y != nullptr) *projection_y = values[13];

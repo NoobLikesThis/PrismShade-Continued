@@ -127,8 +127,12 @@ public:
    struct StandaloneDlaaView {
       ID3D11Texture2D *colour = nullptr;
       ID3D11RenderTargetView *colourRtv = nullptr;
+      ID3D11Texture2D *mv = nullptr;
       ID3D11RenderTargetView *mvRtv = nullptr;
+      ID3D11Texture2D *depth = nullptr;
       ID3D11RenderTargetView *depthRtv = nullptr;
+      ID3D11RenderTargetView *scaledMvRtv = nullptr;
+      ID3D11RenderTargetView *scaledDepthRtv = nullptr;
       ID3D11Texture2D *out = nullptr;
       ID3D11ShaderResourceView *outSrv = nullptr;
       ID3D11Texture2D *rtLayer = nullptr;
@@ -142,11 +146,13 @@ public:
    const char *raytracing_status() const;
    UINT raytracing_keyframes() const;
    bool begin_standalone_raytracing(StandaloneDlaaView &view,
-      bool needOut = true, bool needRtLayer = true, bool needRtGiLayer = true);
+      bool needOut = true, bool needRtLayer = true, bool needRtGiLayer = true,
+      bool needScaledInputs = false);
    bool finish_standalone_raytracing(const PresentParams &params);
-   // Fused single-submission D3D12 pass: evaluates NativeAA DLAA/FSR into dlaaOutput_
-   // and immediately runs Hardware DXR writing straight into standalone_.out with zero
-   // mid-frame CPU wait, zero duplicate MV pass, and zero intermediate D3D11 copies.
+   // Fused single-submission D3D12 pass: evaluates ANY upscale mode (NativeAA,
+   // Quality, Balanced, Performance, UltraPerformance, or 1.5x Supersample) and
+   // immediately runs Hardware DXR in ONE D3D11->D3D12 submission with zero
+   // mid-frame CPU wait and zero intermediate D3D11 copies.
    bool finish_standalone_dlaa_and_raytracing(const PresentParams &params,
       bool *dlaaRanOut = nullptr, bool *rtRanOut = nullptr);
    // Releases a begun-but-unfinished standalone slot without touching the GPU.
@@ -203,18 +209,24 @@ private:
       Microsoft::WRL::ComPtr<ID3D12Resource> colour;
       Microsoft::WRL::ComPtr<ID3D12Resource> mv;
       Microsoft::WRL::ComPtr<ID3D12Resource> depth;
+      Microsoft::WRL::ComPtr<ID3D12Resource> scaledMv;
+      Microsoft::WRL::ComPtr<ID3D12Resource> scaledDepth;
       Microsoft::WRL::ComPtr<ID3D12Resource> out;
       Microsoft::WRL::ComPtr<ID3D12Resource> rtLayer;
       Microsoft::WRL::ComPtr<ID3D12Resource> rtGiLayer;
       Microsoft::WRL::ComPtr<ID3D11Texture2D> colour11;
       Microsoft::WRL::ComPtr<ID3D11Texture2D> mv11;
       Microsoft::WRL::ComPtr<ID3D11Texture2D> depth11;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> scaledMv11;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> scaledDepth11;
       Microsoft::WRL::ComPtr<ID3D11Texture2D> out11;
       Microsoft::WRL::ComPtr<ID3D11Texture2D> rtLayer11;
       Microsoft::WRL::ComPtr<ID3D11Texture2D> rtGiLayer11;
       Microsoft::WRL::ComPtr<ID3D11RenderTargetView> colourRtv;
       Microsoft::WRL::ComPtr<ID3D11RenderTargetView> mvRtv;
       Microsoft::WRL::ComPtr<ID3D11RenderTargetView> depthRtv;
+      Microsoft::WRL::ComPtr<ID3D11RenderTargetView> scaledMvRtv;
+      Microsoft::WRL::ComPtr<ID3D11RenderTargetView> scaledDepthRtv;
       Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> outSrv;
       Microsoft::WRL::ComPtr<ID3D12Fence> d11Done;
       Microsoft::WRL::ComPtr<ID3D11Fence> d11Done11;
@@ -230,8 +242,10 @@ private:
       bool inFlight = false;
    };
    StandaloneDlaaSlot standalone_{};
-   bool ensure_standalone_dlaa_slot(bool needOut, bool needRtLayer, bool needRtGiLayer);
+   bool ensure_standalone_dlaa_slot(bool needOut, bool needRtLayer, bool needRtGiLayer,
+      bool needScaledInputs = false);
    bool ensure_dlaa_output();
+   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dlaaRtvHeap_;
    void release_standalone_dlaa_slot();
 
    Microsoft::WRL::ComPtr<ID3D11Device> device_;

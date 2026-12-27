@@ -225,11 +225,30 @@ in the top-left corner of a full-size target.
   tear-checked syscalls on frame change instead of 4–17), `camera()` uses 2 coalesced reads
   instead of 5, and legacy pipe workers back off to 2 s while client colour is live.
 - **DXR 1.1 Optimizations (`MSRayTracing`):** Lazily allocates reflection vs GI/AO history
-  buffers (-38.3 MB VRAM in reflection-only `qUINT_ssr` mode), skips `ColourTex`/`sWorld`
-  LDS unprojection and unused GI/AO history R/W in `layerOnly` mode, reuses cardinal depths
-  and cooperative `sRawRefl[10][10]` LDS caching, runs `CompleteSkyProbe` on the upper
-  hemisphere at 1/4 cadence after seeding, and uses persistently mapped upload buffers +
-  batched barriers. See [docs/PERFORMANCE_AUDIT.md](../../docs/PERFORMANCE_AUDIT.md).
+  buffers (-38.3 MB VRAM in reflection-only `qUINT_ssr` mode), removes the legacy 3D voxel
+  clipmap, precompiles all 12 SM 6.5 DXIL shaders offline (including 4 `DENOISE_MODE`
+  permutations + `ComputeSkyProbeRing` 65,536× ring-fetch reduction + fused `BuildDepthMesh`
+  with `float3` vertices and NaN Inactive Primitives + `7×7` half-res GI/AO LDS cache),
+  caches static D3D12 descriptors per slot, and overlaps BLAS/TLAS builds with sky/keyframe
+  passes (init `863–1,821 ms -> 33–36 ms`).
+- **2026-12-27 Ultimate Engine Optimisation Overhaul:**
+  - All upscale modes (`NativeAA`, `Quality`, `Balanced`, `Performance`, `UltraPerformance`,
+    `Supersample`) fuse with Hardware DXR in a single D3D12 submission (`MSInteropPresenter`),
+    writing non-SS standalone/layer-only upscaling directly to `standalone_.out` UAV.
+  - Closed-menu 1:1 present takes a DMA `CopyResource` fast-path (`PASS_PRESENT -48%`),
+    Streamline DLSS/DLSS-G options are cached per viewport, `OverlayRender` caches 4-slot
+    SRV/RTV views for BGRA8/RGB10A2 scenes, and `previousDepth_` is allocated lazily.
+  - `MSWeatherSystem` loads 5 precompiled `/O3` SM 5.0 DXBC shaders (`MSWeatherDxbc.h` built
+    from `windows/overlay/shaders/MSWeather.hlsl` via `tools/gen_weather_dxbc.py`, init
+    `2,028 ms -> 0.7 ms`), fuses Post-FX quad + 3D particles into one state guard & CB
+    upload, and uses incremental camera-relative normal reconstruction and pre-flutter
+    particle culling.
+  - `MSOverlayFeed` caches tear-checked camera snapshots from `receive_bridge()` (0 render-
+    thread `ReadProcessMemory` syscalls) and wakes instantly on `set_scene_done()` via
+    `bridgeWakeEvent_` (`<10 µs` Under-UI handoff); `MSMotionVectors` uses an exact
+    analytical 3×3 cofactor inverse for `inv(V)*inv(P)`.
+  - See [docs/ENGINE_OPTIMISATION_AUDIT.md](../../docs/ENGINE_OPTIMISATION_AUDIT.md) and
+    [docs/PERFORMANCE_AUDIT.md](../../docs/PERFORMANCE_AUDIT.md).
 
 `prismshade-depth.exe` remains the independent GDI raw-depth viewer. It cannot host PrismShade
 and is not launched by the manual workflow.

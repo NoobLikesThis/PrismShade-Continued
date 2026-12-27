@@ -95,7 +95,10 @@ public:
    // Host-side under-UI switch: written into the client's bridge page at
    // psbridge::kUnderUi when it changes (0 = off, default; 1 = stub grades the
    // scene under its UI and the overlay shows the result without re-grading).
-   void set_under_ui(bool enabled) { underUi_.store(enabled ? 1ULL : 0ULL, std::memory_order_relaxed); }
+   void set_under_ui(bool enabled) {
+      underUi_.store(enabled ? 1ULL : 0ULL, std::memory_order_release);
+      wake_bridge();
+   }
    bool under_ui() const { return underUi_.load(std::memory_order_relaxed) != 0; }
    // Requested and acknowledged by the client stub: only then may the overlay
    // stop running its own effect chain.
@@ -106,7 +109,10 @@ public:
    // Host-side camera request: written into the client's bridge page at
    // psbridge::kCameraWanted when it changes, so the stub publishes the measured
    // game camera while an FX camera consumer is active.
-   void set_camera_wanted(bool wanted) { cameraWanted_.store(wanted ? 1ULL : 0ULL, std::memory_order_relaxed); }
+   void set_camera_wanted(bool wanted) {
+      cameraWanted_.store(wanted ? 1ULL : 0ULL, std::memory_order_release);
+      wake_bridge();
+   }
    bool camera_wanted() const { return cameraWanted_.load(std::memory_order_relaxed) != 0; }
    // The client's measured camera. Sequence-checked (even and unchanged across
    // the read), valid-flagged, and no older than 500 ms; false otherwise.
@@ -122,8 +128,15 @@ public:
    // Latest cross-process under-UI scene request read from the bridge page.
    bool scene_request(SceneRequest &out) const;
    // Completion words written back to the client's bridge page.
-   void set_scene_done(std::uint64_t frame) { sceneDone_.store(frame, std::memory_order_relaxed); }
-   void set_scene_ready(bool ready) { sceneReady_.store(ready ? 1ULL : 0ULL, std::memory_order_relaxed); }
+   // Wakes the bridge worker immediately so Under-UI handoff never waits for the 0.5 ms poll timer.
+   void set_scene_done(std::uint64_t frame) {
+      sceneDone_.store(frame, std::memory_order_release);
+      wake_bridge();
+   }
+   void set_scene_ready(bool ready) {
+      sceneReady_.store(ready ? 1ULL : 0ULL, std::memory_order_release);
+      wake_bridge();
+   }
    // Drops the acknowledged-scene latch.  The ack is only trusted while the
    // engine reports the scene ready, so releasing the shared scene textures
    // brings the overlay's own chain back until a new grade lands.
@@ -165,8 +178,22 @@ private:
    void receive_bridge();
    void drain_pass_ring(HANDLE process, std::uintptr_t base);
    void close_pass_ring();
+   void wake_bridge() const {
+      if (HANDLE h = bridgeWakeHandle_.load(std::memory_order_acquire)) {
+         SetEvent(h);
+      }
+   }
+   struct CachedCamera {
+      float values[17]{};
+      std::uint64_t tick = 0;
+      std::uint64_t sequence = 0;
+      ULONGLONG capturedMs = 0;
+      bool valid = false;
+   };
    DWORD process_;
    Handle stopped_;
+   Handle bridgeWakeEvent_;
+   std::atomic<HANDLE> bridgeWakeHandle_{nullptr};
    Handle bridgeColorEvent_;
    std::thread colorWorker_;
    std::thread depthWorker_;
@@ -212,6 +239,8 @@ private:
    std::atomic<std::uintptr_t> bridgeBase_{0};
    mutable std::mutex cameraLock_;
    mutable Handle cameraProcess_;
+   mutable std::mutex cameraCacheLock_;
+   mutable CachedCamera cachedCamera_{};
    mutable std::mutex sceneRequestLock_;
    SceneRequest sceneRequest_{};
    Handle sceneRequestEvent_;
