@@ -558,13 +558,15 @@ int proxy_effects_render_scene(void *colour, void *depth, void *motion, std::uin
    // no grade, so no done word pretending one happened.
    D3D11_TEXTURE2D_DESC sceneDesc = {};
    static_cast<ID3D11Texture2D *>(colour)->GetDesc(&sceneDesc);
-   if (sceneDesc.Width != host().width || sceneDesc.Height != host().height) {
-      static bool loggedMismatch = false;
-      if (!loggedMismatch) {
-         loggedMismatch = true;
-         log_line("scene: size differs from the loaded effect size; not grading");
-      }
+   if (sceneDesc.Width < 320 || sceneDesc.Height < 180) {
       return 0;
+   }
+   if (sceneDesc.Width != host().width || sceneDesc.Height != host().height) {
+      // Allow live resolution switches (e.g. Performance mode half-res toggle
+      // or window resize) to resize the effect runtime cleanly on demand.
+      if (!prepare_effects(sceneDesc.Width, sceneDesc.Height)) {
+         return 0;
+      }
    }
 
    double seconds = 0.0;

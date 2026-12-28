@@ -243,36 +243,72 @@ void BuildDepthMesh(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
     float d11 = sCornerD[gtid.y + 1u][gtid.x + 1u];
 
     uint outIndex = (id.y * (gw - 1u) + id.x) * 6u;
-    bool valid = d00 > 1e-6 && d10 > 1e-6 && d01 > 1e-6 && d11 > 1e-6;
-    if (valid)
+    uint nanVert = gw * gh;
+    uint v00 = id.y * gw + id.x;
+    uint v10 = v00 + 1u;
+    uint v01 = v00 + gw;
+    uint v11 = v01 + 1u;
+
+    float w00 = (d00 > 1e-6) ? (1.0 / d00) : 0.0;
+    float w10 = (d10 > 1e-6) ? (1.0 / d10) : 0.0;
+    float w01 = (d01 > 1e-6) ? (1.0 / d01) : 0.0;
+    float w11 = (d11 > 1e-6) ? (1.0 / d11) : 0.0;
+
+    // Choose the continuous diagonal so cube & avatar edges follow true diagonals
+    // instead of chewing out 90-degree square staircase notches.
+    float diagA = (d00 > 1e-6 && d11 > 1e-6) ? abs(w00 - w11) : 1e30;
+    float diagB = (d10 > 1e-6 && d01 > 1e-6) ? abs(w10 - w01) : 1e30;
+    bool split0011 = (diagA <= diagB);
+
+    uint t0a = split0011 ? v00 : v00;
+    uint t0b = split0011 ? v10 : v10;
+    uint t0c = split0011 ? v11 : v01;
+    float a0 = w00;
+    float b0 = w10;
+    float c0 = split0011 ? w11 : w01;
+    bool ok0 = (a0 > 0.0 && b0 > 0.0 && c0 > 0.0);
+    if (ok0)
     {
-        float w00 = 1.0 / d00;
-        float w10 = 1.0 / d10;
-        float w01 = 1.0 / d01;
-        float w11 = 1.0 / d11;
-        float minView = min(min(w00, w10), min(w01, w11));
-        float maxView = max(max(w00, w10), max(w01, w11));
-        valid = maxView <= minView * 1.12 + 0.12;
+        float mn = min(a0, min(b0, c0));
+        float mx = max(a0, max(b0, c0));
+        ok0 = (mx <= mn * 1.15 + 0.14);
     }
-    if (valid)
+
+    uint t1a = split0011 ? v00 : v10;
+    uint t1b = split0011 ? v11 : v11;
+    uint t1c = split0011 ? v01 : v01;
+    float a1 = split0011 ? w00 : w10;
+    float b1 = w11;
+    float c1 = w01;
+    bool ok1 = (a1 > 0.0 && b1 > 0.0 && c1 > 0.0);
+    if (ok1)
     {
-        uint v00 = id.y * gw + id.x;
-        uint v10 = v00 + 1u;
-        uint v01 = v00 + gw;
-        uint v11 = v01 + 1u;
-        Indices[outIndex + 0u] = v00;
-        Indices[outIndex + 1u] = v10;
-        Indices[outIndex + 2u] = v01;
-        Indices[outIndex + 3u] = v10;
-        Indices[outIndex + 4u] = v11;
-        Indices[outIndex + 5u] = v01;
+        float mn = min(a1, min(b1, c1));
+        float mx = max(a1, max(b1, c1));
+        ok1 = (mx <= mn * 1.15 + 0.14);
+    }
+
+    if (ok0)
+    {
+        Indices[outIndex + 0u] = t0a;
+        Indices[outIndex + 1u] = t0b;
+        Indices[outIndex + 2u] = t0c;
     }
     else
     {
-        uint nanVert = gw * gh;
         Indices[outIndex + 0u] = nanVert;
         Indices[outIndex + 1u] = nanVert;
         Indices[outIndex + 2u] = nanVert;
+    }
+
+    if (ok1)
+    {
+        Indices[outIndex + 3u] = t1a;
+        Indices[outIndex + 4u] = t1b;
+        Indices[outIndex + 5u] = t1c;
+    }
+    else
+    {
         Indices[outIndex + 3u] = nanVert;
         Indices[outIndex + 4u] = nanVert;
         Indices[outIndex + 5u] = nanVert;
@@ -906,71 +942,173 @@ void TraceReflections(uint3 id : SV_DispatchThreadID)
     bool useWorldCache = rtParams3.z > 0.5;
     bool hasCachedKeyframes = useWorldCache && (rtParams3.w > 1.5);
 
-    // Stage 1: Hardware-only FORCE_OPAQUE live BLAS trace (mask 0x01).
+    // Stage 0: Full-res (1x1 pixel) exact screen-space trace FIRST!
+    // Gives razor-smooth silhouettes for all on-screen cubes, walls, and avatars
+    // (zero BLAS staircase blocks or cut-offs), reserving hardware DXR strictly
+    // for off-screen, behind-occluder, and sky-probe reflections.
+    bool hitSsr = false;
+    float ssrT = maxRayLen;
+    float2 ssrHitUv = float2(0.0, 0.0);
+    {
+        float ssrMaxDist = min(maxRayLen, max(viewLength * 3.5, 45.0));
+        float prevT = max(0.04, viewLength * 0.006);
+        bool exitedScreen = false;
+        [loop]
+        for (int st = 1; st <= 24; ++st)
+        {
+            float fracT = (float)st / 24.0;
+            float curT = prevT + (ssrMaxDist - prevT) * (fracT * fracT);
+            float3 sampleW = origin + reflDir * curT;
+            float4 sClip = mul_rows(viewProj0, viewProj1, viewProj2, viewProj3, float4(sampleW, 1.0));
+            if (sClip.w <= 1e-5) { exitedScreen = true; break; }
+            float2 sNdc = sClip.xy / sClip.w;
+            float2 sUv = float2(sNdc.x * 0.5 + 0.5, 0.5 - sNdc.y * 0.5);
+            if (sUv.x < 0.002 || sUv.x > 0.998 || sUv.y < 0.002 || sUv.y > 0.998)
+            {
+                exitedScreen = true;
+                break;
+            }
+            int2 sp = clamp(int2(sUv * screenParams.xy), int2(0, 0), dims - 1);
+            float sceneD = raw_depth_at(sp, dims);
+            float rayD = sClip.z / sClip.w;
+            // Reversed-Z: rayD < sceneD means the ray crossed behind an on-screen surface.
+            if (sceneD > 1e-6 && rayD < sceneD)
+            {
+                float hitThickness = sceneD * 0.22 + 0.003;
+                if ((sceneD - rayD) <= hitThickness)
+                {
+                    // 4 binary-search iterations pinpoint the exact 1x1 pixel silhouette.
+                    float tLo = prevT;
+                    float tHi = curT;
+                    [unroll]
+                    for (int bi = 0; bi < 4; ++bi)
+                    {
+                        float midT = 0.5 * (tLo + tHi);
+                        float3 midW = origin + reflDir * midT;
+                        float4 mClip = mul_rows(viewProj0, viewProj1, viewProj2, viewProj3, float4(midW, 1.0));
+                        if (mClip.w > 1e-5)
+                        {
+                            float2 mNdc = mClip.xy / mClip.w;
+                            float2 mUv = float2(mNdc.x * 0.5 + 0.5, 0.5 - mNdc.y * 0.5);
+                            if (mUv.x >= 0.002 && mUv.x <= 0.998 && mUv.y >= 0.002 && mUv.y <= 0.998)
+                            {
+                                int2 mp = clamp(int2(mUv * screenParams.xy), int2(0, 0), dims - 1);
+                                float mSceneD = raw_depth_at(mp, dims);
+                                float mRayD = mClip.z / mClip.w;
+                                if (mSceneD > 1e-6 && mRayD < mSceneD) tHi = midT;
+                                else tLo = midT;
+                            }
+                            else { tLo = midT; }
+                        }
+                    }
+                    float3 finW = origin + reflDir * tHi;
+                    float4 fClip = mul_rows(viewProj0, viewProj1, viewProj2, viewProj3, float4(finW, 1.0));
+                    if (fClip.w > 1e-5)
+                    {
+                        float2 fNdc = fClip.xy / fClip.w;
+                        float2 fUv = float2(fNdc.x * 0.5 + 0.5, 0.5 - fNdc.y * 0.5);
+                        if (fUv.x >= 0.002 && fUv.x <= 0.998 && fUv.y >= 0.002 && fUv.y <= 0.998)
+                        {
+                            int2 fp = clamp(int2(fUv * screenParams.xy), int2(0, 0), dims - 1);
+                            float fSceneD = raw_depth_at(fp, dims);
+                            float fRayD = fClip.z / fClip.w;
+                            if (fSceneD > 1e-6 && abs(fSceneD - fRayD) <= fSceneD * 0.20 + 0.0025)
+                            {
+                                hitSsr = true;
+                                ssrT = tHi;
+                                ssrHitUv = fUv;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            prevT = curT;
+        }
+        (void)exitedScreen;
+    }
+
+    // Stage 1: Hardware-only FORCE_OPAQUE live BLAS trace (mask 0x01) — skipped when Stage 0 hit!
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = reflDir;
     ray.TMin = max(0.025, viewLength * 0.0045);
-    ray.TMax = maxRayLen;
+    ray.TMax = hitSsr ? ssrT : maxRayLen;
 
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> qLive;
-    qLive.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0x01, ray);
-    qLive.Proceed();
+    bool hitLive = hitSsr;
+    float liveT = hitSsr ? ssrT : maxRayLen;
+    float2 liveHitUv = ssrHitUv;
 
-    bool hitLive = (qLive.CommittedStatus() == COMMITTED_TRIANGLE_HIT);
-    float liveT = hitLive ? qLive.CommittedRayT() : maxRayLen;
-
-    // Coarse 320x180 depth-mesh self-intersection guard.
-    if (hitLive)
+    if (!hitSsr)
     {
-        float3 hitWorld0 = origin + reflDir * liveT;
-        float heightAboveSurf = dot(hitWorld0 - world, n);
-        if (liveT < max(0.45, viewLength * 0.045) && heightAboveSurf < max(0.12, viewLength * 0.014))
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> qLive;
+        qLive.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0x01, ray);
+        qLive.Proceed();
+
+        hitLive = (qLive.CommittedStatus() == COMMITTED_TRIANGLE_HIT);
+        liveT = hitLive ? qLive.CommittedRayT() : maxRayLen;
+
+        // Coarse depth-mesh self-intersection guard.
+        if (hitLive)
         {
-            float skipStep = max(0.08, viewLength * 0.010);
-            RayDesc ray2;
-            ray2.Origin = hitWorld0 + reflDir * skipStep;
-            ray2.Direction = reflDir;
-            ray2.TMin = 0.005;
-            ray2.TMax = max(0.05, maxRayLen - liveT - skipStep);
-            RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> qLive2;
-            qLive2.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0x01, ray2);
-            qLive2.Proceed();
-            if (qLive2.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+            float3 hitWorld0 = origin + reflDir * liveT;
+            float heightAboveSurf = dot(hitWorld0 - world, n);
+            if (liveT < max(0.45, viewLength * 0.045) && heightAboveSurf < max(0.12, viewLength * 0.014))
             {
-                liveT = liveT + skipStep + qLive2.CommittedRayT();
+                float skipStep = max(0.08, viewLength * 0.010);
+                RayDesc ray2;
+                ray2.Origin = hitWorld0 + reflDir * skipStep;
+                ray2.Direction = reflDir;
+                ray2.TMin = 0.005;
+                ray2.TMax = max(0.05, maxRayLen - liveT - skipStep);
+                RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> qLive2;
+                qLive2.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0x01, ray2);
+                qLive2.Proceed();
+                if (qLive2.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                {
+                    liveT = liveT + skipStep + qLive2.CommittedRayT();
+                }
+                else
+                {
+                    hitLive = false;
+                    liveT = maxRayLen;
+                }
+            }
+        }
+
+        if (hitLive)
+        {
+            float3 hitWorld = origin + reflDir * liveT;
+            float4 clip = mul_rows(viewProj0, viewProj1, viewProj2, viewProj3, float4(hitWorld, 1.0));
+            if (clip.w > 1e-6)
+            {
+                float2 ndc = clip.xy / clip.w;
+                float2 huv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                if (huv.x >= 0.002 && huv.x <= 0.998 && huv.y >= 0.002 && huv.y <= 0.998)
+                {
+                    int2 hp = clamp(int2(huv * screenParams.xy), int2(0, 0), dims - 1);
+                    float hitSceneD = raw_depth_at(hp, dims);
+                    if (hitSceneD > 1e-6)
+                    {
+                        liveHitUv = huv;
+                    }
+                    else
+                    {
+                        hitLive = false;
+                        liveT = maxRayLen;
+                    }
+                }
+                else
+                {
+                    hitLive = false;
+                    liveT = maxRayLen;
+                }
             }
             else
             {
                 hitLive = false;
                 liveT = maxRayLen;
             }
-        }
-    }
-
-    float2 liveHitUv = float2(0.0, 0.0);
-    if (hitLive)
-    {
-        float3 hitWorld = origin + reflDir * liveT;
-        float4 clip = mul_rows(viewProj0, viewProj1, viewProj2, viewProj3, float4(hitWorld, 1.0));
-        if (clip.w > 1e-6)
-        {
-            float2 ndc = clip.xy / clip.w;
-            float2 huv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-            if (huv.x >= 0.002 && huv.x <= 0.998 && huv.y >= 0.002 && huv.y <= 0.998)
-            {
-                liveHitUv = huv;
-            }
-            else
-            {
-                hitLive = false;
-                liveT = maxRayLen;
-            }
-        }
-        else
-        {
-            hitLive = false;
-            liveT = maxRayLen;
         }
     }
 
@@ -1091,11 +1229,13 @@ void TraceReflections(uint3 id : SV_DispatchThreadID)
 
     if (layerOnly && reflConfidence > 0.0)
     {
-        float invD = 1.0 / max(depth, 1e-5);
-        float curH = (dL > 1e-6 && dR > 1e-6) ? abs((dL + dR) - 2.0 * depth) * invD : 1.0;
-        float curV = (dU > 1e-6 && dD > 1e-6) ? abs((dU + dD) - 2.0 * depth) * invD : 1.0;
-        float jagged = min(curH, curV);
-        reflConfidence *= (1.0 - smoothstep(0.04, 0.14, jagged));
+        // Foreground-only silhouette fade: in reversed-Z, a foreground avatar edge is
+        // CLOSER (larger depth) than the floor/sky neighbor behind it. Only attenuate
+        // foreground silhouette pixels so the avatar never gets a 1px reflection outline,
+        // while floor pixels behind the avatar keep 100% reflection (zero holes!).
+        float minNbrD = min(min(dL, dR), min(dU, dD));
+        float fgEdge = (depth - minNbrD) / max(depth, 1e-5);
+        reflConfidence *= (1.0 - smoothstep(0.10, 0.28, fgEdge));
     }
 
     RawReflOut[id.xy] = float4(max(reflColour, float3(0.0, 0.0, 0.0)), saturate(reflConfidence));
@@ -1359,7 +1499,7 @@ void DenoiseAndComposite(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
             0.35, 0.35, 0.35, 0.35,
             0.20, 0.20, 0.20, 0.20
         };
-        float nbrBlendScale = lerp(0.32, 1.0, saturate(roughness * 3.0));
+        float nbrBlendScale = lerp(0.55, 1.0, saturate(roughness * 3.0));
 
         [unroll]
         for (int i = 0; i < 8; ++i)
@@ -1409,6 +1549,13 @@ void DenoiseAndComposite(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
                     cleanRgb = nbrColorSum / nbrColorWSum;
                 }
             }
+        }
+        // Inpaint isolated reflection holes on smooth same-depth surfaces from valid
+        // neighbors so floors around avatar silhouettes never show dark gaps.
+        if (cleanA < 0.05 && nbrHitCount >= 1 && nbrColorWSum > 1e-4)
+        {
+            cleanRgb = nbrColorSum / nbrColorWSum;
+            cleanA = saturate(nbrAlphaSum / max(nbrAlphaWSum, 1e-4));
         }
 
         if (cleanA > 0.05)
@@ -1560,7 +1707,23 @@ void DenoiseAndComposite(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
 #if DENOISE_LAYER_ONLY
 #if DENOISE_WANT_REFL
     {
-        float alpha = saturate(finalRefl.a);
+        // Full 8-neighbor foreground-only silhouette fade (zero extra texture loads via LDS):
+        // in reversed-Z, a foreground edge pixel (avatar or cube) is CLOSER (larger depth)
+        // than any neighbor behind it. Fading only the foreground side eliminates the 1px
+        // bright outline on both cardinal and diagonal edges (even against close cubes)
+        // while keeping 100% reflection on background floor pixels (zero holes).
+        float dL  = sDepth[cy][cx - 1u];
+        float dR  = sDepth[cy][cx + 1u];
+        float dU  = sDepth[cy - 1u][cx];
+        float dD  = sDepth[cy + 1u][cx];
+        float dUL = sDepth[cy - 1u][cx - 1u];
+        float dUR = sDepth[cy - 1u][cx + 1u];
+        float dDL = sDepth[cy + 1u][cx - 1u];
+        float dDR = sDepth[cy + 1u][cx + 1u];
+        float minNbrD = min(min(min(dL, dR), min(dU, dD)), min(min(dUL, dUR), min(dDL, dDR)));
+        float fgEdge = (depth - minNbrD) * invDepth;
+        float silFade = 1.0 - smoothstep(0.025, 0.08, fgEdge);
+        float alpha = saturate(finalRefl.a) * silFade;
         if (alpha < 0.02) alpha = 0.0;
         OutputUav[pixel] = float4(saturate(finalRefl.rgb) * alpha, alpha);
     }

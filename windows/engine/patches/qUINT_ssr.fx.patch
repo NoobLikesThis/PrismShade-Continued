@@ -103,7 +103,7 @@
 +// reflected ray found premultiplied by whether it found anything in alpha, so a bilinear
 +// read gives the colour of the hits around the pixel and zero alpha where nothing was hit.
 +texture2D SSR_RayTex : RAYTRACE;
-+sampler2D sSSR_RayTex	{ Texture = SSR_RayTex; MagFilter = LINEAR; MinFilter = LINEAR; AddressU = CLAMP; AddressV = CLAMP; };
++sampler2D sSSR_RayTex	{ Texture = SSR_RayTex; MagFilter = POINT; MinFilter = POINT; AddressU = CLAMP; AddressV = CLAMP; };
 +
 +
 +// World up as the floor mask uses it. The camera probe occasionally hands over
@@ -193,7 +193,7 @@
 +#define SSR_UP_PRIOR_DEG		25.0
 +#define SSR_UP_PRIOR_FLOOR		0.65
 +#define SSR_UP_SUPPORT_REACH_BINS	4
-@@ -270,0 +462,372 @@
+@@ -270,0 +462,345 @@
 +
 +// Positions and normals from the depth decode that uses Roblox's own near plane, which is what the
 +// world up estimate and the floor mask need. The march keeps the stock decode.
@@ -531,48 +531,21 @@
 +	o = tex2Dfetch(sSSR_UpState, int2(int(i.vpos.x), 0));
 +}
 +
-+// The traced target holds one hit or miss per texel, and a bilinear read of it follows the texel
-+// grid, so the edge of a reflected shape climbs in steps as wide as a texel. A cubic B-spline
-+// read, made from four bilinear fetches, is smooth across texels and cannot ring at an edge
-+// the way a sharper cubic would, so the alpha stays between zero and one.
++// Sample SSR_RayTex directly (1-tap). On Windows SSR_RayTex is full-resolution and already
++// depth-bilaterally denoised; a depth-blind 4x4 cubic B-spline would bleed bright floor
++// reflections 2px across depth silhouettes onto foreground avatars.
 +float4 sample_ray_traced(float2 uv)
 +{
-+	if(SSR_RAY_SIZE.x < 1.0 || SSR_RAY_SIZE.y < 1.0) return tex2Dlod(sSSR_RayTex, float4(uv, 0, 0));
-+
-+	float2 texel_position = uv * SSR_RAY_SIZE - 0.5;
-+	float2 texel_base = floor(texel_position);
-+	float2 f = texel_position - texel_base;
-+	float2 f2 = f * f;
-+	float2 f3 = f2 * f;
-+
-+	float2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
-+	float2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
-+	float2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
-+	float2 w3 = f3 / 6.0;
-+
-+	float2 near_weight = w0 + w1;
-+	float2 far_weight = w2 + w3;
-+	float2 near_uv = (texel_base - 0.5 + w1 / near_weight) / SSR_RAY_SIZE;
-+	float2 far_uv = (texel_base + 1.5 + w3 / far_weight) / SSR_RAY_SIZE;
-+
-+	float4 near_near = tex2Dlod(sSSR_RayTex, float4(near_uv.x, near_uv.y, 0, 0));
-+	float4 far_near = tex2Dlod(sSSR_RayTex, float4(far_uv.x, near_uv.y, 0, 0));
-+	float4 near_far = tex2Dlod(sSSR_RayTex, float4(near_uv.x, far_uv.y, 0, 0));
-+	float4 far_far = tex2Dlod(sSSR_RayTex, float4(far_uv.x, far_uv.y, 0, 0));
-+
-+	float4 near_row = near_weight.x * near_near + far_weight.x * far_near;
-+	float4 far_row = near_weight.x * near_far + far_weight.x * far_far;
-+
-+	return near_weight.y * near_row + far_weight.y * far_row;
++	return tex2Dlod(sSSR_RayTex, float4(uv, 0, 0));
 +}
 +
-@@ -295 +858 @@
+@@ -295 +831 @@
 -	trace.num_steps = 20;
 +	trace.num_steps = (int)SSR_RAY_STEPS;
-@@ -336 +899 @@
+@@ -336 +872 @@
 -	float SSR_FRESNEL_K = 0.04; //matches most surfaces
 +	float SSR_FRESNEL_K = SSR_FRESNEL_FLOOR;
-@@ -341,2 +904,45 @@
+@@ -341,2 +877,61 @@
 -	reflection.a   = trace.hit * schlick * fade;
 -	reflection.rgb = tex2D(sSSR_ColorTex, trace.uv).rgb * reflection.a;
 +	// Both factors of the angle fade reach zero as a floor is seen from nearer to straight on, so a
@@ -594,33 +567,49 @@
 +	// approximate-depth SSR hit cannot appear as a shifted second copy beside the DXR reflection.
 +	float ssr_keep = SSR_RAYTRACED > 0.5 ? saturate(1.0 - SSR_RAY_PRIORITY * SSR_RAY_LAYER) : 1.0;
 +
-+	// A ray that goes up and finds nothing on screen is reflecting the sky, which is wherever the
-+	// camera is not looking. It is read from the remembered sky by the ray's own elevation in the
-+	// world, so the floor keeps it when the camera looks down and the sky leaves the screen.
++	// Prefer qUINT's smooth full-res screen-space reflection wherever the march found a
++	// reliable hit; DXR smoothly fills genuine misses and off-screen holes at matching fade.
 +	float ray_elevation = dot(true_ray, floor_up_ssr);
 +	float4 sky_seen = sky_state_at(sky_bin_position(ray_elevation));
-+	float march_confidence = trace.hit * smoothstep(0.0, 0.25, fade) * ssr_keep;
++	float march_confidence = saturate(trace.hit * smoothstep(0.0, 0.04, fade)) * ssr_keep;
 +	float sky_probe = SSR_SKY_PROBE * (1.0 - march_confidence) * saturate(ray_elevation * 5.0) * schlick * saturate(sky_seen.w) * floor_weight;
 +	float traced = trace.hit * schlick * fade * ssr_keep;
 +
 +	reflection.a   = saturate(traced + sky_probe);
 +	reflection.rgb = tex2D(sSSR_ColorTex, trace.uv).rgb * traced + sky_seen.rgb * sky_probe;
 +
-+	// Where the march found nothing (or everywhere when SSR_RAY_PRIORITY is raised), replace with
-+	// the runtime's ray traced reflection directly — never over-compositing on top of the SSR
-+	// march, which otherwise leaves a ghosted double image wherever both layers have hits.
++	// Where the screen-space march genuinely missed (or everywhere when SSR_RAY_PRIORITY is raised),
++	// blend the runtime's ray traced reflection at matching falloff so hand-offs never cut off.
++	// Foreground-only silhouette & grazing-normal guard: suppresses the 1px bright outline on
++	// avatar/cube foreground edges where finite-difference normals hit grazing Fresnel=1, while
++	// keeping 100% reflection on background floor pixels behind the avatar (zero holes).
++	float2 px = qUINT::PIXEL_SIZE;
++	float dL  = ssr_linear_depth(i.uv + float2(-px.x,  0.0));
++	float dR  = ssr_linear_depth(i.uv + float2( px.x,  0.0));
++	float dU  = ssr_linear_depth(i.uv + float2( 0.0, -px.y));
++	float dD  = ssr_linear_depth(i.uv + float2( 0.0,  px.y));
++	float dUL = ssr_linear_depth(i.uv + float2(-px.x, -px.y));
++	float dUR = ssr_linear_depth(i.uv + float2( px.x, -px.y));
++	float dDL = ssr_linear_depth(i.uv + float2(-px.x,  px.y));
++	float dDR = ssr_linear_depth(i.uv + float2( px.x,  px.y));
++	float max_nbr_d = max(max(max(dL, dR), max(dU, dD)), max(max(dUL, dUR), max(dDL, dDR)));
++	float fg_edge = (max_nbr_d - scene.depth) / max(scene.depth, 1e-4);
++	float fg_sil_guard = 1.0 - smoothstep(0.018, 0.06, fg_edge);
++	float grazing_guard = smoothstep(0.04, 0.16, saturate(dot(-scene.eyedir, scene.normal)));
++
 +	float4 ray_traced = sample_ray_traced(i.uv);
-+	float ray_weight = SSR_RAYTRACED > 0.5 ? saturate(ray_traced.a) * lerp(1.0 - march_confidence, 1.0, SSR_RAY_PRIORITY) * SSR_RAY_LAYER : 0.0;
++	float ray_weight = SSR_RAYTRACED > 0.5 ? saturate(ray_traced.a) * lerp(1.0 - march_confidence, 1.0, SSR_RAY_PRIORITY) * SSR_RAY_LAYER * fg_sil_guard * grazing_guard : 0.0;
 +
 +	if(ray_weight > 0.001)
 +	{
-+		float ray_strength = schlick * (SSR_STEEP_REFLECT > 0.0 ? lerp(1.0, SSR_STEEP_REFLECT, floor_weight) : 1.0);
++		float ray_fade = max(fade, SSR_STEEP_REFLECT * floor_weight * ray_moves_away);
++		float ray_strength = schlick * lerp(max(ray_fade, 0.28 * floor_weight), 1.0, SSR_RAY_PRIORITY);
 +		float3 ray_colour = ray_traced.rgb / max(ray_traced.a, 1e-3);
 +		float4 ray_fill = float4(ray_colour * ray_strength, ray_strength);
 +
 +		reflection = lerp(reflection, ray_fill, ray_weight);
 +	}
-@@ -425,0 +1031,26 @@
+@@ -425,0 +1021,26 @@
 +		PixelShader  = PS_UpSamples;
 +		RenderTarget = SSR_UpSamplesTex;
 +	}
@@ -647,7 +636,7 @@
 +	pass
 +	{
 +		VertexShader = VS_SSR;
-@@ -427,0 +1059,14 @@
+@@ -427,0 +1049,14 @@
 +	}
 +	pass
 +	{

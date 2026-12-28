@@ -467,11 +467,20 @@ void OverlayFeed::receive_bridge()
             // Refresh tear-checked camera cache BEFORE waking the Under-UI render thread
             // so OverlayFeed::camera() serves the exact current frame with 0 render-thread syscalls.
             if (snapshot != nullptr && cameraWanted_.load(std::memory_order_relaxed) != 0) {
-               std::uint8_t camVerify[kCamBytes]{};
-               SIZE_T camGot = 0;
-               if (ReadProcessMemory(cachedProcess, reinterpret_cast<LPCVOID>(base + kCamStart),
-                      camVerify, kCamBytes, &camGot) && camGot == kCamBytes) {
-                  cache_camera_from_pair(snapshot + (kCamStart - kSnapStart), camVerify);
+               std::uint8_t camA[kCamBytes]{};
+               std::uint8_t camB[kCamBytes]{};
+               std::memcpy(camA, snapshot + (kCamStart - kSnapStart), kCamBytes);
+               for (int attempt = 0; attempt < 4; ++attempt) {
+                  SIZE_T camGot = 0;
+                  if (!ReadProcessMemory(cachedProcess, reinterpret_cast<LPCVOID>(base + kCamStart),
+                         camB, kCamBytes, &camGot) || camGot != kCamBytes) {
+                     break;
+                  }
+                  if (std::memcmp(camA, camB, kCamBytes) == 0) {
+                     cache_camera_from_pair(camA, camB);
+                     break;
+                  }
+                  std::memcpy(camA, camB, kCamBytes);
                }
             }
             SceneRequest request{};

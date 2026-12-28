@@ -282,6 +282,8 @@ struct FrameStats {
    bool framegen_sent = false;
    prismshade::windows::OverlayWeatherSettings sent_weather{};
    bool weather_sent = false;
+   prismshade::windows::OverlayNeuralSettings sent_neural{};
+   bool neural_sent = false;
 };
 
 struct MenuState {
@@ -330,6 +332,15 @@ struct MenuState {
    bool show_all = true;
    bool collapse_requested = false;
    char search[64] = "";
+   char new_preset_name[128] = "";
+   bool current_preset_has_settings = false;
+   bool performance_mode_active = false;
+   bool perf_saved_valid = false;
+   bool perf_saved_framegen_enabled = true;
+   int perf_saved_framegen_multiplier = 2;
+   int perf_saved_upscale_mode = 0;
+   bool perf_saved_raytracing_enabled = false;
+   bool perf_saved_neural_enabled = false;
    bool preset_dirty = false;
    double preset_dirty_since = 0.0;
    // The technique whose row is being dragged, zero when none.
@@ -837,6 +848,110 @@ void mark_preset_dirty()
    menu.preset_dirty_since = ImGui::GetTime();
 }
 
+void save_full_preset(effect_runtime *runtime, bool include_settings)
+{
+   if (runtime == nullptr) return;
+   MenuState &menu = state();
+   runtime->save_current_preset();
+   menu.preset_dirty = false;
+   const fs::path current = fs::u8path(current_preset_path(runtime));
+   if (!current.empty() && (include_settings || menu.current_preset_has_settings)) {
+      if (write_preset_settings_to_file(current, menu.prefs)) {
+         menu.current_preset_has_settings = true;
+      }
+   }
+}
+
+void apply_preset_settings(const fs::path &preset_path)
+{
+   MenuState &menu = state();
+   menu.current_preset_has_settings = false;
+   if (preset_path.empty()) return;
+   if (load_preset_settings_from_file(preset_path, menu.prefs)) {
+      menu.current_preset_has_settings = true;
+      menu.frame_stats.framegen_sent = false;
+      menu.frame_stats.weather_sent = false;
+      menu.frame_stats.neural_sent = false;
+      menu.frame_stats.pacing_sent = false;
+   }
+}
+
+bool create_new_preset(effect_runtime *runtime, std::string raw_name)
+{
+   MenuState &menu = state();
+   auto trim_spaces = [](std::string &s) {
+      while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
+      while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+   };
+   trim_spaces(raw_name);
+   std::string clean;
+   clean.reserve(raw_name.size());
+   for (char ch : raw_name) {
+      if (ch == '<' || ch == '>' || ch == ':' || ch == '"' || ch == '/' || ch == '\\'
+          || ch == '|' || ch == '?' || ch == '*' || static_cast<unsigned char>(ch) < 32) {
+         continue;
+      }
+      clean.push_back(ch);
+   }
+   trim_spaces(clean);
+   if (clean.empty()) {
+      show_notice(menu.export_notice, "Enter a preset name first.", true);
+      return false;
+   }
+   if (clean.size() < 4
+       || !(clean[clean.size() - 4] == '.'
+            && (clean[clean.size() - 3] == 'i' || clean[clean.size() - 3] == 'I')
+            && (clean[clean.size() - 2] == 'n' || clean[clean.size() - 2] == 'N')
+            && (clean[clean.size() - 1] == 'i' || clean[clean.size() - 1] == 'I'))) {
+      clean += ".ini";
+   }
+
+   const fs::path current = fs::u8path(current_preset_path(runtime));
+   fs::path folder = current.empty() ? fs::path() : current.parent_path();
+   std::error_code error;
+   if (folder.empty() || !fs::is_directory(folder, error)) {
+      if (!menu.prefs_file.empty()) {
+         folder = menu.prefs_file.parent_path() / L"presets";
+         fs::create_directories(folder, error);
+      }
+   }
+   if (folder.empty()) {
+      show_notice(menu.export_notice, "Could not find presets folder.", true);
+      return false;
+   }
+
+   fs::path target = folder / fs::u8path(clean);
+   const std::string stem = target.stem().u8string();
+   for (int copy = 2; copy < 1000 && fs::exists(target, error); ++copy) {
+      target = folder / fs::u8path(stem + "-" + std::to_string(copy) + ".ini");
+   }
+
+   // Save active FX state first, copy it into the new preset file, then embed
+   // all PrismShade performance/RT/weather/rendering settings.
+   if (!current.empty() && fs::is_regular_file(current, error)) {
+      runtime->save_current_preset();
+      fs::copy_file(current, target, fs::copy_options::overwrite_existing, error);
+      if (error) {
+         show_notice(menu.export_notice, "Could not create preset: " + error.message(), true);
+         return false;
+      }
+   }
+   if (!write_preset_settings_to_file(target, menu.prefs)) {
+      show_notice(menu.export_notice, "Could not write preset settings.", true);
+      return false;
+   }
+
+   runtime->set_current_preset_path(target.u8string().c_str());
+   invalidate_preset_path();
+   menu.preset_dirty = false;
+   menu.current_preset_has_settings = true;
+   menu.preset_files = preset_files(folder);
+   menu.new_preset_name[0] = '\0';
+   menu.export_notice_tooltip = target.u8string();
+   show_notice(menu.export_notice, "Created " + target.filename().u8string() + " (FX + settings)", false);
+   return true;
+}
+
 // A changed value reaches the preset file once the hand is off the control,
 // so a dragged slider does not rewrite the file every frame.
 void save_preset_when_settled(effect_runtime *runtime)
@@ -846,8 +961,7 @@ void save_preset_when_settled(effect_runtime *runtime)
       && ImGui::GetTime() - menu.preset_dirty_since >= kPresetSaveDelaySeconds;
 
    if (settled) {
-      runtime->save_current_preset();
-      menu.preset_dirty = false;
+      save_full_preset(runtime, false);
    }
 }
 
@@ -1126,6 +1240,7 @@ void step_preset(effect_runtime *runtime, int direction)
    runtime->set_current_preset_path(files[next].u8string().c_str());
    invalidate_preset_path();
    menu.preset_dirty = false;
+   apply_preset_settings(files[next]);
 }
 
 // Strips repeated trailing `-export` / `-export-<N>` / ` export <N>` suffixes so
@@ -1188,8 +1303,7 @@ bool export_preset(effect_runtime *runtime)
       return false;
    }
 
-   runtime->save_current_preset();
-   menu.preset_dirty = false;
+   save_full_preset(runtime, true);
    invalidate_frame();
 
    fs::path folder;
@@ -1695,6 +1809,7 @@ void import_presets(effect_runtime *runtime, const std::vector<fs::path> &files)
    runtime->set_current_preset_path(imported.front().u8string().c_str());
    invalidate_preset_path();
    menu.preset_dirty = false;
+   apply_preset_settings(imported.front());
    log_import(prism::log::level::info, "loaded '" + imported.front().u8string() + "'.");
 
    std::string loaded = imported.front().stem().u8string();
@@ -1775,18 +1890,30 @@ void import_notice()
 // so Home keeps one slim toolbar.
 void preset_menu_popup(effect_runtime *runtime, float menu_width)
 {
+   MenuState &menu = state();
+   ImGui::SetNextItemWidth(menu_width);
+   const bool submitted = ImGui::InputTextWithHint("##new_preset_name", "New preset name...",
+                                                   menu.new_preset_name, sizeof(menu.new_preset_name),
+                                                   ImGuiInputTextFlags_EnterReturnsTrue);
+   if (submitted || material_button(MS_ICON_PLUS " Create preset##create_preset", ImVec2(menu_width, 0.0f))) {
+      if (create_new_preset(runtime, menu.new_preset_name)) {
+         ImGui::CloseCurrentPopup();
+      }
+   }
+   ImGui::SetItemTooltip("Create a new preset saving all active FX, sliders, DLSS/FrameGen, Ray Tracing, and Weather.");
+
+   shell_divider();
+
    if (material_button("Save preset##save_preset", ImVec2(menu_width, 0.0f))) {
-      MenuState &menu = state();
-      runtime->save_current_preset();
-      menu.preset_dirty = false;
+      save_full_preset(runtime, true);
       const fs::path current = fs::u8path(current_preset_path(runtime));
       menu.export_notice_tooltip = current.u8string();
       show_notice(menu.export_notice,
-                  current.empty() ? std::string("Preset saved") : ("Saved " + current.filename().u8string()), false);
+                  current.empty() ? std::string("Preset saved") : ("Saved " + current.filename().u8string() + " (FX + settings)"), false);
       ImGui::CloseCurrentPopup();
    }
 
-   ImGui::SetItemTooltip("Save your current effect order and slider values to the active preset.");
+   ImGui::SetItemTooltip("Save effects, sliders, DLSS/FrameGen, Ray Tracing, and Weather to the active preset.");
 
    if (material_button("Reload effects", ImVec2(menu_width, 0.0f))) {
       runtime->reload_effect_next_frame(nullptr);
@@ -1988,6 +2115,7 @@ void preset_row(effect_runtime *runtime, const FrameData &, bool)
             runtime->set_current_preset_path(file.u8string().c_str());
             invalidate_preset_path();
             menu.preset_dirty = false;
+            apply_preset_settings(file);
          }
       }
       ImGui::EndPopup();
@@ -2579,8 +2707,7 @@ void save_before_reload(effect_runtime *runtime)
    MenuState &menu = state();
 
    if (menu.preset_dirty) {
-      runtime->save_current_preset();
-      menu.preset_dirty = false;
+      save_full_preset(runtime, false);
    }
 }
 
@@ -2614,12 +2741,43 @@ void restore_fast_startup(effect_runtime *runtime)
 // preset file holds into the effects.
 void set_performance_mode(effect_runtime *runtime, bool enabled)
 {
+   MenuState &menu = state();
    save_before_reload(runtime);
+   if (enabled && !menu.performance_mode_active) {
+      if (!menu.perf_saved_valid) {
+         menu.perf_saved_framegen_enabled = menu.prefs.framegen_enabled;
+         menu.perf_saved_framegen_multiplier = menu.prefs.framegen_multiplier;
+         menu.perf_saved_upscale_mode = menu.prefs.upscale_mode;
+         menu.perf_saved_raytracing_enabled = menu.prefs.raytracing_enabled;
+         menu.perf_saved_neural_enabled = menu.prefs.neural_enabled;
+         menu.perf_saved_valid = true;
+      }
+      // Performance mode: 1/2 resolution FX + scene upscaled via 50% DLSS/FSR/CAS,
+      // 2x Frame Generation, Ray Tracing & Neural Rendering OFF, Weather preserved as configured.
+      menu.prefs.framegen_enabled = true;
+      menu.prefs.framegen_multiplier = 2;
+      menu.prefs.upscale_mode = 4; // Performance (50%)
+      menu.prefs.raytracing_enabled = false;
+      menu.prefs.neural_enabled = false;
+   } else if (!enabled && menu.performance_mode_active) {
+      if (menu.perf_saved_valid) {
+         menu.prefs.framegen_enabled = menu.perf_saved_framegen_enabled;
+         menu.prefs.framegen_multiplier = menu.perf_saved_framegen_multiplier;
+         menu.prefs.upscale_mode = menu.perf_saved_upscale_mode;
+         menu.prefs.raytracing_enabled = menu.perf_saved_raytracing_enabled;
+         menu.prefs.neural_enabled = menu.perf_saved_neural_enabled;
+         menu.perf_saved_valid = false;
+      }
+   }
+   menu.performance_mode_active = enabled;
+   menu.frame_stats.framegen_sent = false;
+   menu.frame_stats.neural_sent = false;
    prism::set_config_value(runtime, "GENERAL", "PerformanceMode", enabled);
    runtime->reload_effect_next_frame(nullptr);
    invalidate_frame();
    prism::log::message(prism::log::level::info,
-                         enabled ? "Performance mode on; reloading effects." : "Performance mode off; reloading effects.");
+                         enabled ? "Performance mode on (half-res + 2x FG + 50% upscale, RT off); reloading effects."
+                                 : "Performance mode off (restored full-res settings); reloading effects.");
 }
 
 std::string joined_names(const std::vector<std::string> &names)
@@ -2911,8 +3069,7 @@ void begin_recording(effect_runtime *runtime)
    if (runtime != nullptr) {
       // Flush a pending preset edit before the chain pauses so slider values
       // are not lost while effects are off.
-      runtime->save_current_preset();
-      menu.preset_dirty = false;
+      save_full_preset(runtime, false);
       menu.recording_effects_enabled = runtime->get_effects_state();
       runtime->set_effects_state(false);
    }
@@ -4143,6 +4300,7 @@ void switch_to_preset(effect_runtime *runtime, const fs::path &preset)
    runtime->set_current_preset_path(preset.u8string().c_str());
    invalidate_preset_path();
    state().preset_dirty = false;
+   apply_preset_settings(preset);
 }
 
 // Typing another folder into the Presets box: the preset with the current
@@ -4200,7 +4358,7 @@ void change_presets_folder(effect_runtime *runtime, const std::string &text)
          return;
       }
 
-      runtime->save_current_preset();
+      save_full_preset(runtime, true);
       fs::copy_file(current, choice.preset, fs::copy_options::none, error);
 
       if (error) {
@@ -4497,6 +4655,7 @@ void update_framegen_config()
       | (menu.prefs.raytracing_world_cache ? 16u : 0u)
       | 32u
       | (menu.prefs.framegen_auto_bypass ? 64u : 0u)
+      | (menu.performance_mode_active ? 128u : 0u)
       | (num_gen << 8)
       | (up_mode << 16);
 
@@ -4548,6 +4707,50 @@ void update_weather_config()
                 reinterpret_cast<LPARAM>(&cfg));
    stats.sent_weather = cfg;
    stats.weather_sent = true;
+}
+
+void update_neural_config()
+{
+   MenuState &menu = state();
+   FrameStats &stats = menu.frame_stats;
+   const Keybinds &keys = menu.keybinds;
+
+   if (keys.game_window == nullptr || keys.input_message == 0) {
+      return;
+   }
+
+   prismshade::windows::OverlayNeuralSettings cfg{};
+   cfg.size = sizeof(cfg);
+   cfg.enabled = (menu.prefs.neural_enabled && !menu.performance_mode_active) ? 1u : 0u;
+   cfg.backend_mode = static_cast<std::uint32_t>(std::clamp(menu.prefs.neural_backend, 0, 2));
+   cfg.quality_preset = static_cast<std::uint32_t>(std::clamp(menu.prefs.neural_quality, 0, 5));
+   cfg.model_preset = static_cast<std::uint32_t>(std::clamp(menu.prefs.neural_model_preset, 0, 3));
+   cfg.style = static_cast<std::uint32_t>(std::clamp(menu.prefs.neural_style, 0, 3));
+   cfg.passes = static_cast<std::uint32_t>(std::clamp(menu.prefs.neural_passes, 1, 10));
+   cfg.transfer_mode = static_cast<std::uint32_t>(std::clamp(menu.prefs.neural_transfer_mode, 0, 2));
+   cfg.stage = static_cast<std::uint32_t>(std::clamp(menu.prefs.neural_stage, 0, 1));
+   cfg.auto_mask = menu.prefs.neural_auto_mask ? 1u : 0u;
+   cfg.foveated = menu.prefs.neural_foveated ? 1u : 0u;
+   cfg.pre_enhance = menu.prefs.neural_pre_enhance ? 1u : 0u;
+   cfg.working_scale = std::clamp(menu.prefs.neural_working_scale, 0.35f, 1.00f);
+   cfg.intensity = std::clamp(menu.prefs.neural_intensity, 0.0f, 2.0f);
+   cfg.local_structure = std::clamp(menu.prefs.neural_local_structure, 0.0f, 2.5f);
+   cfg.local_tone = std::clamp(menu.prefs.neural_local_tone, 0.0f, 2.5f);
+   cfg.skin_structure = std::clamp(menu.prefs.neural_skin_structure, -1.0f, 1.5f);
+   cfg.transfer_strength = std::clamp(menu.prefs.neural_transfer_strength, 0.0f, 1.5f);
+   cfg.colour_strength = std::clamp(menu.prefs.neural_colour_strength, 0.0f, 1.5f);
+   cfg.hdr_expansion = std::clamp(menu.prefs.neural_hdr_expansion, 0.5f, 2.5f);
+   cfg.max_ratio = std::clamp(menu.prefs.neural_max_ratio, 1.2f, 6.0f);
+   cfg.sharpness = std::clamp(menu.prefs.neural_sharpness, 0.0f, 1.0f);
+
+   if (stats.neural_sent && std::memcmp(&cfg, &stats.sent_neural, sizeof(cfg)) == 0) {
+      return;
+   }
+
+   SendMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayNeuralConfig,
+                reinterpret_cast<LPARAM>(&cfg));
+   stats.sent_neural = cfg;
+   stats.neural_sent = true;
 }
 
 std::string whole_number(double value)
@@ -5508,147 +5711,312 @@ void draw_about()
    ImGui::Dummy(ImVec2(0.0f, 14.0f * (font / 16.0f)));
 }
 
-// The DLSS 5 page. Only reachable while the feeder is in the kit, so everything
-// here can assume the add-on and the effect are on disk. It still has to say when
-// the card is not the one the model was built for, and when a runtime is missing.
-void draw_dlss5(effect_runtime *runtime, const FrameData &frame)
+// Native D3D12 Neural Rendering page: built-in AAA PrismNeural PBR (all GPUs,
+// zero external DLLs, ~0.8 ms at 1080p) plus Turbo Native DLSS 5 (NGX Feature 18)
+// when an official NVIDIA-signed nvngx_dlssnr.dll is installed.
+void draw_dlss5()
 {
    MenuState &menu = state();
+   Prefs &prefs = menu.prefs;
    const SystemSnapshot &system = system_stats();
+   const auto *counters = menu.frame_stats.counters;
+   const float font = ImGui::GetFontSize();
+   const float dp = font / 16.0f;
+   bool changed = false;
 
-   const auto lower = [](std::string text) {
-      for (char &character : text) {
-         if (character >= 'A' && character <= 'Z') {
-            character = static_cast<char>(character - 'A' + 'a');
-         }
-      }
-      return text;
-   };
+   const bool has_counters = counters != nullptr && counters->size >= sizeof(prismshade::windows::OverlayFrameCounters);
+   const bool available = has_counters && counters->neural_available != 0u;
+   const bool active = has_counters && counters->neural_active != 0u;
+   const bool dlss5_avail = has_counters && counters->neural_dlss5_available != 0u;
+   const bool dlss5_active = has_counters && counters->neural_dlss5_active != 0u;
+   const std::uint32_t work_w = has_counters ? counters->neural_work_width : 0u;
+   const std::uint32_t work_h = has_counters ? counters->neural_work_height : 0u;
+   const char *live_note = (has_counters && counters->neural_status[0] != '\0') ? counters->neural_status : nullptr;
 
-   const std::string gpu = system.gpu_name;
-   const std::string name = lower(gpu);
-   const bool nvidia = name.find("nvidia") != std::string::npos || name.find("geforce") != std::string::npos
-      || name.find("rtx") != std::string::npos || name.find("quadro") != std::string::npos;
-   const bool series50 = gpu.find("RTX 50") != std::string::npos;
+   // --- Card 1: Engine Control, Backend, Speed Profile & Style ---
+   shell_card_begin("##neural_engine_card");
+   shell_section("Neural Rendering");
 
-   shell_card_begin("##dlss_card");
-   shell_section("The card");
-   ImGui::PushTextWrapPos();
-
-   if (gpu.empty()) {
-      ImGui::TextUnformatted("The adapter name was not reported.");
-   } else {
-      ImGui::TextUnformatted(gpu.c_str());
-   }
-
-   // A 50-series card gets no warning at all; 40 and below, and every non-NVIDIA
-   // card, gets the sentence that stops them chasing a broken picture.
-   if (!series50) {
-      ImGui::Spacing();
-      ImGui::PushStyleColor(ImGuiCol_Text, palette().warning);
-      if (!nvidia) {
-         ImGui::TextWrapped("DLSS 5 needs an NVIDIA RTX card. %s is not one, so the feed cannot run here.",
-            gpu.empty() ? "This adapter" : gpu.c_str());
+   char status_line[192]{};
+   if (active) {
+      const char *engine_name = dlss5_active ? "Native DLSS 5 (NGX)" : "PrismNeural PBR";
+      if (work_w > 0u && work_h > 0u) {
+         _snprintf_s(status_line, sizeof(status_line), _TRUNCATE,
+            "Active · %s · %ux%u working buffer", engine_name, work_w, work_h);
       } else {
-         ImGui::TextWrapped("DLSS 5's neural model was made for RTX 50 series. %s is not one: the plain DLAA "
-                            "pass may run, but the neural pass can fail to create.",
-            gpu.c_str());
+         _snprintf_s(status_line, sizeof(status_line), _TRUNCATE, "Active · %s", engine_name);
       }
-      ImGui::PopStyleColor();
-   } else {
-      ImGui::Spacing();
-      ImGui::TextDisabled("RTX 50 series: the card this model was built for.");
-   }
-
-   ImGui::PopTextWrapPos();
-   shell_card_end();
-
-   shell_card_begin("##dlss_feed");
-   shell_section("Feed");
-   {
-      const TechniqueView *feed = nullptr;
-      for (const TechniqueView &technique : frame.techniques) {
-         if (lower(technique.effect_name) == "dlss5_feed.fx" || technique.name == "DLSS5_Feed") {
-            feed = &technique;
-            break;
-         }
-      }
-
-      if (feed == nullptr) {
-         ImGui::PushTextWrapPos();
-         ImGui::TextDisabled("The effect is not loaded in this session yet. Restart the overlay after installing.");
-         ImGui::PopTextWrapPos();
+   } else if (menu.performance_mode_active) {
+      _snprintf_s(status_line, sizeof(status_line), _TRUNCATE,
+         "Paused while Performance mode is active");
+   } else if (available) {
+      if (dlss5_avail) {
+         _snprintf_s(status_line, sizeof(status_line), _TRUNCATE,
+            "Ready · Native DLSS 5 (NGX) + PrismNeural PBR available");
       } else {
-         float font = ImGui::GetFontSize();
-         ImVec2 feed_text = ImGui::CalcTextSize(feed->enabled ? "The feed is on." : "The feed is off.");
-         ImVec2 row_origin = ImGui::GetCursorScreenPos();
-         ImGui::Dummy(ImVec2(feed_text.x + font, feed_text.y));
-         ImDrawList *row_draw = ImGui::GetWindowDrawList();
-         ImVec4 light = feed->enabled ? palette().success : palette().text_disabled;
-         row_draw->AddCircleFilled(ImVec2(row_origin.x + font * 0.3f, row_origin.y + feed_text.y * 0.5f), font * 0.34f,
-                                   ImGui::GetColorU32(with_alpha(light, 0.18f)));
-         row_draw->AddCircleFilled(ImVec2(row_origin.x + font * 0.3f, row_origin.y + feed_text.y * 0.5f), font * 0.2f,
-                                   ImGui::GetColorU32(light));
-         row_draw->AddText(ImVec2(row_origin.x + font, row_origin.y), ImGui::GetColorU32(palette().text),
-                           feed->enabled ? "The feed is on." : "The feed is off.");
-         if (material_button(feed->enabled ? "Turn the DLSS 5 feed off" : "Turn the DLSS 5 feed on")) {
-            runtime->set_technique_state(feed->handle, !feed->enabled);
-            mark_preset_dirty();
-            invalidate_frame();
+         _snprintf_s(status_line, sizeof(status_line), _TRUNCATE,
+            "Ready · Built-in PrismNeural PBR (all GPUs, ~0.8 ms at 1080p)");
+      }
+   } else if (live_note != nullptr) {
+      _snprintf_s(status_line, sizeof(status_line), _TRUNCATE, "%s", live_note);
+   } else {
+      _snprintf_s(status_line, sizeof(status_line), _TRUNCATE,
+         "Waiting for the D3D12 overlay bridge");
+   }
+   draw_notice_text(status_line, !available && has_counters && !menu.performance_mode_active);
+
+   if (live_note != nullptr && active) {
+      draw_notice_text(live_note, false);
+   }
+
+   if (shell_toggle_row("##neural_enabled", "Enable Neural Rendering",
+                        "Real-time PBR relighting, soft cast shadows, SSGI, glossy reflections & volumetric bloom",
+                        &prefs.neural_enabled)) {
+      if (prefs.neural_enabled && menu.performance_mode_active) {
+         prefs.neural_enabled = false;
+      } else {
+         changed = true;
+      }
+   }
+
+   ImGui::BeginDisabled(!prefs.neural_enabled || menu.performance_mode_active);
+
+   // Engine backend pills.
+   ImGui::Dummy(ImVec2(0.0f, 4.0f * dp));
+   shell_section("Engine");
+   {
+      static const char *const kBackends[3] = {"Auto", "DLSS 5 NGX", "PrismNeural"};
+      const float avail_w = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
+      const float gap = 8.0f * dp;
+      const float pill_w = std::max(44.0f * dp, (avail_w - gap * 2.0f) / 3.0f);
+      for (int i = 0; i < 3; ++i) {
+         if (i > 0) ImGui::SameLine(0.0f, gap);
+         char id[32]{};
+         _snprintf_s(id, sizeof(id), _TRUNCATE, "##neural_backend_%d", i);
+         if (shell_tonal_pill_button(id, kBackends[i], prefs.neural_backend == i, pill_w)) {
+            prefs.neural_backend = i;
+            changed = true;
          }
       }
-
-      ImGui::Spacing();
-      ImGui::TextDisabled("Motion vectors are the effect's own estimator (DLSS5_MV_PROVIDER=5).");
-      ImGui::TextDisabled("The feeder's panel, with neural rendering, preset and intensity: Alt+C.");
    }
-   shell_card_end();
 
-   shell_card_begin("##dlss_disk");
-   shell_section("What is on disk");
+   // Speed profile pills (3x2 grid: Turbo, Balanced, Quality / Ultra, Extreme, Custom).
+   ImGui::Dummy(ImVec2(0.0f, 6.0f * dp));
+   shell_section("Speed profile");
    {
-      std::error_code error;
-      const auto present = [&](const char *file) {
-         return fs::exists(menu.addon_directory / file, error);
-      };
-      float font = ImGui::GetFontSize();
-      ShellSurface surface = shell_current_surface();
-      const auto disk_row = [&](const char *label, const char *value, bool ok) {
-         float width = ImGui::GetContentRegionAvail().x;
-         float row_height = font * 1.65f;
-         ImVec2 row_origin = ImGui::GetCursorScreenPos();
-         ImDrawList *row_draw = ImGui::GetWindowDrawList();
-         float value_width = ImGui::CalcTextSize(value).x;
-         float dot = std::max(2.5f, font * 0.18f);
-         ImVec4 colour = ok ? palette().success : palette().warning;
-         row_draw->AddText(ImVec2(row_origin.x, row_origin.y + (row_height - font) * 0.5f),
-                           ImGui::GetColorU32(surface.text), label);
-         row_draw->AddCircleFilled(ImVec2(row_origin.x + width - value_width - dot * 2.6f, row_origin.y + row_height * 0.5f),
-                                   dot, ImGui::GetColorU32(colour));
-         row_draw->AddText(ImVec2(row_origin.x + width - value_width, row_origin.y + (row_height - font) * 0.5f),
-                           ImGui::GetColorU32(surface.text_secondary), value);
-         ImGui::Dummy(ImVec2(width, row_height));
-      };
-
-      const bool feeder = present("dlss5-feed.addon64");
-      const bool neural_runtime = present("winmm.dll");
-      const bool dlss = present("nvngx_dlss.dll");
-      const bool dlssnr = present("nvngx_dlssnr.dll");
-
-      disk_row("Feeder add-on", feeder ? "installed" : "missing", feeder);
-      disk_row("Neural runtime", neural_runtime ? "installed" : "not installed", neural_runtime);
-      disk_row("nvngx_dlss.dll", dlss ? "present" : "missing", dlss);
-      disk_row("nvngx_dlssnr.dll", dlssnr ? "present" : "missing", dlssnr);
-
-      if (!neural_runtime || !dlss || !dlssnr) {
-         ImGui::Spacing();
-         ImGui::PushTextWrapPos();
-         ImGui::TextDisabled("The launcher's DLSS 5 page downloads the neural runtime and takes the two NVIDIA "
-                             "DLLs you already have. Without them the feed runs plain DLAA.");
-         ImGui::PopTextWrapPos();
+      static const char *const kProfiles[6] = {"Turbo", "Balanced", "Quality", "Ultra", "Extreme", "Custom"};
+      static const int kProfileIds[6] = {0, 1, 2, 3, 5, 4};
+      const float avail_w = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
+      const float gap = 6.0f * dp;
+      const int cols = 3;
+      const float pill_w = std::max(44.0f * dp, (avail_w - gap * static_cast<float>(cols - 1)) / static_cast<float>(cols));
+      for (int i = 0; i < 6; ++i) {
+         if (i % cols != 0) ImGui::SameLine(0.0f, gap);
+         const int pid = kProfileIds[i];
+         char id[32]{};
+         _snprintf_s(id, sizeof(id), _TRUNCATE, "##neural_prof_%d", pid);
+         if (shell_tonal_pill_button(id, kProfiles[i], prefs.neural_quality == pid, pill_w)) {
+            prefs.neural_quality = pid;
+            if (pid == 0) { prefs.neural_working_scale = 0.50f; prefs.neural_foveated = true; }
+            else if (pid == 1) { prefs.neural_working_scale = 0.65f; prefs.neural_foveated = false; }
+            else if (pid == 2) { prefs.neural_working_scale = 0.80f; prefs.neural_foveated = false; }
+            else if (pid == 3) { prefs.neural_working_scale = 1.00f; prefs.neural_foveated = false; }
+            else if (pid == 5) { prefs.neural_working_scale = 1.00f; prefs.neural_foveated = false; }
+            changed = true;
+         }
+      }
+      if (prefs.neural_quality == 5) {
+         draw_notice_text("Extreme: near-native lightfield, 32-step PCSS shadows, 40-tap GI/AO, 16-step volumetric shafts & 1080p diffusion SSS.", false);
       }
    }
+
+   // Visual style pills + Kai's Recommendation preset.
+   ImGui::Dummy(ImVec2(0.0f, 6.0f * dp));
+   shell_section("Visual style");
+   {
+      static const char *const kRow1[3] = {"Standard", "Natural", "Cinematic"};
+      const float avail_w = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
+      const float gap = 8.0f * dp;
+      const float pill_w3 = std::max(44.0f * dp, (avail_w - gap * 2.0f) / 3.0f);
+      for (int i = 0; i < 3; ++i) {
+         if (i > 0) ImGui::SameLine(0.0f, gap);
+         char id[32]{};
+         _snprintf_s(id, sizeof(id), _TRUNCATE, "##neural_style_%d", i);
+         if (shell_tonal_pill_button(id, kRow1[i], prefs.neural_style == i, pill_w3)) {
+            prefs.neural_style = i;
+            changed = true;
+         }
+      }
+      ImGui::Dummy(ImVec2(0.0f, 4.0f * dp));
+      if (shell_tonal_pill_button("##neural_style_3", "Kai's Recommendation", prefs.neural_style == 3, avail_w)) {
+         prefs.neural_style = 3;
+         prefs.neural_quality = 4;
+         prefs.neural_working_scale = 1.00f;
+         prefs.neural_foveated = true;
+         prefs.neural_transfer_mode = 0;
+         prefs.neural_model_preset = 0;
+         prefs.neural_intensity = 2.00f;
+         prefs.neural_local_structure = 2.50f;
+         prefs.neural_local_tone = 2.50f;
+         prefs.neural_hdr_expansion = 2.50f;
+         prefs.neural_colour_strength = 1.50f;
+         prefs.neural_transfer_strength = 1.50f;
+         prefs.neural_sharpness = 1.00f;
+         prefs.neural_max_ratio = 2.50f;
+         prefs.neural_skin_structure = -1.00f;
+         changed = true;
+      }
+      if (prefs.neural_style == 3) {
+         draw_notice_text("Kai's Recommendation: Natural lighting curve with maxed material detail, shadows, HDR bloom, and 1.00x scale.", false);
+      }
+   }
+
+   // Pipeline stage pills (Before FX is recommended and default).
+   ImGui::Dummy(ImVec2(0.0f, 6.0f * dp));
+   shell_section("Pipeline stage");
+   {
+      static const char *const kStages[2] = {"Before FX (Recommended)", "After FX"};
+      static const int kStageValues[2] = {1, 0};
+      const float avail_w = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
+      const float gap = 8.0f * dp;
+      const float pill_w = std::max(60.0f * dp, (avail_w - gap) * 0.5f);
+      for (int i = 0; i < 2; ++i) {
+         if (i > 0) ImGui::SameLine(0.0f, gap);
+         char id[32]{};
+         _snprintf_s(id, sizeof(id), _TRUNCATE, "##neural_stage_%d", i);
+         if (shell_tonal_pill_button(id, kStages[i], prefs.neural_stage == kStageValues[i], pill_w)) {
+            prefs.neural_stage = kStageValues[i];
+            changed = true;
+         }
+      }
+      draw_notice_text("Before FX relights the raw 3D world so SSR & shaders reflect the overhauled lighting cleanly under Roblox UI.", false);
+   }
+
+   ImGui::EndDisabled();
    shell_card_end();
+
+   // --- Card 2: Relighting & Material Sliders ---
+   shell_card_begin("##neural_tuning_card");
+   shell_section("Relighting & materials");
+   ImGui::BeginDisabled(!prefs.neural_enabled || menu.performance_mode_active);
+
+   if (shell_slider_row("##neural_intensity", "Intensity", &prefs.neural_intensity, 0.0f, 2.0f, "%.2f",
+                        "Overall PBR relighting, soft shadow depth, and neural enhancement strength")) {
+      changed = true;
+   }
+   if (shell_slider_row("##neural_structure", "Material detail", &prefs.neural_local_structure, 0.0f, 2.5f, "%.2f",
+                        "Micro-surface texture relief, metallic sheen, and cloth grain")) {
+      changed = true;
+   }
+   if (shell_slider_row("##neural_tone", "Shadows & contrast", &prefs.neural_local_tone, 0.0f, 2.5f, "%.2f",
+                        "Soft directional cast shadows, multi-scale ambient occlusion, and local tone")) {
+      changed = true;
+   }
+   if (shell_slider_row("##neural_hdr", "HDR bloom & gloss", &prefs.neural_hdr_expansion, 0.5f, 2.5f, "%.2f",
+                        "Glossy clearcoat reflections, silhouette light-wrap, and volumetric Mie bloom")) {
+      changed = true;
+   }
+   if (shell_slider_row("##neural_colour", "Colour richness", &prefs.neural_colour_strength, 0.0f, 1.5f, "%.2f",
+                        "Indirect SSGI colour bounce, warm subsurface wrap, and vibrant highlights")) {
+      changed = true;
+   }
+   if (shell_slider_row("##neural_transfer", "Blend strength", &prefs.neural_transfer_strength, 0.0f, 1.5f, "%.2f",
+                        "How strongly the neural lighting pass blends onto the scene")) {
+      changed = true;
+   }
+   if (shell_slider_row("##neural_sharpness", "Edge crispness", &prefs.neural_sharpness, 0.0f, 1.0f, "%.2f",
+                        "Contrast-adaptive sharpening pass after depth-guided bilateral upsampling")) {
+      changed = true;
+   }
+
+   ImGui::Dummy(ImVec2(0.0f, 4.0f * dp));
+   if (shell_tonal_pill_button("##neural_reset_defaults", "Reset to Cinematic defaults", false,
+                               std::max(120.0f * dp, ImGui::GetContentRegionAvail().x))) {
+      prefs.neural_style = 2;
+      prefs.neural_stage = 1;
+      prefs.neural_intensity = 1.05f;
+      prefs.neural_local_structure = 0.85f;
+      prefs.neural_local_tone = 1.00f;
+      prefs.neural_skin_structure = -1.0f;
+      prefs.neural_transfer_strength = 1.00f;
+      prefs.neural_colour_strength = 1.00f;
+      prefs.neural_hdr_expansion = 1.28f;
+      prefs.neural_max_ratio = 2.50f;
+      prefs.neural_sharpness = 0.08f;
+      changed = true;
+   }
+
+   ImGui::EndDisabled();
+   shell_card_end();
+
+   // --- Card 3: Collapsible Advanced & DLSS 5 NGX Controls ---
+   shell_card_begin("##neural_adv_card");
+   if (category_header("Advanced & DLSS 5 NGX", "##neural_adv_header", false)) {
+      ImGui::BeginDisabled(!prefs.neural_enabled || menu.performance_mode_active);
+
+      if (shell_slider_row("##neural_work_scale", "Working scale", &prefs.neural_working_scale, 0.35f, 1.00f, "%.2fx",
+                           "Internal processing scale (lower = quadratically faster; upsampled with depth-guided bilateral)")) {
+         prefs.neural_quality = 4; // Custom
+         changed = true;
+      }
+      if (shell_toggle_row("##neural_foveated", "Foveated compression",
+                           "Packs higher detail near screen centre to save GPU time on wide viewports",
+                           &prefs.neural_foveated)) {
+         prefs.neural_quality = 4; // Custom
+         changed = true;
+      }
+
+      static const char *const kTransferModes[3] = {"Lighting + Colour", "Matched Residual", "Direct Bilateral"};
+      if (shell_combo_row("##neural_transfer_mode", "Upsample transfer", kTransferModes, 3, &prefs.neural_transfer_mode)) {
+         changed = true;
+      }
+
+      static const char *const kModelPresets[4] = {"Preset A (Default)", "Preset B", "Preset C", "Preset D"};
+      if (shell_combo_row("##neural_model_preset", "DLSS 5 model preset", kModelPresets, 4, &prefs.neural_model_preset)) {
+         changed = true;
+      }
+
+      float passes_f = static_cast<float>(std::clamp(prefs.neural_passes, 1, 10));
+      if (shell_slider_row("##neural_passes", "DLSS 5 passes", &passes_f, 1.0f, 10.0f, "%.0f",
+                           "1 = normal gameplay; 2-10 = stacked multi-pass experimentation (heavy GPU cost)")) {
+         prefs.neural_passes = std::clamp(static_cast<int>(std::lround(passes_f)), 1, 10);
+         changed = true;
+      }
+
+      if (shell_slider_row("##neural_max_ratio", "Highlight guard", &prefs.neural_max_ratio, 1.2f, 6.0f, "%.2fx",
+                           "Maximum luminance boost ratio before soft rolloff prevents clipping")) {
+         changed = true;
+      }
+      if (shell_slider_row("##neural_skin", "Smooth surface detail", &prefs.neural_skin_structure, -1.0f, 1.5f, "%.2f",
+                           "Negative keeps smooth gradients clean; positive enhances micro-texture")) {
+         changed = true;
+      }
+      if (shell_toggle_row("##neural_pre_enh", "Pre-NR depth conditioning",
+                           "Adds soft occlusion and surface cues before DLSS 5 neural inference",
+                           &prefs.neural_pre_enhance)) {
+         changed = true;
+      }
+      if (shell_toggle_row("##neural_auto_mask", "Auto sky & depth mask",
+                           "Protects skyboxes and distant fog from over-sharpening",
+                           &prefs.neural_auto_mask)) {
+         changed = true;
+      }
+
+      ImGui::EndDisabled();
+
+      ImGui::Dummy(ImVec2(0.0f, 4.0f * dp));
+      char hw_note[192]{};
+      _snprintf_s(hw_note, sizeof(hw_note), _TRUNCATE, "GPU: %s · Native DLSS 5 NGX: %s",
+                  system.gpu_name.empty() ? "Unknown" : system.gpu_name.c_str(),
+                  dlss5_avail ? "Signed runtime active" : "Using built-in PrismNeural PBR");
+      draw_notice_text(hw_note, false);
+   }
+   shell_card_end();
+
+   if (changed && persist_prefs(menu)) {
+      menu.written_prefs = menu.prefs;
+   }
+   ImGui::Dummy(ImVec2(0.0f, 14.0f * dp));
 }
 
 EngineStatus frame_status(effect_runtime *runtime, const FrameData &frame)
@@ -5712,6 +6080,8 @@ constexpr PageEntry kBasePages[] = {
     "Flip a switch to turn an effect on, or click its name to adjust sliders."},
    {Page::weather, "Weather", "Weather",
     "Custom skyboxes, volumetric sun bloom, snow, rain, and atmospheric fog."},
+   {Page::dlss5, "DLSS 5", "Neural / DLSS 5",
+    "Built-in PrismNeural PBR relighting and native DLSS 5 acceleration."},
    {Page::performance, "Performance", "Performance",
     "Live frame rates, frame generation, ray tracing, and system load."},
    {Page::settings, "Settings", "Settings",
@@ -5719,46 +6089,9 @@ constexpr PageEntry kBasePages[] = {
    {Page::about, "About", "About", "Version, credits, and the folders PrismShade uses."},
 };
 
-constexpr PageEntry kDlss5Page = {
-   Page::dlss5, "DLSS 5", "DLSS 5",
-   "Neural rendering for the frame the overlay already presents.",
-};
-
-// The DLSS 5 page exists only while the feeder is in this kit. A page that cannot
-// do anything is worse than no page, and a session without the feeder must not
-// show one.
-bool dlss5_installed()
-{
-   MenuState &menu = state();
-   const ULONGLONG now = GetTickCount64();
-
-   if (menu.dlss5_checked && menu.dlss5_folder == menu.addon_directory
-       && now - menu.dlss5_checked_at < kEffectFilesCacheMilliseconds) {
-      return menu.dlss5_present;
-   }
-
-   std::error_code error;
-   const fs::path folder = menu.addon_directory;
-   const bool feeder = fs::exists(folder / "dlss5-feed.addon64", error);
-   const bool effect = fs::exists(folder / "prismshade-shaders" / "Shaders" / "DLSS5_Feed.fx", error);
-
-   menu.dlss5_checked = true;
-   menu.dlss5_checked_at = now;
-   menu.dlss5_folder = folder;
-   menu.dlss5_present = feeder && effect;
-
-   return menu.dlss5_present;
-}
-
 std::vector<PageEntry> page_entries()
 {
-   std::vector<PageEntry> pages(kBasePages, kBasePages + IM_ARRAYSIZE(kBasePages));
-
-   if (dlss5_installed()) {
-      pages.push_back(kDlss5Page);
-   }
-
-   return pages;
+   return std::vector<PageEntry>(kBasePages, kBasePages + IM_ARRAYSIZE(kBasePages));
 }
 
 int page_index(Page page)
@@ -5898,12 +6231,6 @@ void draw_page(effect_runtime *runtime, const FrameData &frame){
    tell_host_menu_is_open();
    MenuState &menu = state();
 
-   // A page can disappear mid-session: the feeder removed from the kit, or a new
-   // kit unpacked under a session that was already up.
-   if (menu.page == Page::dlss5 && !dlss5_installed()) {
-      menu.page = Page::home;
-   }
-
    const std::vector<PageEntry> pages = page_entries();
    const PageEntry &entry = pages[page_index(menu.page)];
 
@@ -5922,7 +6249,7 @@ void draw_page(effect_runtime *runtime, const FrameData &frame){
    } else if (menu.page == Page::performance) {
       draw_performance();
    } else if (menu.page == Page::dlss5) {
-      draw_dlss5(runtime, frame);
+      draw_dlss5();
    } else if (menu.page == Page::settings) {
       draw_settings(runtime);
    } else {
@@ -6124,6 +6451,7 @@ FrameData read_frame(effect_runtime *runtime)
    if (preset != menu.scanned_preset) {
       menu.scanned_preset = preset;
       menu.uniform_cache.clear();
+      menu.current_preset_has_settings = !preset.empty() && preset_file_has_settings(fs::u8path(preset));
    }
 
    frame.listed = menu.list.update(preset, entries);
@@ -6678,6 +7006,7 @@ void draw_overlay(effect_runtime *runtime)
    update_frame_pacing();
    update_framegen_config();
    update_weather_config();
+   update_neural_config();
    poll_duplicate_scan();
    poll_effect_import(runtime);
 

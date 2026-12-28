@@ -1,4 +1,5 @@
 #include "MSInteropPresenter.h"
+#include "MSNeuralRendering.h"
 #include "MSRayTracing.h"
 
 #include <d3dcompiler.h>
@@ -289,6 +290,21 @@ bool InteropPresenter::initialize(ID3D11Device *device, ID3D11DeviceContext *con
          raytracingStatus_ = raytracing_->status();
       }
    }
+   neural_ = std::make_unique<NeuralRenderer>();
+   {
+      std::vector<std::filesystem::path> neuralDirs;
+      if (!pluginDirectory.empty()) {
+         neuralDirs.push_back(pluginDirectory);
+         if (pluginDirectory.has_parent_path()) neuralDirs.push_back(pluginDirectory.parent_path());
+      }
+      std::string neuralStatus;
+      if (!neural_->initialize(device12_.Get(), neuralDirs, &neuralStatus)) {
+         neuralStatus_ = neuralStatus.empty() ? "unavailable" : neuralStatus;
+         neural_.reset();
+      } else {
+         neuralStatus_ = neural_->status();
+      }
+   }
    active_ = true;
    return true;
 }
@@ -338,6 +354,11 @@ void InteropPresenter::shutdown()
       raytracing_.reset();
    }
    raytracingStatus_ = "unavailable";
+   if (neural_) {
+      neural_->shutdown();
+      neural_.reset();
+   }
+   neuralStatus_ = "unavailable";
    device12_.Reset();
    context4_.Reset();
    device5_.Reset();
@@ -639,6 +660,7 @@ bool InteropPresenter::create_ring()
 void InteropPresenter::release_ring()
 {
    if (raytracing_) raytracing_->release_size_resources();
+   if (neural_) neural_->release_size_resources();
    release_standalone_dlaa_slot();
    ssOutput_.Reset();
    ssWidth_ = 0;
@@ -840,13 +862,22 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, const 
    fgInput.ui = slot.ui.Get();
    fgInput.motionVectors = slot.mv.Get();
    fgInput.depth = slot.depth.Get();
-   const UpscaleMode effectiveUpscale = params.upscaleMode != UpscaleMode::Off
+   UpscaleMode effectiveUpscale = params.upscaleMode != UpscaleMode::Off
       ? params.upscaleMode
       : (params.dlaaEnabled ? UpscaleMode::NativeAA : UpscaleMode::Off);
    UINT upRenderW = width_;
    UINT upRenderH = height_;
    UINT upOutW = width_;
    UINT upOutH = height_;
+   // On the post-UI present path, slot.colour/depth/mv are always populated at
+   // full width_ x height_ (not downsampled into a top-left sub-rect). Passing
+   // a sub-native renderExtent to DLSS/FSR here would crop and zoom the top-left
+   // corner to full screen, so clamp sub-native modes to NativeAA post-UI
+   // (Under-UI standalone DLSS/FSR keeps true sub-native render extents).
+   if (effectiveUpscale == UpscaleMode::Quality || effectiveUpscale == UpscaleMode::Balanced
+       || effectiveUpscale == UpscaleMode::Performance || effectiveUpscale == UpscaleMode::UltraPerformance) {
+      effectiveUpscale = UpscaleMode::NativeAA;
+   }
    compute_upscale_dimensions(effectiveUpscale, width_, height_, upRenderW, upRenderH, upOutW, upOutH);
    if (params.renderWidth > 0 && params.renderHeight > 0) {
       upRenderW = params.renderWidth;
@@ -907,6 +938,42 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, const 
          dlaaRan = backend_->evaluate_dlaa(list, fgInput, targetOut);
          ssRan = dlaaRan && useSs;
       }
+   }
+   // Over-UI Native Neural Rendering (when user explicitly uses Over-UI mode):
+   // runs directly in this D3D12 command list into dlaaOutput_ before composite/FG.
+   if (!dlaaRan && params.hasNeuralSettings && params.neuralSettings.enabled != 0u
+       && neural_ && neural_->available() && ensure_dlaa_output()) {
+      targetOut = dlaaOutput_.Get();
+      D3D12_RESOURCE_BARRIER toNeural[4]{};
+      UINT nb = 0;
+      push_tr(toNeural, nb, slot.colour.Get(), stColour, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      push_tr(toNeural, nb, slot.mv.Get(), stMv, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      push_tr(toNeural, nb, slot.depth.Get(), stDepth, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      push_tr(toNeural, nb, targetOut, stTargetOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      if (nb > 0) list->ResourceBarrier(nb, toNeural);
+      NeuralFrameParams np{};
+      np.width = width_;
+      np.height = height_;
+      np.hasDepth = params.hasDepth;
+      np.hasMotion = params.mvFrame != nullptr && params.mvFrame->previous_valid;
+      np.reset = params.reset || (params.mvFrame == nullptr || !params.mvFrame->previous_valid);
+      np.frameIndex = static_cast<UINT>(slot.counter & 0xFFFFFFFFu);
+      np.projX = params.cameraProjX;
+      np.projY = params.cameraProjY;
+      np.nearPlane = params.cameraNearPlane;
+      if (params.currentCamera != nullptr && params.currentCamera->valid) {
+         np.hasWorldCamera = true;
+         std::memcpy(np.invViewProj, params.currentCamera->inv_view_proj, sizeof(np.invViewProj));
+         std::memcpy(np.cameraPos, params.currentCamera->position, sizeof(np.cameraPos));
+         np.worldUpView[0] = params.currentCamera->right[1];
+         np.worldUpView[1] = params.currentCamera->up[1];
+         np.worldUpView[2] = params.currentCamera->back[1];
+      }
+      np.settings = params.neuralSettings;
+      dlaaRan = neural_->render(list, slot.colour.Get(), kFormat,
+         params.hasDepth ? slot.depth.Get() : nullptr,
+         np.hasMotion ? slot.mv.Get() : nullptr, targetOut, np);
+      neuralStatus_ = neural_->status();
    }
 
    const bool needFsrPrepare = backend_ && backend_->is_frame_gen() && !keepResourcesInPsrAcrossPresent
@@ -1971,6 +2038,150 @@ bool InteropPresenter::finish_standalone_dlaa_and_raytracing(const PresentParams
    if (dlaaRanOut != nullptr) *dlaaRanOut = dlaaRan;
    if (rtRanOut != nullptr) *rtRanOut = rtRan;
    return dlaaRan || rtRan;
+}
+
+bool InteropPresenter::neural_supported() const
+{
+   return active_ && neural_ && neural_->available();
+}
+
+bool InteropPresenter::neural_dlss5_available() const
+{
+   return active_ && neural_ && neural_->dlss5_ngx_available();
+}
+
+bool InteropPresenter::neural_dlss5_active() const
+{
+   return active_ && neural_ && neural_->dlss5_active_last_frame();
+}
+
+const char *InteropPresenter::neural_status() const
+{
+   return neural_ ? neural_->status() : neuralStatus_.c_str();
+}
+
+const char *InteropPresenter::neural_backend() const
+{
+   return neural_ ? neural_->active_backend_name() : "off";
+}
+
+UINT InteropPresenter::neural_working_width() const
+{
+   return neural_ ? neural_->working_width() : 0u;
+}
+
+UINT InteropPresenter::neural_working_height() const
+{
+   return neural_ ? neural_->working_height() : 0u;
+}
+
+bool InteropPresenter::begin_standalone_neural(StandaloneDlaaView &view)
+{
+   if (!active_ || !neural_supported() || standalone_.inFlight) return false;
+   if (!ensure_standalone_dlaa_slot(/*needOut=*/true, false, false, false)) return false;
+   if (standalone_.d12DoneValue != 0 && standalone_.d12Done11) {
+      if (FAILED(context4_->Wait(standalone_.d12Done11.Get(), standalone_.d12DoneValue))) {
+         return false;
+      }
+   }
+   standalone_.inFlight = true;
+   view.colour = standalone_.colour11.Get();
+   view.colourRtv = standalone_.colourRtv.Get();
+   view.mv = standalone_.mv11.Get();
+   view.mvRtv = standalone_.mvRtv.Get();
+   view.depth = standalone_.depth11.Get();
+   view.depthRtv = standalone_.depthRtv.Get();
+   view.out = standalone_.out11.Get();
+   view.outSrv = standalone_.outSrv.Get();
+   return true;
+}
+
+bool InteropPresenter::finish_standalone_neural(const PresentParams &params,
+   const OverlayNeuralSettings &settings)
+{
+   const bool wasInFlight = standalone_.inFlight;
+   standalone_.inFlight = false;
+   if (!active_ || !standalone_.ready || !wasInFlight || !neural_ || !neural_->available()) {
+      if (context_ != nullptr) context_->Flush();
+      return false;
+   }
+   const UINT64 value = standalone_.counter + 1;
+   if (FAILED(context4_->Signal(standalone_.d11Done11.Get(), value))) return false;
+   standalone_.counter = value;
+   context_->Flush();
+   const std::size_t allocIdx = static_cast<std::size_t>(value % StandaloneDlaaSlot::kAllocators);
+   if (standalone_.submitted[allocIdx] != 0
+       && !wait_cpu(idleFence_.Get(), standalone_.submitted[allocIdx])) {
+      return false;
+   }
+   ID3D12CommandAllocator *alloc = standalone_.allocators[allocIdx].Get();
+   if (FAILED(alloc->Reset())
+       || FAILED(standalone_.list->Reset(alloc, nullptr))) {
+      return false;
+   }
+   ID3D12GraphicsCommandList *list = standalone_.list.Get();
+   D3D12_RESOURCE_BARRIER toInputs[4] = {
+      transition_barrier(standalone_.colour.Get(), D3D12_RESOURCE_STATE_COMMON,
+         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
+      transition_barrier(standalone_.mv.Get(), D3D12_RESOURCE_STATE_COMMON,
+         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
+      transition_barrier(standalone_.depth.Get(), D3D12_RESOURCE_STATE_COMMON,
+         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
+      transition_barrier(standalone_.out.Get(), D3D12_RESOURCE_STATE_COMMON,
+         D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+   };
+   list->ResourceBarrier(4, toInputs);
+
+   NeuralFrameParams np{};
+   np.width = width_;
+   np.height = height_;
+   np.hasDepth = params.hasDepth;
+   np.hasMotion = params.mvFrame != nullptr && params.mvFrame->previous_valid;
+   np.reset = params.reset || (params.mvFrame == nullptr || !params.mvFrame->previous_valid);
+   np.frameIndex = static_cast<UINT>(standalone_.counter & 0xFFFFFFFFu);
+   np.projX = params.cameraProjX;
+   np.projY = params.cameraProjY;
+   np.nearPlane = params.cameraNearPlane;
+   if (params.currentCamera != nullptr && params.currentCamera->valid) {
+      np.hasWorldCamera = true;
+      std::memcpy(np.invViewProj, params.currentCamera->inv_view_proj, sizeof(np.invViewProj));
+      std::memcpy(np.cameraPos, params.currentCamera->position, sizeof(np.cameraPos));
+      np.worldUpView[0] = params.currentCamera->right[1];
+      np.worldUpView[1] = params.currentCamera->up[1];
+      np.worldUpView[2] = params.currentCamera->back[1];
+   }
+   np.settings = settings;
+
+   const bool ran = neural_->render(list, standalone_.colour.Get(), kFormat,
+      params.hasDepth ? standalone_.depth.Get() : nullptr,
+      np.hasMotion ? standalone_.mv.Get() : nullptr,
+      standalone_.out.Get(), np);
+   neuralStatus_ = neural_->status();
+
+   D3D12_RESOURCE_BARRIER revert[4] = {
+      transition_barrier(standalone_.out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+         D3D12_RESOURCE_STATE_COMMON),
+      transition_barrier(standalone_.colour.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+         D3D12_RESOURCE_STATE_COMMON),
+      transition_barrier(standalone_.mv.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+         D3D12_RESOURCE_STATE_COMMON),
+      transition_barrier(standalone_.depth.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+         D3D12_RESOURCE_STATE_COMMON),
+   };
+   list->ResourceBarrier(4, revert);
+   if (FAILED(list->Close())) return false;
+
+   queue_->Wait(standalone_.d11Done.Get(), value);
+   ID3D12CommandList *lists[] = {list};
+   queue_->ExecuteCommandLists(1, lists);
+   const HRESULT doneSignal = queue_->Signal(standalone_.d12Done.Get(), value);
+   if (FAILED(doneSignal)) return false;
+   standalone_.d12DoneValue = value;
+   const std::uint64_t idle = ++idleValue_;
+   if (FAILED(queue_->Signal(idleFence_.Get(), idle))) return false;
+   standalone_.submitted[allocIdx] = idle;
+   if (FAILED(context4_->Wait(standalone_.d12Done11.Get(), value))) return false;
+   return ran;
 }
 
 }  // namespace prismshade::windows

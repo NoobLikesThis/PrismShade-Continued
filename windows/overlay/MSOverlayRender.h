@@ -41,12 +41,13 @@ public:
    void set_mv_debug(bool enabled);
    void set_menu_open(bool open) { menuOpen_ = open; }
    void set_framegen_live_config(bool enabled, std::uint32_t numFramesToGenerate, bool allowUnderUi,
-      UpscaleMode upscaleMode = UpscaleMode::Off, bool autoBypass = false)
+      UpscaleMode upscaleMode = UpscaleMode::Off, bool autoBypass = false, bool performanceMode = false)
    {
       frameGenLiveEnabled_ = enabled;
       frameGenNumToGenerate_ = numFramesToGenerate > 0 ? numFramesToGenerate : 1u;
       frameGenAllowUnderUi_ = allowUnderUi;
       frameGenAutoBypass_ = autoBypass;
+      performanceMode_ = performanceMode;
       if (!autoBypass) {
          fgAutoBypassActive_ = false;
          fgAutoBypassCandidateSince_ = 0;
@@ -55,6 +56,10 @@ public:
       dlaaLiveEnabled_ = (upscaleMode != UpscaleMode::Off);
       if (upscaleMode == UpscaleMode::Off) underUiDlaaActive_ = false;
    }
+   bool performance_mode() const { return performanceMode_; }
+   bool prepare_under_ui_half_res(ID3D11Texture2D *sceneColour, ID3D11Texture2D *sceneDepth,
+      ID3D11Texture2D *&halfColourOut, ID3D11Texture2D *&halfDepthOut);
+   bool finish_under_ui_half_res(ID3D11Texture2D *sceneColour, bool sharpen = true);
    void set_camera(const float world_to_view[12], float projection_x, float projection_y,
       float near_plane, float vertical_fov_radians, float aspect, bool valid);
    const MotionVectorFrame &motion_vector_frame() const { return mvFrame_; }
@@ -207,6 +212,16 @@ public:
    void invalidate_weather_views() { weatherSystem_.invalidate_external_views(); }
    bool run_under_ui_weather_pre(ID3D11Texture2D *sceneColour, ID3D11Texture2D *depthTexture, float timeSeconds);
    bool run_under_ui_weather_post(ID3D11Texture2D *sceneColour, ID3D11Texture2D *depthTexture, float timeSeconds);
+   // Native D3D12 Neural Rendering (Turbo DLSS 5 NGX + Built-in AAA PrismNeural PBR).
+   void set_neural_settings(const OverlayNeuralSettings &settings) { neuralSettings_ = settings; }
+   const OverlayNeuralSettings &neural_settings() const { return neuralSettings_; }
+   bool neural_available() const;
+   bool neural_dlss5_available() const;
+   bool neural_dlss5_active() const;
+   const char *neural_status() const;
+   UINT neural_working_width() const;
+   UINT neural_working_height() const;
+   bool run_under_ui_neural(ID3D11Texture2D *sceneColour, std::uint64_t frame);
    bool frame_generation() const { return frameGeneration_; }
    // Whether the last draw sampled a paired client depth (and therefore wrote
    // it into the depth attachment). A false here means the engine got a stale
@@ -433,11 +448,22 @@ private:
    std::uint32_t frameGenNumToGenerate_ = 1;
    bool frameGenAllowUnderUi_ = true;
    bool frameGenAutoBypass_ = false;
+   bool performanceMode_ = false;
    bool fgAutoBypassActive_ = false;
    unsigned long long fgAutoBypassCandidateSince_ = 0;
    double clientFrameIntervalMs_ = 0.0;
    std::uint64_t lastClientFrameIndex_ = 0;
    unsigned long long lastClientFrameTick_ = 0;
+   Microsoft::WRL::ComPtr<ID3D11Texture2D> perfHalfColour_;
+   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> perfHalfColourRtv_;
+   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> perfHalfColourSrv_;
+   Microsoft::WRL::ComPtr<ID3D11Texture2D> perfHalfDepth_;
+   Microsoft::WRL::ComPtr<ID3D11DepthStencilView> perfHalfDepthDsv_;
+   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> perfHalfDepthSrv_;
+   UINT perfHalfWidth_ = 0;
+   UINT perfHalfHeight_ = 0;
+   bool ensure_perf_half_targets(UINT fullW, UINT fullH);
+   void reset_perf_half_targets();
    bool dlaaLiveEnabled_ = false;
    UpscaleMode upscaleMode_ = UpscaleMode::Off;
    bool underUiDlaaActive_ = false;
@@ -685,6 +711,7 @@ private:
    CachedSceneView sceneViewCache_[kSceneViewCacheSize]{};
    std::size_t sceneViewCacheNext_ = 0;
    WeatherSystem weatherSystem_;
+   OverlayNeuralSettings neuralSettings_{};
 };
 
 // Cross-module handoff for the PrismShade add-on, which runs in this same process

@@ -257,6 +257,48 @@ void apply_key(std::string_view key, std::string_view value, Prefs &prefs)
       parse_flag(value, prefs.weather_use_raytracing);
    } else if (key == "weather_custom_skybox") {
       prefs.weather_custom_skybox = std::string(value);
+   } else if (key == "neural_enabled") {
+      parse_flag(value, prefs.neural_enabled);
+   } else if (key == "neural_backend") {
+      if (parse_int(value, integer)) prefs.neural_backend = std::clamp(integer, 0, 2);
+   } else if (key == "neural_quality") {
+      if (parse_int(value, integer)) prefs.neural_quality = std::clamp(integer, 0, 5);
+   } else if (key == "neural_style") {
+      if (parse_int(value, integer)) prefs.neural_style = std::clamp(integer, 0, 3);
+   } else if (key == "neural_stage") {
+      if (parse_int(value, integer)) prefs.neural_stage = std::clamp(integer, 0, 1);
+   } else if (key == "neural_transfer_mode") {
+      if (parse_int(value, integer)) prefs.neural_transfer_mode = std::clamp(integer, 0, 2);
+   } else if (key == "neural_model_preset") {
+      if (parse_int(value, integer)) prefs.neural_model_preset = std::clamp(integer, 0, 3);
+   } else if (key == "neural_passes") {
+      if (parse_int(value, integer)) prefs.neural_passes = std::clamp(integer, 1, 10);
+   } else if (key == "neural_auto_mask") {
+      parse_flag(value, prefs.neural_auto_mask);
+   } else if (key == "neural_foveated") {
+      parse_flag(value, prefs.neural_foveated);
+   } else if (key == "neural_pre_enhance") {
+      parse_flag(value, prefs.neural_pre_enhance);
+   } else if (key == "neural_working_scale") {
+      if (parse_float(value, number)) prefs.neural_working_scale = std::clamp(number, 0.35f, 1.00f);
+   } else if (key == "neural_intensity") {
+      if (parse_float(value, number)) prefs.neural_intensity = std::clamp(number, 0.0f, 2.0f);
+   } else if (key == "neural_local_structure") {
+      if (parse_float(value, number)) prefs.neural_local_structure = std::clamp(number, 0.0f, 2.5f);
+   } else if (key == "neural_local_tone") {
+      if (parse_float(value, number)) prefs.neural_local_tone = std::clamp(number, 0.0f, 2.5f);
+   } else if (key == "neural_skin_structure") {
+      if (parse_float(value, number)) prefs.neural_skin_structure = std::clamp(number, -1.0f, 1.5f);
+   } else if (key == "neural_transfer_strength") {
+      if (parse_float(value, number)) prefs.neural_transfer_strength = std::clamp(number, 0.0f, 1.5f);
+   } else if (key == "neural_colour_strength") {
+      if (parse_float(value, number)) prefs.neural_colour_strength = std::clamp(number, 0.0f, 1.5f);
+   } else if (key == "neural_hdr_expansion") {
+      if (parse_float(value, number)) prefs.neural_hdr_expansion = std::clamp(number, 0.5f, 2.5f);
+   } else if (key == "neural_max_ratio") {
+      if (parse_float(value, number)) prefs.neural_max_ratio = std::clamp(number, 1.2f, 6.0f);
+   } else if (key == "neural_sharpness") {
+      if (parse_float(value, number)) prefs.neural_sharpness = std::clamp(number, 0.0f, 1.0f);
    } else if (key == "dlaa_enabled") {
       bool legacy_dlaa = false;
       if (parse_flag(value, legacy_dlaa) && legacy_dlaa && prefs.upscale_mode == 0) {
@@ -438,6 +480,48 @@ std::string serialize_prefs(const Prefs &prefs)
       text += "\nweather_custom_skybox=";
       text += prefs.weather_custom_skybox;
    }
+   text += "\nneural_enabled=";
+   text += prefs.neural_enabled ? "1" : "0";
+   text += "\nneural_backend=";
+   text += std::to_string(std::clamp(prefs.neural_backend, 0, 2));
+   text += "\nneural_quality=";
+   text += std::to_string(std::clamp(prefs.neural_quality, 0, 5));
+   text += "\nneural_style=";
+   text += std::to_string(std::clamp(prefs.neural_style, 0, 3));
+   text += "\nneural_stage=";
+   text += std::to_string(std::clamp(prefs.neural_stage, 0, 1));
+   text += "\nneural_transfer_mode=";
+   text += std::to_string(std::clamp(prefs.neural_transfer_mode, 0, 2));
+   text += "\nneural_model_preset=";
+   text += std::to_string(std::clamp(prefs.neural_model_preset, 0, 3));
+   text += "\nneural_passes=";
+   text += std::to_string(std::clamp(prefs.neural_passes, 1, 10));
+   text += "\nneural_auto_mask=";
+   text += prefs.neural_auto_mask ? "1" : "0";
+   text += "\nneural_foveated=";
+   text += prefs.neural_foveated ? "1" : "0";
+   text += "\nneural_pre_enhance=";
+   text += prefs.neural_pre_enhance ? "1" : "0";
+   text += "\nneural_working_scale=";
+   text += fmt_f(std::clamp(prefs.neural_working_scale, 0.35f, 1.00f));
+   text += "\nneural_intensity=";
+   text += fmt_f(std::clamp(prefs.neural_intensity, 0.0f, 2.0f));
+   text += "\nneural_local_structure=";
+   text += fmt_f(std::clamp(prefs.neural_local_structure, 0.0f, 2.5f));
+   text += "\nneural_local_tone=";
+   text += fmt_f(std::clamp(prefs.neural_local_tone, 0.0f, 2.5f));
+   text += "\nneural_skin_structure=";
+   text += fmt_f(std::clamp(prefs.neural_skin_structure, -1.0f, 1.5f));
+   text += "\nneural_transfer_strength=";
+   text += fmt_f(std::clamp(prefs.neural_transfer_strength, 0.0f, 1.5f));
+   text += "\nneural_colour_strength=";
+   text += fmt_f(std::clamp(prefs.neural_colour_strength, 0.0f, 1.5f));
+   text += "\nneural_hdr_expansion=";
+   text += fmt_f(std::clamp(prefs.neural_hdr_expansion, 0.5f, 2.5f));
+   text += "\nneural_max_ratio=";
+   text += fmt_f(std::clamp(prefs.neural_max_ratio, 1.2f, 6.0f));
+   text += "\nneural_sharpness=";
+   text += fmt_f(std::clamp(prefs.neural_sharpness, 0.0f, 1.0f));
    text += "\n";
 
    bool any_shortcut = std::any_of(std::begin(prefs.key_chosen), std::end(prefs.key_chosen), [](bool chosen) {
@@ -639,7 +723,28 @@ bool same_prefs(const Prefs &left, const Prefs &right)
       && left.weather_sky_exposure == right.weather_sky_exposure
       && left.weather_distance == right.weather_distance
       && left.weather_use_raytracing == right.weather_use_raytracing
-      && left.weather_custom_skybox == right.weather_custom_skybox;
+      && left.weather_custom_skybox == right.weather_custom_skybox
+      && left.neural_enabled == right.neural_enabled
+      && left.neural_backend == right.neural_backend
+      && left.neural_quality == right.neural_quality
+      && left.neural_style == right.neural_style
+      && left.neural_stage == right.neural_stage
+      && left.neural_transfer_mode == right.neural_transfer_mode
+      && left.neural_model_preset == right.neural_model_preset
+      && left.neural_passes == right.neural_passes
+      && left.neural_auto_mask == right.neural_auto_mask
+      && left.neural_foveated == right.neural_foveated
+      && left.neural_pre_enhance == right.neural_pre_enhance
+      && left.neural_working_scale == right.neural_working_scale
+      && left.neural_intensity == right.neural_intensity
+      && left.neural_local_structure == right.neural_local_structure
+      && left.neural_local_tone == right.neural_local_tone
+      && left.neural_skin_structure == right.neural_skin_structure
+      && left.neural_transfer_strength == right.neural_transfer_strength
+      && left.neural_colour_strength == right.neural_colour_strength
+      && left.neural_hdr_expansion == right.neural_hdr_expansion
+      && left.neural_max_ratio == right.neural_max_ratio
+      && left.neural_sharpness == right.neural_sharpness;
    bool same_shortcuts = true;
 
    for (std::size_t index = 0; index < kKeyActionCount; index++) {
@@ -649,6 +754,343 @@ bool same_prefs(const Prefs &left, const Prefs &right)
    }
 
    return same_accent && same_look && same_behavior && same_corners && same_shortcuts && same_opening && same_performance;
+}
+
+namespace {
+
+constexpr std::string_view kPresetSettingsHeader = "[PrismShade.Settings]";
+
+std::string strip_preset_settings_section(std::string_view text)
+{
+   std::string out;
+   out.reserve(text.size());
+   bool in_section = false;
+   std::size_t pos = 0;
+
+   while (pos < text.size()) {
+      std::size_t line_end = text.find('\n', pos);
+      const bool has_nl = line_end != std::string_view::npos;
+      std::size_t next = has_nl ? line_end + 1 : text.size();
+      std::string_view raw_line = text.substr(pos, next - pos);
+      std::string_view trimmed_line = trimmed(raw_line);
+
+      if (trimmed_line.size() >= 2 && trimmed_line.front() == '[' && trimmed_line.back() == ']') {
+         in_section = (trimmed_line == kPresetSettingsHeader);
+      }
+      if (!in_section) {
+         out.append(raw_line);
+      }
+      pos = next;
+   }
+
+   while (!out.empty() && (out.back() == '\r' || out.back() == '\n')) {
+      out.pop_back();
+   }
+   return out;
+}
+
+}
+
+std::string serialize_preset_settings(const Prefs &prefs)
+{
+   std::string text;
+   text.reserve(1024);
+   text += "\n\n";
+   text += kPresetSettingsHeader;
+   text += "\nover_ui=";
+   text += prefs.over_ui ? "1" : "0";
+   text += "\nsteady_effects=";
+   text += prefs.steady_effects ? "1" : "0";
+   text += "\nreal_depth=";
+   text += prefs.real_depth ? "1" : "0";
+   text += "\nfollow_game_camera=";
+   text += prefs.follow_game_camera ? "1" : "0";
+   text += "\nframe_limit=";
+   text += std::to_string(static_cast<int>(prefs.frame_limit));
+   text += "\nframe_rate_limit=";
+   text += std::to_string(std::clamp(prefs.frame_rate_limit, kMinFrameRateLimit, kMaxFrameRateLimit));
+   text += "\nframegen_enabled=";
+   text += prefs.framegen_enabled ? "1" : "0";
+   text += "\nframegen_multiplier=";
+   text += std::to_string(std::clamp(prefs.framegen_multiplier, 2, 6));
+   text += "\nframegen_under_ui=";
+   text += prefs.framegen_under_ui ? "1" : "0";
+   text += "\nframegen_auto_bypass=";
+   text += prefs.framegen_auto_bypass ? "1" : "0";
+   text += "\nupscale_mode=";
+   text += std::to_string(std::clamp(prefs.upscale_mode, 0, 6));
+   text += "\nraytracing_enabled=";
+   text += prefs.raytracing_enabled ? "1" : "0";
+   text += "\nraytracing_world_cache=";
+   text += prefs.raytracing_world_cache ? "1" : "0";
+   text += "\nweather_enabled=";
+   text += prefs.weather_enabled ? "1" : "0";
+   text += "\nweather_preset=";
+   text += std::to_string(std::clamp(prefs.weather_preset, 0, 8));
+   text += "\nskybox_mode=";
+   text += std::to_string(std::clamp(prefs.skybox_mode, 0, 7));
+   auto fmt_f = [](float v) {
+      char b[32]{};
+      std::snprintf(b, sizeof(b), "%.3f", v);
+      return std::string(b);
+   };
+   text += "\nweather_intensity=";
+   text += fmt_f(std::clamp(prefs.weather_intensity, 0.0f, 1.0f));
+   text += "\nweather_wind=";
+   text += fmt_f(std::clamp(prefs.weather_wind, 0.0f, 1.0f));
+   text += "\nweather_particle_size=";
+   text += fmt_f(std::clamp(prefs.weather_particle_size, 0.25f, 1.50f));
+   text += "\nweather_surface_effect=";
+   text += fmt_f(std::clamp(prefs.weather_surface_effect, 0.0f, 1.0f));
+   text += "\nweather_fog_density=";
+   text += fmt_f(std::clamp(prefs.weather_fog_density, 0.0f, 1.0f));
+   text += "\nweather_sun_bloom=";
+   text += fmt_f(std::clamp(prefs.weather_sun_bloom, 0.0f, 1.0f));
+   text += "\nweather_sun_elevation=";
+   text += fmt_f(std::clamp(prefs.weather_sun_elevation, 0.05f, 0.95f));
+   text += "\nweather_sun_azimuth=";
+   text += fmt_f(std::clamp(prefs.weather_sun_azimuth, 0.0f, 1.0f));
+   text += "\nweather_sky_exposure=";
+   text += fmt_f(std::clamp(prefs.weather_sky_exposure, 0.50f, 1.80f));
+   text += "\nweather_distance=";
+   text += fmt_f(std::clamp(prefs.weather_distance, 75.0f, 2000.0f));
+   text += "\nweather_use_raytracing=";
+   text += prefs.weather_use_raytracing ? "1" : "0";
+   if (!prefs.weather_custom_skybox.empty()) {
+      text += "\nweather_custom_skybox=";
+      text += prefs.weather_custom_skybox;
+   }
+   text += "\nneural_enabled=";
+   text += prefs.neural_enabled ? "1" : "0";
+   text += "\nneural_backend=";
+   text += std::to_string(std::clamp(prefs.neural_backend, 0, 2));
+   text += "\nneural_quality=";
+   text += std::to_string(std::clamp(prefs.neural_quality, 0, 5));
+   text += "\nneural_style=";
+   text += std::to_string(std::clamp(prefs.neural_style, 0, 3));
+   text += "\nneural_stage=";
+   text += std::to_string(std::clamp(prefs.neural_stage, 0, 1));
+   text += "\nneural_transfer_mode=";
+   text += std::to_string(std::clamp(prefs.neural_transfer_mode, 0, 2));
+   text += "\nneural_model_preset=";
+   text += std::to_string(std::clamp(prefs.neural_model_preset, 0, 3));
+   text += "\nneural_passes=";
+   text += std::to_string(std::clamp(prefs.neural_passes, 1, 10));
+   text += "\nneural_auto_mask=";
+   text += prefs.neural_auto_mask ? "1" : "0";
+   text += "\nneural_foveated=";
+   text += prefs.neural_foveated ? "1" : "0";
+   text += "\nneural_pre_enhance=";
+   text += prefs.neural_pre_enhance ? "1" : "0";
+   text += "\nneural_working_scale=";
+   text += fmt_f(std::clamp(prefs.neural_working_scale, 0.35f, 1.00f));
+   text += "\nneural_intensity=";
+   text += fmt_f(std::clamp(prefs.neural_intensity, 0.0f, 2.0f));
+   text += "\nneural_local_structure=";
+   text += fmt_f(std::clamp(prefs.neural_local_structure, 0.0f, 2.5f));
+   text += "\nneural_local_tone=";
+   text += fmt_f(std::clamp(prefs.neural_local_tone, 0.0f, 2.5f));
+   text += "\nneural_skin_structure=";
+   text += fmt_f(std::clamp(prefs.neural_skin_structure, -1.0f, 1.5f));
+   text += "\nneural_transfer_strength=";
+   text += fmt_f(std::clamp(prefs.neural_transfer_strength, 0.0f, 1.5f));
+   text += "\nneural_colour_strength=";
+   text += fmt_f(std::clamp(prefs.neural_colour_strength, 0.0f, 1.5f));
+   text += "\nneural_hdr_expansion=";
+   text += fmt_f(std::clamp(prefs.neural_hdr_expansion, 0.5f, 2.5f));
+   text += "\nneural_max_ratio=";
+   text += fmt_f(std::clamp(prefs.neural_max_ratio, 1.2f, 6.0f));
+   text += "\nneural_sharpness=";
+   text += fmt_f(std::clamp(prefs.neural_sharpness, 0.0f, 1.0f));
+   text += "\n";
+   return text;
+}
+
+bool parse_preset_settings(std::string_view text, Prefs &prefs)
+{
+   bool in_section = false;
+   bool found = false;
+   std::size_t pos = 0;
+
+   while (pos < text.size()) {
+      std::size_t line_end = text.find('\n', pos);
+      std::size_t next = line_end == std::string_view::npos ? text.size() : line_end + 1;
+      std::string_view line = trimmed(text.substr(pos, (line_end == std::string_view::npos ? text.size() : line_end) - pos));
+      pos = next;
+
+      if (line.empty() || line.front() == ';' || line.front() == '#') {
+         continue;
+      }
+      if (line.front() == '[' && line.back() == ']') {
+         in_section = (line == kPresetSettingsHeader);
+         if (in_section) found = true;
+         continue;
+      }
+      if (!in_section) {
+         continue;
+      }
+
+      std::size_t eq = line.find('=');
+      if (eq == std::string_view::npos) continue;
+      std::string_view key = trimmed(line.substr(0, eq));
+      std::string_view value = trimmed(line.substr(eq + 1));
+
+      float number = 0.0f;
+      int integer = 0;
+      if (key == "over_ui") {
+         parse_flag(value, prefs.over_ui);
+      } else if (key == "steady_effects") {
+         parse_flag(value, prefs.steady_effects);
+      } else if (key == "real_depth") {
+         parse_flag(value, prefs.real_depth);
+      } else if (key == "follow_game_camera") {
+         parse_flag(value, prefs.follow_game_camera);
+      } else if (key == "frame_limit") {
+         if (parse_int(value, integer) && integer >= 0 && integer < kFrameLimitCount) {
+            prefs.frame_limit = static_cast<FrameLimit>(integer);
+         }
+      } else if (key == "frame_rate_limit") {
+         if (parse_int(value, integer)) {
+            prefs.frame_rate_limit = std::clamp(integer, kMinFrameRateLimit, kMaxFrameRateLimit);
+         }
+      } else if (key == "framegen_enabled") {
+         parse_flag(value, prefs.framegen_enabled);
+      } else if (key == "framegen_multiplier") {
+         if (parse_int(value, integer)) {
+            prefs.framegen_multiplier = std::clamp(integer, 2, 6);
+         }
+      } else if (key == "framegen_under_ui") {
+         parse_flag(value, prefs.framegen_under_ui);
+      } else if (key == "framegen_auto_bypass") {
+         parse_flag(value, prefs.framegen_auto_bypass);
+      } else if (key == "upscale_mode") {
+         if (parse_int(value, integer)) {
+            prefs.upscale_mode = std::clamp(integer, 0, 6);
+         }
+      } else if (key == "raytracing_enabled") {
+         parse_flag(value, prefs.raytracing_enabled);
+      } else if (key == "raytracing_world_cache") {
+         parse_flag(value, prefs.raytracing_world_cache);
+      } else if (key == "weather_enabled") {
+         parse_flag(value, prefs.weather_enabled);
+      } else if (key == "weather_preset") {
+         if (parse_int(value, integer)) {
+            prefs.weather_preset = std::clamp(integer, 0, 8);
+         }
+      } else if (key == "skybox_mode") {
+         if (parse_int(value, integer)) {
+            prefs.skybox_mode = std::clamp(integer, 0, 7);
+         }
+      } else if (key == "weather_intensity") {
+         if (parse_float(value, number)) prefs.weather_intensity = std::clamp(number, 0.0f, 1.0f);
+      } else if (key == "weather_wind") {
+         if (parse_float(value, number)) prefs.weather_wind = std::clamp(number, 0.0f, 1.0f);
+      } else if (key == "weather_particle_size") {
+         if (parse_float(value, number)) prefs.weather_particle_size = std::clamp(number, 0.25f, 1.50f);
+      } else if (key == "weather_surface_effect") {
+         if (parse_float(value, number)) prefs.weather_surface_effect = std::clamp(number, 0.0f, 1.0f);
+      } else if (key == "weather_fog_density") {
+         if (parse_float(value, number)) prefs.weather_fog_density = std::clamp(number, 0.0f, 1.0f);
+      } else if (key == "weather_sun_bloom") {
+         if (parse_float(value, number)) prefs.weather_sun_bloom = std::clamp(number, 0.0f, 1.0f);
+      } else if (key == "weather_sun_elevation") {
+         if (parse_float(value, number)) prefs.weather_sun_elevation = std::clamp(number, 0.05f, 0.95f);
+      } else if (key == "weather_sun_azimuth") {
+         if (parse_float(value, number)) prefs.weather_sun_azimuth = std::clamp(number, 0.0f, 1.0f);
+      } else if (key == "weather_sky_exposure") {
+         if (parse_float(value, number)) prefs.weather_sky_exposure = std::clamp(number, 0.50f, 1.80f);
+      } else if (key == "weather_distance") {
+         if (parse_float(value, number)) prefs.weather_distance = std::clamp(number, 75.0f, 2000.0f);
+      } else if (key == "weather_use_raytracing") {
+         parse_flag(value, prefs.weather_use_raytracing);
+      } else if (key == "weather_custom_skybox") {
+         prefs.weather_custom_skybox = std::string(value);
+      } else if (key == "neural_enabled") {
+         parse_flag(value, prefs.neural_enabled);
+      } else if (key == "neural_backend") {
+         if (parse_int(value, integer)) prefs.neural_backend = std::clamp(integer, 0, 2);
+      } else if (key == "neural_quality") {
+         if (parse_int(value, integer)) prefs.neural_quality = std::clamp(integer, 0, 5);
+      } else if (key == "neural_style") {
+         if (parse_int(value, integer)) prefs.neural_style = std::clamp(integer, 0, 3);
+      } else if (key == "neural_stage") {
+         if (parse_int(value, integer)) prefs.neural_stage = std::clamp(integer, 0, 1);
+      } else if (key == "neural_transfer_mode") {
+         if (parse_int(value, integer)) prefs.neural_transfer_mode = std::clamp(integer, 0, 2);
+      } else if (key == "neural_model_preset") {
+         if (parse_int(value, integer)) prefs.neural_model_preset = std::clamp(integer, 0, 3);
+      } else if (key == "neural_passes") {
+         if (parse_int(value, integer)) prefs.neural_passes = std::clamp(integer, 1, 10);
+      } else if (key == "neural_auto_mask") {
+         parse_flag(value, prefs.neural_auto_mask);
+      } else if (key == "neural_foveated") {
+         parse_flag(value, prefs.neural_foveated);
+      } else if (key == "neural_pre_enhance") {
+         parse_flag(value, prefs.neural_pre_enhance);
+      } else if (key == "neural_working_scale") {
+         if (parse_float(value, number)) prefs.neural_working_scale = std::clamp(number, 0.35f, 1.00f);
+      } else if (key == "neural_intensity") {
+         if (parse_float(value, number)) prefs.neural_intensity = std::clamp(number, 0.0f, 2.0f);
+      } else if (key == "neural_local_structure") {
+         if (parse_float(value, number)) prefs.neural_local_structure = std::clamp(number, 0.0f, 2.5f);
+      } else if (key == "neural_local_tone") {
+         if (parse_float(value, number)) prefs.neural_local_tone = std::clamp(number, 0.0f, 2.5f);
+      } else if (key == "neural_skin_structure") {
+         if (parse_float(value, number)) prefs.neural_skin_structure = std::clamp(number, -1.0f, 1.5f);
+      } else if (key == "neural_transfer_strength") {
+         if (parse_float(value, number)) prefs.neural_transfer_strength = std::clamp(number, 0.0f, 1.5f);
+      } else if (key == "neural_colour_strength") {
+         if (parse_float(value, number)) prefs.neural_colour_strength = std::clamp(number, 0.0f, 1.5f);
+      } else if (key == "neural_hdr_expansion") {
+         if (parse_float(value, number)) prefs.neural_hdr_expansion = std::clamp(number, 0.5f, 2.5f);
+      } else if (key == "neural_max_ratio") {
+         if (parse_float(value, number)) prefs.neural_max_ratio = std::clamp(number, 1.2f, 6.0f);
+      } else if (key == "neural_sharpness") {
+         if (parse_float(value, number)) prefs.neural_sharpness = std::clamp(number, 0.0f, 1.0f);
+      }
+   }
+
+   return found;
+}
+
+bool preset_file_has_settings(const std::filesystem::path &preset_path)
+{
+   std::ifstream file(preset_path, std::ios::binary);
+   if (!file) return false;
+   std::string line;
+   while (std::getline(file, line)) {
+      if (trimmed(line) == kPresetSettingsHeader) return true;
+   }
+   return false;
+}
+
+bool load_preset_settings_from_file(const std::filesystem::path &preset_path, Prefs &prefs)
+{
+   std::ifstream file(preset_path, std::ios::binary);
+   if (!file) return false;
+   std::ostringstream buffer;
+   buffer << file.rdbuf();
+   return parse_preset_settings(buffer.str(), prefs);
+}
+
+bool write_preset_settings_to_file(const std::filesystem::path &preset_path, const Prefs &prefs)
+{
+   std::string existing;
+   {
+      std::ifstream in(preset_path, std::ios::binary);
+      if (in) {
+         std::ostringstream buffer;
+         buffer << in.rdbuf();
+         existing = buffer.str();
+      }
+   }
+   std::string body = strip_preset_settings_section(existing);
+   body += serialize_preset_settings(prefs);
+
+   std::ofstream out(preset_path, std::ios::binary | std::ios::trunc);
+   if (!out) return false;
+   out.write(body.data(), static_cast<std::streamsize>(body.size()));
+   return out.good();
 }
 
 }

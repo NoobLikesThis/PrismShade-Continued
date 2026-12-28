@@ -322,12 +322,25 @@ static void test_prefs()
    edited.upscale_mode = 2;
    edited.raytracing_enabled = true;
    edited.raytracing_world_cache = false;
+   edited.neural_enabled = true;
+   edited.neural_backend = 2;
+   edited.neural_quality = 0;
+   edited.neural_style = 1;
+   edited.neural_stage = 1;
+   edited.neural_foveated = true;
+   edited.neural_working_scale = 0.50f;
+   edited.neural_intensity = 1.25f;
+   edited.neural_hdr_expansion = 1.50f;
    require(save_prefs(file, edited), "preferences save to a file");
    Prefs loaded;
    require(load_prefs(file, loaded) && loaded.scale == 1.25f
               && !loaded.framegen_enabled && loaded.framegen_multiplier == 4 && !loaded.framegen_under_ui
-              && loaded.upscale_mode == 2 && loaded.raytracing_enabled && !loaded.raytracing_world_cache,
-           "preferences (including DLSS, FrameGen, and Ray Tracing) load from the file");
+              && loaded.upscale_mode == 2 && loaded.raytracing_enabled && !loaded.raytracing_world_cache
+              && loaded.neural_enabled && loaded.neural_backend == 2 && loaded.neural_quality == 0
+              && loaded.neural_style == 1 && loaded.neural_stage == 1 && loaded.neural_foveated
+              && loaded.neural_working_scale == 0.50f && loaded.neural_intensity == 1.25f
+              && loaded.neural_hdr_expansion == 1.50f,
+           "preferences (including DLSS, FrameGen, Ray Tracing, and Neural Rendering) load from the file");
    std::filesystem::remove(file);
    require(!load_prefs(file, loaded), "a missing file reports failure");
 }
@@ -839,6 +852,82 @@ static void test_duplicate_effects()
    fs::remove_all(base);
 }
 
+static void test_preset_full_settings()
+{
+   namespace fs = std::filesystem;
+   fs::path path = fs::temp_directory_path() / "prismshade-full-preset-test.ini";
+   fs::remove(path);
+
+   // Plain FX-only preset returns false and leaves prefs untouched.
+   write_file(path, "Techniques=SSR@qUINT_ssr.fx\n\n[qUINT_ssr.fx]\nSSR_INTENSITY=0.800000\n");
+   require(!preset_file_has_settings(path), "plain FX preset has no PrismShade.Settings");
+   Prefs loaded{};
+   loaded.framegen_multiplier = 4;
+   require(!load_preset_settings_from_file(path, loaded), "loading plain FX preset returns false");
+   require(loaded.framegen_multiplier == 4, "plain FX preset leaves existing performance settings untouched");
+
+   // Write full performance/DLSS/FG/RT/weather settings into the preset.
+   Prefs saved{};
+   saved.over_ui = true;
+   saved.steady_effects = true;
+   saved.real_depth = true;
+   saved.follow_game_camera = false;
+   saved.frame_limit = FrameLimit::custom;
+   saved.frame_rate_limit = 144;
+   saved.framegen_enabled = true;
+   saved.framegen_multiplier = 3;
+   saved.framegen_under_ui = false;
+   saved.framegen_auto_bypass = false;
+   saved.upscale_mode = 2;
+   saved.raytracing_enabled = true;
+   saved.raytracing_world_cache = false;
+   saved.weather_enabled = true;
+   saved.weather_preset = 5;
+   saved.skybox_mode = 6;
+   saved.weather_intensity = 0.85f;
+   saved.weather_distance = 1200.0f;
+   saved.weather_custom_skybox = "C:/sky/aurora.hdr";
+   saved.neural_enabled = true;
+   saved.neural_backend = 2;
+   saved.neural_quality = 2;
+   saved.neural_style = 2;
+   saved.neural_stage = 1;
+   saved.neural_working_scale = 0.80f;
+   saved.neural_intensity = 1.40f;
+   saved.neural_sharpness = 0.35f;
+   saved.tone = Tone::light; // UI-only: must NOT overwrite user's UI theme.
+
+   require(write_preset_settings_to_file(path, saved), "write_preset_settings_to_file succeeds");
+   require(preset_file_has_settings(path), "preset now has PrismShade.Settings");
+
+   // Verify existing FX section was preserved and settings round-trip accurately.
+   Prefs restored{};
+   restored.tone = Tone::charcoal;
+   require(load_preset_settings_from_file(path, restored), "load_preset_settings_from_file succeeds");
+   require(restored.over_ui == true && restored.steady_effects == true && restored.real_depth == true
+      && restored.follow_game_camera == false, "rendering modes round-trip");
+   require(restored.frame_limit == FrameLimit::custom && restored.frame_rate_limit == 144, "frame pacing round-trips");
+   require(restored.framegen_enabled == true && restored.framegen_multiplier == 3
+      && restored.framegen_under_ui == false && restored.framegen_auto_bypass == false
+      && restored.upscale_mode == 2, "DLSS/FG settings round-trip");
+   require(restored.raytracing_enabled == true && restored.raytracing_world_cache == false, "ray tracing settings round-trip");
+   require(restored.weather_enabled == true && restored.weather_preset == 5 && restored.skybox_mode == 6
+      && restored.weather_custom_skybox == "C:/sky/aurora.hdr", "weather & skybox settings round-trip");
+   require(restored.neural_enabled == true && restored.neural_backend == 2 && restored.neural_quality == 2
+      && restored.neural_style == 2 && restored.neural_stage == 1 && restored.neural_working_scale == 0.80f
+      && restored.neural_intensity == 1.40f && restored.neural_sharpness == 0.35f,
+      "neural rendering settings round-trip");
+   require(restored.tone == Tone::charcoal, "UI appearance theme is not overwritten by preset settings");
+
+   // Re-writing replaces the old [PrismShade.Settings] without duplicating it.
+   saved.raytracing_enabled = false;
+   require(write_preset_settings_to_file(path, saved), "second write succeeds");
+   require(load_preset_settings_from_file(path, restored), "reload after second write succeeds");
+   require(restored.raytracing_enabled == false, "updated setting takes effect");
+
+   fs::remove(path);
+}
+
 int main()
 {
    test_effect_list();
@@ -850,6 +939,7 @@ int main()
    test_widget_plans();
    test_filter();
    test_prefs();
+   test_preset_full_settings();
    test_recording_effect_prefs();
    test_preset_files();
    test_preset_recognition();

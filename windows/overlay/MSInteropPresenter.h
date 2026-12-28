@@ -8,6 +8,7 @@
 #endif
 
 #include "MSFrameGenBackend.h"
+#include "MSWindowsHost.h"
 
 #include <windows.h>
 #include <d3d11_4.h>
@@ -24,6 +25,7 @@
 namespace prismshade::windows {
 
 class RayTracingRenderer;
+class NeuralRenderer;
 
 // Slice 1 of the D3D11 -> D3D12 presenter bridge. The overlay keeps rendering on
 // its D3D11 device into shared ring textures (a scene colour target and a
@@ -104,6 +106,12 @@ public:
       bool rtLayerOnly = false;
       // Bitmask for installed FX layers: 0=standalone, 1=RAYTRACE, 2=RAYTRACE_GI, 3=both.
       std::uint32_t rtLayerMask = 0;
+      // Optional Over-UI neural rendering (runs post-composite before present).
+      bool hasNeuralSettings = false;
+      OverlayNeuralSettings neuralSettings{};
+      float cameraProjX = 0.0f;
+      float cameraProjY = 0.0f;
+      float cameraNearPlane = 0.1f;
    };
    // Signals D3D11 finished the slot, records the composite, feeds the active
    // frame-generation backend (if any), presents, and releases the slot back
@@ -155,6 +163,16 @@ public:
    // mid-frame CPU wait and zero intermediate D3D11 copies.
    bool finish_standalone_dlaa_and_raytracing(const PresentParams &params,
       bool *dlaaRanOut = nullptr, bool *rtRanOut = nullptr);
+   // Native D3D12 Neural Rendering (Turbo DLSS 5 NGX Feature 18 + AAA PrismNeural PBR).
+   bool neural_supported() const;
+   bool neural_dlss5_available() const;
+   bool neural_dlss5_active() const;
+   const char *neural_status() const;
+   const char *neural_backend() const;
+   UINT neural_working_width() const;
+   UINT neural_working_height() const;
+   bool begin_standalone_neural(StandaloneDlaaView &view);
+   bool finish_standalone_neural(const PresentParams &params, const OverlayNeuralSettings &settings);
    // Releases a begun-but-unfinished standalone slot without touching the GPU.
    void cancel_standalone_dlaa() { standalone_.inFlight = false; }
    const std::string &frame_gen_fallback_reason() const { return fallbackReason_; }
@@ -282,6 +300,8 @@ private:
    std::unique_ptr<IFrameGenBackend> backend_;
    std::unique_ptr<RayTracingRenderer> raytracing_;
    std::string raytracingStatus_ = "unavailable";
+   std::unique_ptr<NeuralRenderer> neural_;
+   std::string neuralStatus_ = "unavailable";
    std::string fallbackReason_;
    std::string error_;
 };

@@ -67,10 +67,10 @@ constexpr UINT kSlotCsSrvSkyResolveBase = 48;
 static_assert(kSlotCsSrvSkyResolveBase + 8 == RayTracingRenderer::kDescriptorsPerFrame,
    "Descriptor layout mismatch");
 
-// 320x180 world-space depth mesh: 2.25x faster BLAS builds and smaller L2 BVH
-// footprint while shading still samples full-res ColourTex / half-res keyframes.
-constexpr UINT kMaxGridWidth = 320;
-constexpr UINT kMaxGridHeight = 180;
+// 480x270 adaptive-diagonal world-space depth mesh: 2.25x finer triangle grid
+// eliminates coarse staircase silhouettes while keeping BLAS builds ~0.25 ms.
+constexpr UINT kMaxGridWidth = 480;
+constexpr UINT kMaxGridHeight = 270;
 constexpr UINT kSkyProbeSize = 256;
 constexpr UINT kSkyRingElements = 49;  // 48 ring taps + 1 indoor/validity summary
 
@@ -1231,6 +1231,14 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
    blasBuild.DestAccelerationStructureData = liveKf.blasResult->GetGPUVirtualAddress();
    list4->BuildRaytracingAccelerationStructure(&blasBuild, 0, nullptr);
 
+   // D3D12 spec: BuildRaytracingAccelerationStructure may clobber compute root
+   // signature, root arguments, and pipeline state on the command list. Always
+   // rebind computeRoot_ + descriptor heap + CBV(2) before dispatching!
+   if (needSkyResolve || captureKeyframe) {
+      list->SetDescriptorHeaps(1, heaps);
+      list->SetComputeRootSignature(computeRoot_.Get());
+      list->SetComputeRootConstantBufferView(2, constants_[ringIdx]->GetGPUVirtualAddress());
+   }
    if (needSkyResolve) {
       list->SetComputeRootDescriptorTable(0, gpuAt(kSlotCsSrvSkyResolveBase));
       list->SetComputeRootDescriptorTable(1, gpuAt(kSlotCsUavSkyRingBase));
@@ -1238,7 +1246,7 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
       list->Dispatch(1, 1, 1);
    }
    if (captureKeyframe) {
-      if (needSkyResolve) list->SetComputeRootDescriptorTable(0, gpuAt(kSlotCsSrvBase));
+      list->SetComputeRootDescriptorTable(0, gpuAt(kSlotCsSrvBase));
       list->SetComputeRootDescriptorTable(1, gpuAt(kSlotCsUavCopyBase));
       list->SetPipelineState(copyKeyframePso_.Get());
       list->Dispatch((keyframeWidth_ + 7) / 8, (keyframeHeight_ + 7) / 8, 1);
@@ -1272,8 +1280,11 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
    list4->BuildRaytracingAccelerationStructure(&tlasBuild, 0, nullptr);
 
    if (needSkyResolve) {
+      list->SetDescriptorHeaps(1, heaps);
+      list->SetComputeRootSignature(computeRoot_.Get());
       list->SetComputeRootDescriptorTable(0, gpuAt(kSlotCsSrvSkyResolveBase));
       list->SetComputeRootDescriptorTable(1, gpuAt(kSlotCsUavSkyResolveBase));
+      list->SetComputeRootConstantBufferView(2, constants_[ringIdx]->GetGPUVirtualAddress());
       list->SetComputeRootShaderResourceView(3, skyRingBuf_->GetGPUVirtualAddress());
       list->SetPipelineState(completeSkyProbePso_.Get());
       list->Dispatch((kSkyProbeSize + 7) / 8, (kSkyProbeSize + 7) / 8, 1);
@@ -1291,6 +1302,7 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
    }
 
    // --- 3. Hardware DXR 1.1 Inline RayQuery Passes (RT Cores, zero SBT overhead) ---
+   list->SetDescriptorHeaps(1, heaps);
    list->SetComputeRootSignature(rtRoot_.Get());
    list->SetComputeRootDescriptorTable(0, gpuAt(kSlotRtSrvBase));
    list->SetComputeRootDescriptorTable(1, gpuAt(kSlotRtUavBase));

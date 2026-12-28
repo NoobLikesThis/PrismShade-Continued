@@ -118,6 +118,28 @@ struct Prefs {
    float weather_distance = 450.0f;
    bool weather_use_raytracing = true;
    std::string weather_custom_skybox;
+   // Live Native D3D12 Neural Rendering (PrismNeural PBR + Native DLSS 5 NGX).
+   bool neural_enabled = false;
+   int neural_backend = 0;            // 0=Auto, 1=Native DLSS 5 (NGX), 2=PrismNeural PBR
+   int neural_quality = 1;            // 0=Turbo, 1=Balanced, 2=Quality, 3=Ultra/Native, 4=Custom
+   int neural_style = 2;              // 0=Standard, 1=Natural, 2=Cinematic
+   int neural_stage = 1;              // 0=After FX, 1=Before FX (default)
+   int neural_transfer_mode = 0;      // 0=Lighting+Colour, 1=Matched Residual, 2=Direct Bilateral
+   int neural_model_preset = 0;       // 0..3 (DLSS 5 NGX Hint.Render.Preset)
+   int neural_passes = 1;             // 1..2 sequential DLSS 5 passes
+   bool neural_auto_mask = true;
+   bool neural_foveated = false;
+   bool neural_pre_enhance = true;
+   float neural_working_scale = 0.65f;
+   float neural_intensity = 1.05f;
+   float neural_local_structure = 0.85f;
+   float neural_local_tone = 1.00f;
+   float neural_skin_structure = -1.0f;
+   float neural_transfer_strength = 1.00f;
+   float neural_colour_strength = 1.00f;
+   float neural_hdr_expansion = 1.28f;
+   float neural_max_ratio = 2.50f;
+   float neural_sharpness = 0.08f;
 };
 
 // The three effect toggles a recording pauses so the take stays raw. They
@@ -173,5 +195,14 @@ bool save_prefs(const std::filesystem::path &path, const Prefs &prefs);
 
 // Field-by-field, so a struct with padding never compares as changed.
 bool same_prefs(const Prefs &left, const Prefs &right);
+
+// Full-preset settings section ([PrismShade.Settings]) embedded inside .ini
+// presets so a single preset file can save & restore DLSS/FSR FrameGen,
+// Upscaling, Ray Tracing, Weather/Skybox, and rendering modes alongside FX.
+std::string serialize_preset_settings(const Prefs &prefs);
+bool parse_preset_settings(std::string_view text, Prefs &prefs);
+bool preset_file_has_settings(const std::filesystem::path &preset_path);
+bool load_preset_settings_from_file(const std::filesystem::path &preset_path, Prefs &prefs);
+bool write_preset_settings_to_file(const std::filesystem::path &preset_path, const Prefs &prefs);
 
 }

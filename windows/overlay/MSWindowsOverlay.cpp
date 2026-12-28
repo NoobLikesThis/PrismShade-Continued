@@ -60,11 +60,14 @@ static bool liveFrameGenEnabled = true;
 static std::uint32_t liveFrameGenNumToGenerate = 1;
 static bool liveFrameGenAllowUnderUi = true;
 static bool liveFrameGenAutoBypass = true;
+static bool livePerformanceMode = false;
 static UpscaleMode liveUpscaleMode = UpscaleMode::Off;
 static bool liveRayTracingEnabled = false;
 static bool liveRayTracingWorldCache = true;
 static bool lastHardwareRayTracingRan = false;
 static OverlayWeatherSettings liveWeatherSettings{};
+static OverlayNeuralSettings liveNeuralSettings{};
+static bool lastNeuralRan = false;
 static HWND targetWindow = nullptr;
 // The input switch's chord: Ctrl+Home until the PrismShade add-on sends the
 // one chosen in its Keybinds card, or none for its on-screen button.
@@ -756,6 +759,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
          liveFrameGenEnabled = (packed & 1u) != 0;
          liveFrameGenAllowUnderUi = (packed & 2u) != 0;
          liveFrameGenAutoBypass = (packed & 64u) != 0;
+         livePerformanceMode = (packed & 128u) != 0;
          const std::uint32_t rawMode = (packed >> 16) & 0x0Fu;
          if (rawMode >= 1u && rawMode <= 6u) {
             liveUpscaleMode = static_cast<UpscaleMode>(rawMode);
@@ -774,6 +778,11 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
          const auto *incoming = reinterpret_cast<const OverlayWeatherSettings *>(data);
          if (incoming != nullptr && incoming->size >= sizeof(OverlayWeatherSettings)) {
             liveWeatherSettings = *incoming;
+         }
+      } else if (key == OverlayNeuralConfig) {
+         const auto *incoming = reinterpret_cast<const OverlayNeuralSettings *>(data);
+         if (incoming != nullptr && incoming->size >= sizeof(OverlayNeuralSettings)) {
+            liveNeuralSettings = *incoming;
          }
       }
       return 0;
@@ -1704,9 +1713,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // swap size for the engine check until a request arrives; a stale-size
          // request is skipped below (requestSizeOk), never allowed to lower
          // ready, or a resize/minimise would leave under-UI permanently off.
+         // Under Performance mode, the FX runtime compiles and grades at 1/2
+         // resolution (max(320, W/2) x max(180, H/2)) while the client's shared
+         // scene target stays at full swapchain size (upscaled back before UI).
+         const UINT expectedFxW = livePerformanceMode ? (std::max)(320u, swapWidth / 2u) : swapWidth;
+         const UINT expectedFxH = livePerformanceMode ? (std::max)(180u, swapHeight / 2u) : swapHeight;
          const bool sceneReady = underUiRequested && renderSceneFn != nullptr
             && sceneReadyFn != nullptr && swapWidth != 0 && swapHeight != 0
-            && sceneReadyFn(static_cast<int>(swapWidth), static_cast<int>(swapHeight)) != 0;
+            && sceneReadyFn(static_cast<int>(expectedFxW), static_cast<int>(expectedFxH)) != 0;
          feed.set_scene_ready(sceneReady);
          // Do not suppress the overlay's own chain while the scene request is
          // skipped (size mismatch): skipped service + skipped chain turns into
@@ -1922,6 +1936,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                            }
                         }
                      }
+                     // Performance mode half-resolution Under-UI path: downsample
+                     // the pre-UI 3D scene + depth to 1/2 resolution (4x fewer
+                     // pixels) so Weather + all .fx shaders run at 1/2 res, then
+                     // upscale back to crisp native resolution before Roblox UI.
+                     ID3D11Texture2D *gradeColour = sceneColourTexture.Get();
+                     ID3D11Texture2D *gradeDepth = engineDepth;
+                     bool usingHalfRes = false;
+                     if (livePerformanceMode) {
+                        ID3D11Texture2D *halfColour = nullptr;
+                        ID3D11Texture2D *halfDepth = nullptr;
+                        if (renderer->prepare_under_ui_half_res(sceneColourTexture.Get(), engineDepth,
+                               halfColour, halfDepth) && halfColour != nullptr) {
+                           gradeColour = halfColour;
+                           gradeDepth = halfDepth;
+                           usingHalfRes = true;
+                        }
+                     }
                      // Native Weather & Custom Skybox Stage 1: only kicks in AFTER
                      // the FX chain has warmed up (12+ serviced frames) so startup
                      // shader compilation never freezes the overlay; HLSL compiles
@@ -1929,9 +1960,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                      static std::uint64_t underUiFxWarmupFrames = 0;
                      const bool weatherReady = underUiFxWarmupFrames >= 12u;
                      renderer->set_weather_settings(liveWeatherSettings);
+                     renderer->set_neural_settings(liveNeuralSettings);
                      const float weatherTimeSec = static_cast<float>((GetTickCount64() - started) * 0.001);
                      const bool weatherPreRan = weatherReady && renderer->run_under_ui_weather_pre(
-                        sceneColourTexture.Get(), engineDepth, weatherTimeSec);
+                        gradeColour, gradeDepth, weatherTimeSec);
                      // Run NVIDIA DLSS/DLAA/FSR and/or Hardware DXR Ray Tracing on the
                      // pre-UI 3D scene BEFORE renderSceneFn and BEFORE Roblox draws its
                      // HUD so UI text stays razor-sharp. Hardware DXR never paints a
@@ -1942,7 +1974,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                      const std::uint32_t raytraceMask = usesRayTraceMaskFn != nullptr
                         ? static_cast<std::uint32_t>(usesRayTraceMaskFn()) & 3u : 0u;
                      const bool hardwareRayTracingWanted =
-                        liveRayTracingEnabled && raytraceMask != 0u;
+                        !livePerformanceMode && liveRayTracingEnabled && raytraceMask != 0u;
                      const bool upscaleWanted = liveUpscaleMode != UpscaleMode::Off && engineDepth != nullptr;
                      if (hardwareRayTracingWanted && renderer->raytracing_available()) {
                         float rtSettings[9]{};
@@ -1963,7 +1995,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                            hardwareRayTracingRan = renderer->run_under_ui_raytracing(
                               sceneColourTexture.Get(), request.frame, rtSettings, raytraceMask);
                         }
-                     } else if (upscaleWanted) {
+                     } else if (upscaleWanted && !usingHalfRes) {
                         (void)renderer->run_under_ui_dlaa(sceneColourTexture.Get(), request.frame);
                      }
                      lastHardwareRayTracingRan = hardwareRayTracingRan;
@@ -1991,18 +2023,54 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                            std::fflush(log);
                         }
                      }
+                     const bool neuralWanted = !livePerformanceMode && liveNeuralSettings.enabled != 0u
+                        && renderer->neural_available();
+                     bool neuralRan = false;
+                     if (neuralWanted && liveNeuralSettings.stage == 1u) {
+                        neuralRan = renderer->run_under_ui_neural(sceneColourTexture.Get(), request.frame);
+                     }
                      const int rendered = renderSceneExFn != nullptr
-                        ? renderSceneExFn(sceneColourTexture.Get(), engineDepth,
-                             renderer->under_ui_motion_texture(),
+                        ? renderSceneExFn(gradeColour, gradeDepth,
+                             usingHalfRes ? nullptr : renderer->under_ui_motion_texture(),
                              static_cast<unsigned long long>(request.frame))
-                        : renderSceneFn(sceneColourTexture.Get(), engineDepth,
+                        : renderSceneFn(gradeColour, gradeDepth,
                              static_cast<unsigned long long>(request.frame));
                      // Native Weather Stage 2: runs AFTER user .fx shaders (still
                      // under Roblox UI!) for depth-aware 3D snow/rain/sakura and
                      // volumetric sun bloom without smearing into SSR or covering UI.
                      if (rendered != 0) ++underUiFxWarmupFrames;
                      const bool weatherPostRan = weatherReady && renderer->run_under_ui_weather_post(
-                        sceneColourTexture.Get(), engineDepth, weatherTimeSec);
+                        gradeColour, gradeDepth, weatherTimeSec);
+                     if (usingHalfRes) {
+                        (void)renderer->finish_under_ui_half_res(sceneColourTexture.Get(), !upscaleWanted);
+                        if (upscaleWanted) {
+                           (void)renderer->run_under_ui_dlaa(sceneColourTexture.Get(), request.frame);
+                        }
+                     }
+                     if (neuralWanted && liveNeuralSettings.stage != 1u) {
+                        neuralRan = renderer->run_under_ui_neural(sceneColourTexture.Get(), request.frame);
+                     }
+                     lastNeuralRan = neuralRan;
+                     {
+                        static bool loggedNeuralInit = false;
+                        static std::uint32_t loggedNeuralEn = 0u;
+                        static std::uint32_t loggedNeuralBackend = 0u;
+                        static std::uint32_t loggedNeuralStyle = 0u;
+                        if ((!loggedNeuralInit || loggedNeuralEn != liveNeuralSettings.enabled
+                             || loggedNeuralBackend != liveNeuralSettings.backend_mode
+                             || loggedNeuralStyle != liveNeuralSettings.style) && log != nullptr) {
+                           loggedNeuralInit = true;
+                           loggedNeuralEn = liveNeuralSettings.enabled;
+                           loggedNeuralBackend = liveNeuralSettings.backend_mode;
+                           loggedNeuralStyle = liveNeuralSettings.style;
+                           std::fprintf(log, "UNDERUI neural enabled=%u backend=%u style=%u stage=%u ran=%d dlss5=%d work=%ux%u status=%s\n",
+                              loggedNeuralEn, loggedNeuralBackend, loggedNeuralStyle, liveNeuralSettings.stage,
+                              neuralRan ? 1 : 0, renderer->neural_dlss5_active() ? 1 : 0,
+                              renderer->neural_working_width(), renderer->neural_working_height(),
+                              renderer->neural_status());
+                           std::fflush(log);
+                        }
+                     }
                      {
                         static bool loggedWeatherInit = false;
                         static std::uint32_t loggedWeatherEn = 0u;
@@ -2685,7 +2753,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // GPU/present bandwidth goes to clean, full-speed capture.
          renderer->set_framegen_live_config(liveFrameGenEnabled && !recorder.active(),
             liveFrameGenNumToGenerate, liveFrameGenAllowUnderUi, liveUpscaleMode,
-            liveFrameGenAutoBypass);
+            liveFrameGenAutoBypass, livePerformanceMode);
+         renderer->set_neural_settings(liveNeuralSettings);
          const bool drew = renderer->draw(currentDepth, !windowCapture && !clientColourFresh, driverDepthExposed);
          {
             static bool ringLogged = false;
@@ -2762,6 +2831,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             counters.raytracing_active = (renderer->raytracing_available() && renderer->under_ui_active()
                && lastHardwareRayTracingRan) ? 1u : 0u;
             counters.raytracing_keyframes = renderer->raytracing_keyframes();
+            counters.neural_available = renderer->neural_available() ? 1u : 0u;
+            const bool overUiNeuralLive = !renderer->under_ui_active() && !livePerformanceMode
+               && liveNeuralSettings.enabled != 0u && renderer->neural_available();
+            counters.neural_active = (lastNeuralRan || overUiNeuralLive) ? 1u : 0u;
+            counters.neural_dlss5_available = renderer->neural_dlss5_available() ? 1u : 0u;
+            counters.neural_dlss5_active = renderer->neural_dlss5_active() ? 1u : 0u;
+            counters.neural_work_width = renderer->neural_working_width();
+            counters.neural_work_height = renderer->neural_working_height();
+            _snprintf_s(counters.neural_status, sizeof(counters.neural_status), _TRUNCATE, "%s",
+               renderer->neural_status());
          } else {
             counters.framegen_backend = 0;
             counters.framegen_max_gen = 0;
@@ -2773,6 +2852,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             counters.raytracing_active = 0;
             counters.raytracing_keyframes = 0;
             lastHardwareRayTracingRan = false;
+            counters.neural_available = 0;
+            counters.neural_active = 0;
+            counters.neural_dlss5_available = 0;
+            counters.neural_dlss5_active = 0;
+            counters.neural_work_width = 0;
+            counters.neural_work_height = 0;
+            counters.neural_status[0] = '\0';
+            lastNeuralRan = false;
          }
          counters.framegen_requested = frameGenRequested ? 1u : 0u;
          counters.presented_frames = presentedFrames;
