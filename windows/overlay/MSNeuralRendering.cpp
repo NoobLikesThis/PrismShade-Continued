@@ -137,11 +137,11 @@ static_assert(sizeof(NeuralConstants) <= 256, "NeuralConstants must fit one 256-
 constexpr UINT kLightStateStructBytes = 80; // 5 x float4
 
 // Each pass binds 9 SRVs (t0..t8) + 6 UAVs (u0..u5) = 15 descriptors.
-// Max 10 dispatches per frame -> 150 descriptors -> 160 stride per upload frame.
+// Max 12 dispatches per neural pass -> 180 descriptors -> 192 stride per pass.
 constexpr UINT kPassDescStride = 15;
 constexpr UINT kSrvCount = 9;
 constexpr UINT kUavCount = 6;
-constexpr UINT kSinglePassDescStride = 160;
+constexpr UINT kSinglePassDescStride = 192;
 constexpr UINT kFrameDescStride = kSinglePassDescStride * 10;
 
 D3D12_RESOURCE_BARRIER make_transition(ID3D12Resource *res,
@@ -404,6 +404,7 @@ bool NeuralRenderer::init_compute_pipelines(std::string *error)
    if (!make_pso(kNeuralEncodeDxil, kNeuralEncodeDxilSize, psoEncode_, "EncodeWorkingInput")
        || !make_pso(kNeuralComposeDxil, kNeuralComposeDxilSize, psoCompose_, "ComposeDepthBilateral")
        || !make_pso(kNeuralEstimateLightDxil, kNeuralEstimateLightDxilSize, psoEstimateLight_, "EstimateSceneLighting")
+       || !make_pso(kNeuralPyramidDxil, kNeuralPyramidDxilSize, psoBuildPyramid_, "BuildScenePyramid")
        || !make_pso(kPrismNeuralLightFieldDxil, kPrismNeuralLightFieldDxilSize, psoLightField_, "PrismNeuralLightField")
        || !make_pso(kPrismNeuralTemporalDxil, kPrismNeuralTemporalDxilSize, psoTemporal_, "PrismNeuralTemporal")
        || !make_pso(kNeuralBloomDownDxil, kNeuralBloomDownDxilSize, psoBloomDown_, "BloomDownsampleKaris")
@@ -675,6 +676,7 @@ void NeuralRenderer::shutdown()
    psoEncode_.Reset();
    psoCompose_.Reset();
    psoEstimateLight_.Reset();
+   psoBuildPyramid_.Reset();
    psoLightField_.Reset();
    psoTemporal_.Reset();
    psoBloomDown_.Reset();
@@ -1117,12 +1119,23 @@ bool NeuralRenderer::render_prism_neural_pbr(ID3D12GraphicsCommandList *list, ID
       return false;
    }
 
+   const bool isSubPass = (passIndex > 0u);
+   const bool isFinalPass = (passIndex + 1u >= totalPasses);
+
+   // Pass 0 owns the persistent frame-to-frame temporal history and auto-light state.
+   // Stacked passes (>0) write their spatial-bilateral scratch to the alternate slot
+   // without flipping relightHistIndex_ or re-running EstimateSceneLighting, so multi-pass
+   // never corrupts temporal history and never flickers!
    const UINT readHist = relightHistIndex_;
    const UINT writeHist = 1u - relightHistIndex_;
-   relightHistIndex_ = writeHist;
-   const UINT readLight = lightStateIdx_;
-   const UINT writeLight = 1u - lightStateIdx_;
-   lightStateIdx_ = writeLight;
+   if (!isSubPass) {
+      relightHistIndex_ = writeHist;
+   }
+   const UINT readLight = isSubPass ? (1u - lightStateIdx_) : lightStateIdx_;
+   const UINT writeLight = isSubPass ? lightStateIdx_ : (1u - lightStateIdx_);
+   if (!isSubPass) {
+      lightStateIdx_ = writeLight;
+   }
 
    const float aspect = static_cast<float>(params.width) / std::max(1.0f, static_cast<float>(params.height));
    const float defaultProjY = 1.428148f;
@@ -1139,15 +1152,18 @@ bool NeuralRenderer::render_prism_neural_pbr(ID3D12GraphicsCommandList *list, ID
    baseCb.invWorkW = 1.0f / static_cast<float>(halfW);
    baseCb.invWorkH = 1.0f / static_cast<float>(halfH);
    const bool isExtreme = (params.settings.quality_preset == 5u);
-   // On stacked passes > 0, reset temporal history blend so each extra pass directly stacks!
-   const bool resetHistory = params.reset || !relightHistValid_ || (passIndex > 0u) || (totalPasses > 1u);
+   const bool resetHistory = params.reset || !relightHistValid_ || isSubPass;
    baseCb.flags = (params.hasDepth && depth != nullptr ? 4u : 0u)
       | (params.hasMotion && motion != nullptr ? 8u : 0u)
       | (resetHistory ? 16u : 0u)
       | (params.hasWorldCamera ? 64u : 0u)
-      | (isExtreme ? 128u : 0u);
+      | (isExtreme ? 128u : 0u)
+      | (isSubPass ? 512u : 0u)
+      | (isFinalPass ? 1024u : 0u);
    baseCb.transferMode = std::min(params.settings.transfer_mode, 2u);
-   baseCb.frameIndex = params.frameIndex + passIndex;
+   // Pass 0 uses frame-jittered blue noise converged by temporal accumulation;
+   // stacked sub-passes use deterministic per-pass stratified noise -> ZERO flicker!
+   baseCb.frameIndex = isSubPass ? (passIndex * 13u + 7u) : params.frameIndex;
    baseCb.hdrK = compute_hdr_k(params.settings.hdr_expansion);
    baseCb.transferStrength = std::clamp(params.settings.transfer_strength, 0.0f, 1.5f);
    baseCb.colourStrength = std::clamp(params.settings.colour_strength, 0.0f, 1.5f);
@@ -1185,9 +1201,10 @@ bool NeuralRenderer::render_prism_neural_pbr(ID3D12GraphicsCommandList *list, ID
       baseCb.worldUpAndPad[0] = 0.0f; baseCb.worldUpAndPad[1] = 1.0f; baseCb.worldUpAndPad[2] = 0.0f;
    }
 
-   const UINT cbBase = passIndex * 12u;
-   auto write_cb = [&](UINT cbIdx, UINT srcW, UINT srcH, UINT dstW, UINT dstH) -> D3D12_GPU_VIRTUAL_ADDRESS {
+   const UINT cbBase = passIndex * 16u;
+   auto write_cb = [&](UINT cbIdx, UINT srcW, UINT srcH, UINT dstW, UINT dstH, UINT extraFlags = 0u) -> D3D12_GPU_VIRTUAL_ADDRESS {
       NeuralConstants c = baseCb;
+      c.flags |= extraFlags;
       c.srcWidth = srcW;
       c.srcHeight = srcH;
       c.dstWidth = dstW;
@@ -1250,51 +1267,107 @@ bool NeuralRenderer::render_prism_neural_pbr(ID3D12GraphicsCommandList *list, ID
    list->SetComputeRootSignature(rootSig_.Get());
 
    // =========================================================================
-   // PASS 0: EstimateSceneLighting (1 threadgroup -> auto key light & ambient)
+   // PASS 0: EstimateSceneLighting (runs ONCE on pass 0 -> smooth, flicker-free!)
    // =========================================================================
-   {
-      D3D12_RESOURCE_BARRIER b[2]{};
-      UINT nb = 0;
-      push_transition(b, nb, lightStateBuf_[readLight].Get(), lightStateBufState_[readLight],
-         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      push_transition(b, nb, lightStateBuf_[writeLight].Get(), lightStateBufState_[writeLight],
-         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      if (nb > 0) list->ResourceBarrier(nb, b);
+   if (!isSubPass) {
+      {
+         D3D12_RESOURCE_BARRIER b[2]{};
+         UINT nb = 0;
+         push_transition(b, nb, lightStateBuf_[readLight].Get(), lightStateBufState_[readLight],
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+         push_transition(b, nb, lightStateBuf_[writeLight].Get(), lightStateBufState_[writeLight],
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         if (nb > 0) list->ResourceBarrier(nb, b);
+      }
+      {
+         const UINT o = 0 * kPassDescStride;
+         bind_tex_srv(o + 0, colour, colourFormat);
+         bind_tex_srv(o + 1, safeDepth, DXGI_FORMAT_R32_FLOAT);
+         bind_tex_srv(o + 2, safeMotion, safeMotionFmt);
+         bind_tex_srv(o + 3, relightHistBounce_[readHist].Get(), hdrFmt);
+         bind_tex_srv(o + 4, relightHistSpec_[readHist].Get(), hdrFmt);
+         bind_tex_srv(o + 5, relightHalfDepth_.Get(), DXGI_FORMAT_R32_FLOAT);
+         bind_tex_srv(o + 6, relightHistBounce_[readHist].Get(), hdrFmt);
+         bind_tex_srv(o + 7, relightHistSpec_[readHist].Get(), hdrFmt);
+         bind_buf_srv(o + 8, lightStateBuf_[readLight].Get());
+
+         bind_tex_uav(o + 9,  relightBounce_.Get(), hdrFmt);
+         bind_tex_uav(o + 10, relightHalfDepth_.Get(), DXGI_FORMAT_R32_FLOAT);
+         bind_tex_uav(o + 11, relightBounce_.Get(), hdrFmt);
+         bind_tex_uav(o + 12, relightSpec_.Get(), hdrFmt);
+         bind_tex_uav(o + 13, bloomExtract_.Get(), hdrFmt);
+         bind_buf_uav(o + 14, lightStateBuf_[writeLight].Get());
+
+         list->SetPipelineState(psoEstimateLight_.Get());
+         list->SetComputeRootDescriptorTable(0, gpu_at(o));
+         list->SetComputeRootDescriptorTable(1, gpu_at(o + kSrvCount));
+         list->SetComputeRootConstantBufferView(2, write_cb(0, params.width, params.height, 8, 8));
+         list->Dispatch(1, 1, 1);
+      }
    }
+
+   // =========================================================================
+   // PASSES 0b..0d: BuildScenePyramid (Zero-VRAM reuse of bloomDown_[0..2] for
+   //                1/4, 1/8, 1/16 pre-filtered Radiance + Linear View-Dist!)
+   // =========================================================================
    {
-      const UINT o = 0 * kPassDescStride;
-      bind_tex_srv(o + 0, colour, colourFormat);
-      bind_tex_srv(o + 1, safeDepth, DXGI_FORMAT_R32_FLOAT);
-      bind_tex_srv(o + 2, safeMotion, safeMotionFmt);
-      bind_tex_srv(o + 3, relightHistBounce_[readHist].Get(), hdrFmt);
-      bind_tex_srv(o + 4, relightHistSpec_[readHist].Get(), hdrFmt);
-      bind_tex_srv(o + 5, relightHalfDepth_.Get(), DXGI_FORMAT_R32_FLOAT);
-      bind_tex_srv(o + 6, relightHistBounce_[readHist].Get(), hdrFmt);
-      bind_tex_srv(o + 7, relightHistSpec_[readHist].Get(), hdrFmt);
-      bind_buf_srv(o + 8, lightStateBuf_[readLight].Get());
+      auto run_pyr = [&](UINT passSlot, ID3D12Resource *srcTex, DXGI_FORMAT srcFmt,
+         D3D12_RESOURCE_STATES *srcStatePtr, UINT srcW, UINT srcH,
+         ID3D12Resource *dstTex, D3D12_RESOURCE_STATES &dstState, UINT dstW, UINT dstH,
+         bool isDownsample) {
+         D3D12_RESOURCE_BARRIER b[2]{};
+         UINT nb = 0;
+         if (srcStatePtr != nullptr) {
+            push_transition(b, nb, srcTex, *srcStatePtr, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+         }
+         push_transition(b, nb, dstTex, dstState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         if (nb > 0) list->ResourceBarrier(nb, b);
 
-      bind_tex_uav(o + 9,  relightBounce_.Get(), hdrFmt);
-      bind_tex_uav(o + 10, relightHalfDepth_.Get(), DXGI_FORMAT_R32_FLOAT);
-      bind_tex_uav(o + 11, relightBounce_.Get(), hdrFmt);
-      bind_tex_uav(o + 12, relightSpec_.Get(), hdrFmt);
-      bind_tex_uav(o + 13, bloomExtract_.Get(), hdrFmt);
-      bind_buf_uav(o + 14, lightStateBuf_[writeLight].Get());
+         const UINT o = passSlot * kPassDescStride;
+         bind_tex_srv(o + 0, colour, colourFormat);
+         bind_tex_srv(o + 1, safeDepth, DXGI_FORMAT_R32_FLOAT);
+         bind_tex_srv(o + 2, safeMotion, safeMotionFmt);
+         bind_tex_srv(o + 3, srcTex, srcFmt);
+         bind_tex_srv(o + 4, srcTex, srcFmt);
+         bind_tex_srv(o + 5, relightHalfDepth_.Get(), DXGI_FORMAT_R32_FLOAT);
+         bind_tex_srv(o + 6, srcTex, srcFmt);
+         bind_tex_srv(o + 7, srcTex, srcFmt);
+         bind_buf_srv(o + 8, lightStateBuf_[writeLight].Get());
 
-      list->SetPipelineState(psoEstimateLight_.Get());
-      list->SetComputeRootDescriptorTable(0, gpu_at(o));
-      list->SetComputeRootDescriptorTable(1, gpu_at(o + kSrvCount));
-      list->SetComputeRootConstantBufferView(2, write_cb(0, params.width, params.height, 8, 8));
-      list->Dispatch(1, 1, 1);
+         bind_tex_uav(o + 9,  dstTex, hdrFmt);
+         bind_tex_uav(o + 10, relightHalfDepth_.Get(), DXGI_FORMAT_R32_FLOAT);
+         bind_tex_uav(o + 11, dstTex, hdrFmt);
+         bind_tex_uav(o + 12, dstTex, hdrFmt);
+         bind_tex_uav(o + 13, dstTex, hdrFmt);
+         bind_buf_uav(o + 14, lightStateBuf_[readLight].Get());
+
+         list->SetPipelineState(psoBuildPyramid_.Get());
+         list->SetComputeRootDescriptorTable(0, gpu_at(o));
+         list->SetComputeRootDescriptorTable(1, gpu_at(o + kSrvCount));
+         list->SetComputeRootConstantBufferView(2,
+            write_cb(passSlot, srcW, srcH, dstW, dstH, isDownsample ? 256u : 0u));
+         list->Dispatch((dstW + 7u) / 8u, (dstH + 7u) / 8u, 1u);
+      };
+
+      run_pyr(9,  colour, colourFormat, nullptr, params.width, params.height,
+              bloomDown_[0].Get(), bloomDownState_[0], bloomW_[0], bloomH_[0], false);
+      run_pyr(10, bloomDown_[0].Get(), hdrFmt, &bloomDownState_[0], bloomW_[0], bloomH_[0],
+              bloomDown_[1].Get(), bloomDownState_[1], bloomW_[1], bloomH_[1], true);
+      run_pyr(11, bloomDown_[1].Get(), hdrFmt, &bloomDownState_[1], bloomW_[1], bloomH_[1],
+              bloomDown_[2].Get(), bloomDownState_[2], bloomW_[2], bloomH_[2], true);
    }
 
    // =========================================================================
-   // PASS 1: PrismNeuralLightField (Half-Res Shadows + GTAO + SSGI + GGX + SSS)
+   // PASS 1: PrismNeuralLightField (Hierarchical Macro+Micro GI + True Relight)
    // =========================================================================
    {
-      D3D12_RESOURCE_BARRIER b[4]{};
+      D3D12_RESOURCE_BARRIER b[7]{};
       UINT nb = 0;
       push_transition(b, nb, lightStateBuf_[writeLight].Get(), lightStateBufState_[writeLight],
          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      push_transition(b, nb, bloomDown_[0].Get(), bloomDownState_[0], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      push_transition(b, nb, bloomDown_[1].Get(), bloomDownState_[1], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      push_transition(b, nb, bloomDown_[2].Get(), bloomDownState_[2], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       push_transition(b, nb, relightBounce_.Get(), relightBounceState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       push_transition(b, nb, relightSpec_.Get(), relightSpecState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       push_transition(b, nb, relightHalfDepth_.Get(), relightHalfDepthState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -1305,10 +1378,10 @@ bool NeuralRenderer::render_prism_neural_pbr(ID3D12GraphicsCommandList *list, ID
       bind_tex_srv(o + 0, colour, colourFormat);
       bind_tex_srv(o + 1, safeDepth, DXGI_FORMAT_R32_FLOAT);
       bind_tex_srv(o + 2, safeMotion, safeMotionFmt);
-      bind_tex_srv(o + 3, relightHistBounce_[readHist].Get(), hdrFmt);
-      bind_tex_srv(o + 4, relightHistSpec_[readHist].Get(), hdrFmt);
+      bind_tex_srv(o + 3, bloomDown_[0].Get(), hdrFmt);
+      bind_tex_srv(o + 4, bloomDown_[1].Get(), hdrFmt);
       bind_tex_srv(o + 5, safeDepth, DXGI_FORMAT_R32_FLOAT);
-      bind_tex_srv(o + 6, relightHistBounce_[readHist].Get(), hdrFmt);
+      bind_tex_srv(o + 6, bloomDown_[2].Get(), hdrFmt);
       bind_tex_srv(o + 7, relightHistSpec_[readHist].Get(), hdrFmt);
       bind_buf_srv(o + 8, lightStateBuf_[writeLight].Get());
 
@@ -1373,90 +1446,89 @@ bool NeuralRenderer::render_prism_neural_pbr(ID3D12GraphicsCommandList *list, ID
    }
 
    // =========================================================================
-   // PASSES 3..5: 3-Level Karis Firefly-Free Bloom Pyramid Downsample (1/4 -> 1/8 -> 1/16)
+   // PASSES 3..7: Bloom Pyramid (runs ONCE on the final pass — zero stacked blowout!)
    // =========================================================================
-   auto run_bloom_down = [&](UINT passSlot, ID3D12Resource *src, D3D12_RESOURCE_STATES &srcState,
-      UINT srcW, UINT srcH, ID3D12Resource *dst, D3D12_RESOURCE_STATES &dstState, UINT dstW, UINT dstH) {
-      D3D12_RESOURCE_BARRIER b[2]{};
-      UINT nb = 0;
-      push_transition(b, nb, src, srcState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      push_transition(b, nb, dst, dstState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      if (nb > 0) list->ResourceBarrier(nb, b);
+   if (isFinalPass) {
+      auto run_bloom_down = [&](UINT passSlot, ID3D12Resource *src, D3D12_RESOURCE_STATES &srcState,
+         UINT srcW, UINT srcH, ID3D12Resource *dst, D3D12_RESOURCE_STATES &dstState, UINT dstW, UINT dstH) {
+         D3D12_RESOURCE_BARRIER b[2]{};
+         UINT nb = 0;
+         push_transition(b, nb, src, srcState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+         push_transition(b, nb, dst, dstState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         if (nb > 0) list->ResourceBarrier(nb, b);
 
-      const UINT o = passSlot * kPassDescStride;
-      bind_tex_srv(o + 0, src, hdrFmt);
-      bind_tex_srv(o + 1, safeDepth, DXGI_FORMAT_R32_FLOAT);
-      bind_tex_srv(o + 2, safeMotion, safeMotionFmt);
-      bind_tex_srv(o + 3, src, hdrFmt);
-      bind_tex_srv(o + 4, src, hdrFmt);
-      bind_tex_srv(o + 5, relightHalfDepth_.Get(), DXGI_FORMAT_R32_FLOAT);
-      bind_tex_srv(o + 6, src, hdrFmt);
-      bind_tex_srv(o + 7, src, hdrFmt);
-      bind_buf_srv(o + 8, lightStateBuf_[writeLight].Get());
+         const UINT o = passSlot * kPassDescStride;
+         bind_tex_srv(o + 0, src, hdrFmt);
+         bind_tex_srv(o + 1, safeDepth, DXGI_FORMAT_R32_FLOAT);
+         bind_tex_srv(o + 2, safeMotion, safeMotionFmt);
+         bind_tex_srv(o + 3, src, hdrFmt);
+         bind_tex_srv(o + 4, src, hdrFmt);
+         bind_tex_srv(o + 5, relightHalfDepth_.Get(), DXGI_FORMAT_R32_FLOAT);
+         bind_tex_srv(o + 6, src, hdrFmt);
+         bind_tex_srv(o + 7, src, hdrFmt);
+         bind_buf_srv(o + 8, lightStateBuf_[writeLight].Get());
 
-      bind_tex_uav(o + 9,  dst, hdrFmt);
-      bind_tex_uav(o + 10, relightHalfDepth_.Get(), DXGI_FORMAT_R32_FLOAT);
-      bind_tex_uav(o + 11, dst, hdrFmt);
-      bind_tex_uav(o + 12, dst, hdrFmt);
-      bind_tex_uav(o + 13, dst, hdrFmt);
-      bind_buf_uav(o + 14, lightStateBuf_[readLight].Get());
+         bind_tex_uav(o + 9,  dst, hdrFmt);
+         bind_tex_uav(o + 10, relightHalfDepth_.Get(), DXGI_FORMAT_R32_FLOAT);
+         bind_tex_uav(o + 11, dst, hdrFmt);
+         bind_tex_uav(o + 12, dst, hdrFmt);
+         bind_tex_uav(o + 13, dst, hdrFmt);
+         bind_buf_uav(o + 14, lightStateBuf_[readLight].Get());
 
-      list->SetPipelineState(psoBloomDown_.Get());
-      list->SetComputeRootDescriptorTable(0, gpu_at(o));
-      list->SetComputeRootDescriptorTable(1, gpu_at(o + kSrvCount));
-      list->SetComputeRootConstantBufferView(2, write_cb(passSlot, srcW, srcH, dstW, dstH));
-      list->Dispatch((dstW + 7u) / 8u, (dstH + 7u) / 8u, 1u);
-   };
+         list->SetPipelineState(psoBloomDown_.Get());
+         list->SetComputeRootDescriptorTable(0, gpu_at(o));
+         list->SetComputeRootDescriptorTable(1, gpu_at(o + kSrvCount));
+         list->SetComputeRootConstantBufferView(2, write_cb(passSlot, srcW, srcH, dstW, dstH));
+         list->Dispatch((dstW + 7u) / 8u, (dstH + 7u) / 8u, 1u);
+      };
 
-   run_bloom_down(3, bloomExtract_.Get(), bloomExtractState_, halfW, halfH,
-      bloomDown_[0].Get(), bloomDownState_[0], bloomW_[0], bloomH_[0]);
-   run_bloom_down(4, bloomDown_[0].Get(), bloomDownState_[0], bloomW_[0], bloomH_[0],
-      bloomDown_[1].Get(), bloomDownState_[1], bloomW_[1], bloomH_[1]);
-   run_bloom_down(5, bloomDown_[1].Get(), bloomDownState_[1], bloomW_[1], bloomH_[1],
-      bloomDown_[2].Get(), bloomDownState_[2], bloomW_[2], bloomH_[2]);
+      run_bloom_down(3, bloomExtract_.Get(), bloomExtractState_, halfW, halfH,
+         bloomDown_[0].Get(), bloomDownState_[0], bloomW_[0], bloomH_[0]);
+      run_bloom_down(4, bloomDown_[0].Get(), bloomDownState_[0], bloomW_[0], bloomH_[0],
+         bloomDown_[1].Get(), bloomDownState_[1], bloomW_[1], bloomH_[1]);
+      run_bloom_down(5, bloomDown_[1].Get(), bloomDownState_[1], bloomW_[1], bloomH_[1],
+         bloomDown_[2].Get(), bloomDownState_[2], bloomW_[2], bloomH_[2]);
 
-   // =========================================================================
-   // PASSES 6..7: 2-Level Tent Bloom Upsample + Mie Atmospheric Halation (1/16 -> 1/8 -> 1/4)
-   // =========================================================================
-   auto run_bloom_up = [&](UINT passSlot, ID3D12Resource *baseMip, D3D12_RESOURCE_STATES &baseState,
-      ID3D12Resource *smallMip, D3D12_RESOURCE_STATES &smallState, UINT srcW, UINT srcH,
-      ID3D12Resource *dst, D3D12_RESOURCE_STATES &dstState, UINT dstW, UINT dstH) {
-      D3D12_RESOURCE_BARRIER b[3]{};
-      UINT nb = 0;
-      push_transition(b, nb, baseMip, baseState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      push_transition(b, nb, smallMip, smallState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      push_transition(b, nb, dst, dstState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      if (nb > 0) list->ResourceBarrier(nb, b);
+      auto run_bloom_up = [&](UINT passSlot, ID3D12Resource *baseMip, D3D12_RESOURCE_STATES &baseState,
+         ID3D12Resource *smallMip, D3D12_RESOURCE_STATES &smallState, UINT srcW, UINT srcH,
+         ID3D12Resource *dst, D3D12_RESOURCE_STATES &dstState, UINT dstW, UINT dstH) {
+         D3D12_RESOURCE_BARRIER b[3]{};
+         UINT nb = 0;
+         push_transition(b, nb, baseMip, baseState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+         push_transition(b, nb, smallMip, smallState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+         push_transition(b, nb, dst, dstState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         if (nb > 0) list->ResourceBarrier(nb, b);
 
-      const UINT o = passSlot * kPassDescStride;
-      bind_tex_srv(o + 0, baseMip, hdrFmt);
-      bind_tex_srv(o + 1, safeDepth, DXGI_FORMAT_R32_FLOAT);
-      bind_tex_srv(o + 2, safeMotion, safeMotionFmt);
-      bind_tex_srv(o + 3, baseMip, hdrFmt);
-      bind_tex_srv(o + 4, smallMip, hdrFmt);
-      bind_tex_srv(o + 5, relightHalfDepth_.Get(), DXGI_FORMAT_R32_FLOAT);
-      bind_tex_srv(o + 6, smallMip, hdrFmt);
-      bind_tex_srv(o + 7, smallMip, hdrFmt);
-      bind_buf_srv(o + 8, lightStateBuf_[writeLight].Get());
+         const UINT o = passSlot * kPassDescStride;
+         bind_tex_srv(o + 0, baseMip, hdrFmt);
+         bind_tex_srv(o + 1, safeDepth, DXGI_FORMAT_R32_FLOAT);
+         bind_tex_srv(o + 2, safeMotion, safeMotionFmt);
+         bind_tex_srv(o + 3, baseMip, hdrFmt);
+         bind_tex_srv(o + 4, smallMip, hdrFmt);
+         bind_tex_srv(o + 5, relightHalfDepth_.Get(), DXGI_FORMAT_R32_FLOAT);
+         bind_tex_srv(o + 6, smallMip, hdrFmt);
+         bind_tex_srv(o + 7, smallMip, hdrFmt);
+         bind_buf_srv(o + 8, lightStateBuf_[writeLight].Get());
 
-      bind_tex_uav(o + 9,  dst, hdrFmt);
-      bind_tex_uav(o + 10, relightHalfDepth_.Get(), DXGI_FORMAT_R32_FLOAT);
-      bind_tex_uav(o + 11, dst, hdrFmt);
-      bind_tex_uav(o + 12, dst, hdrFmt);
-      bind_tex_uav(o + 13, dst, hdrFmt);
-      bind_buf_uav(o + 14, lightStateBuf_[readLight].Get());
+         bind_tex_uav(o + 9,  dst, hdrFmt);
+         bind_tex_uav(o + 10, relightHalfDepth_.Get(), DXGI_FORMAT_R32_FLOAT);
+         bind_tex_uav(o + 11, dst, hdrFmt);
+         bind_tex_uav(o + 12, dst, hdrFmt);
+         bind_tex_uav(o + 13, dst, hdrFmt);
+         bind_buf_uav(o + 14, lightStateBuf_[readLight].Get());
 
-      list->SetPipelineState(psoBloomUp_.Get());
-      list->SetComputeRootDescriptorTable(0, gpu_at(o));
-      list->SetComputeRootDescriptorTable(1, gpu_at(o + kSrvCount));
-      list->SetComputeRootConstantBufferView(2, write_cb(passSlot, srcW, srcH, dstW, dstH));
-      list->Dispatch((dstW + 7u) / 8u, (dstH + 7u) / 8u, 1u);
-   };
+         list->SetPipelineState(psoBloomUp_.Get());
+         list->SetComputeRootDescriptorTable(0, gpu_at(o));
+         list->SetComputeRootDescriptorTable(1, gpu_at(o + kSrvCount));
+         list->SetComputeRootConstantBufferView(2, write_cb(passSlot, srcW, srcH, dstW, dstH));
+         list->Dispatch((dstW + 7u) / 8u, (dstH + 7u) / 8u, 1u);
+      };
 
-   run_bloom_up(6, bloomDown_[1].Get(), bloomDownState_[1], bloomDown_[2].Get(), bloomDownState_[2],
-      bloomW_[2], bloomH_[2], bloomUp_[0].Get(), bloomUpState_[0], bloomW_[1], bloomH_[1]);
-   run_bloom_up(7, bloomDown_[0].Get(), bloomDownState_[0], bloomUp_[0].Get(), bloomUpState_[0],
-      bloomW_[1], bloomH_[1], bloomUp_[1].Get(), bloomUpState_[1], bloomW_[0], bloomH_[0]);
+      run_bloom_up(6, bloomDown_[1].Get(), bloomDownState_[1], bloomDown_[2].Get(), bloomDownState_[2],
+         bloomW_[2], bloomH_[2], bloomUp_[0].Get(), bloomUpState_[0], bloomW_[1], bloomH_[1]);
+      run_bloom_up(7, bloomDown_[0].Get(), bloomDownState_[0], bloomUp_[0].Get(), bloomUpState_[0],
+         bloomW_[1], bloomH_[1], bloomUp_[1].Get(), bloomUpState_[1], bloomW_[0], bloomH_[0]);
+   }
 
    // =========================================================================
    // PASS 8: PrismNeuralComposite (Full-Res Depth-Bilateral PBR + AgX + RCAS)

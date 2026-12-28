@@ -578,11 +578,16 @@ void EstimateSceneLighting(uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupInde
    float z = hasDepth ? gTex1.SampleLevel(gPointClamp, uv, 0) : 0.0f;
    bool isSky = hasDepth && (z <= 1e-5f);
 
-   // Direction in view space toward this sample (+X right, +Y up, +Z toward viewer)
+   // True 3D view-space direction toward this sky/scene sample (+X right, +Y up, -Z forward into scene!)
+   // Bright sky pixels live IN FRONT of the camera (-Z), so when the sun is visible in the sky
+   // the key light physically comes FROM the real sun (creating authentic 3D side/backlit rim
+   // sculpting & visible foreground cast shadows instead of a flat camera headlamp!).
    float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
-   float3 sampleDir = normalize(float3(ndc.x * 0.90f, max(ndc.y * 0.85f, 0.16f), 0.72f));
+   float3 skyDir = normalize(float3(ndc.x / max(gProjX, 0.6f), max(ndc.y / max(gProjY, 0.6f), 0.22f), -0.58f));
+   float3 fillDir = normalize(float3(ndc.x * 0.85f, max(ndc.y * 0.75f, 0.28f), 0.42f));
+   float3 sampleDir = isSky ? skyDir : fillDir;
 
-   float brightW = pow(saturate(l), 2.8f) * (isSky ? 3.5f : 0.60f) + 1e-4f;
+   float brightW = pow(saturate(l), 2.8f) * (isSky ? 4.5f : 0.45f) + 1e-4f;
    float sunW = isSky ? (pow(saturate(l), 4.0f) + 1e-4f) : 0.0f;
    gsKeyDirWeight[gi] = float4(sampleDir * brightW, brightW);
    gsKeyColWeight[gi] = float4(c * brightW, l);
@@ -611,8 +616,10 @@ void EstimateSceneLighting(uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupInde
       float totalW = max(gsKeyDirWeight[0].w, 1e-4f);
       float3 rawDir = gsKeyDirWeight[0].xyz / totalW;
       float dirLen = length(rawDir);
-      float3 keyDir = (dirLen > 1e-3f) ? normalize(lerp(float3(0.32f, 0.68f, 0.65f), rawDir / dirLen, 0.78f))
-                                       : normalize(float3(0.32f, 0.68f, 0.65f));
+      // Fallback three-quarter cinematic raking key (never a flat front camera headlamp!)
+      float3 fallbackKey = normalize(float3(0.56f, 0.68f, 0.47f));
+      float3 keyDir = (dirLen > 1e-3f) ? normalize(lerp(fallbackKey, rawDir / dirLen, 0.84f))
+                                       : fallbackKey;
       float3 keyCol = gsKeyColWeight[0].xyz / totalW;
       float keyPeak = max(keyCol.r, max(keyCol.g, keyCol.b));
       keyCol = (keyPeak > 1e-3f) ? lerp(float3(1.0f, 0.97f, 0.92f), keyCol / keyPeak, 0.62f)
@@ -653,10 +660,65 @@ void EstimateSceneLighting(uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupInde
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 4: PrismNeuralLightField (Half-Res Full World-Space PBR Overhaul)
-// World-Locked Concrete/Asphalt/Stone/Fabric/Metal Synthesis + 16-Step PCSS
-// Soft Cast Shadows + 24-Tap Bent-Normal GTAO & SSGI + 3-Band World Sky Dome +
-// 10-Step Satin Contact Reflections + 8-Step Volumetric God-Rays + Hair SSS
+// Kernel 3b: BuildScenePyramid (Zero-VRAM 1/4, 1/8, 1/16 Linear Radiance +
+//            Linear View-Distance Pyramid for Architectural-Scale Macro GI!)
+// ---------------------------------------------------------------------------
+[numthreads(8, 8, 1)]
+void BuildScenePyramid(uint3 dtid : SV_DispatchThreadID)
+{
+   if (dtid.x >= gDstWidth || dtid.y >= gDstHeight) return;
+
+   const bool isDownsample = (gFlags & 256u) != 0u;
+   const bool hasDepth     = (gFlags & 4u) != 0u;
+   float2 invDst = float2(1.0f / max(float(gDstWidth), 1.0f), 1.0f / max(float(gDstHeight), 1.0f));
+   float2 uv = (float2(dtid.xy) + 0.5f) * invDst;
+   float2 stepUv = invDst * 0.25f;
+
+   static const float2 kOff[4] = {
+      float2(-1.0f, -1.0f), float2(1.0f, -1.0f),
+      float2(-1.0f,  1.0f), float2(1.0f,  1.0f)
+   };
+
+   float3 colAcc = 0.0f;
+   float  distAcc = 0.0f;
+   float  geoCnt = 0.0f;
+
+   if (!isDownsample) {
+      [unroll]
+      for (int i = 0; i < 4; ++i) {
+         float2 sUv = saturate(uv + kOff[i] * stepUv);
+         float3 c = srgb_to_linear(gTex0.SampleLevel(gLinearClamp, sUv, 0).rgb);
+         colAcc += c;
+         if (hasDepth) {
+            float z = gTex1.SampleLevel(gPointClamp, sUv, 0);
+            if (z > 1e-5f) {
+               distAcc += depth_to_view_dist(z);
+               geoCnt += 1.0f;
+            }
+         }
+      }
+      float avgDist = (geoCnt > 0.5f) ? (distAcc / geoCnt) : 0.0f;
+      gOut0[dtid.xy] = float4(sanitize_rgb(colAcc * 0.25f), avgDist);
+   } else {
+      [unroll]
+      for (int i = 0; i < 4; ++i) {
+         float2 sUv = saturate(uv + kOff[i] * stepUv);
+         float4 s = gTex3.SampleLevel(gLinearClamp, sUv, 0);
+         colAcc += sanitize_rgb(s.rgb);
+         if (s.a > 0.01f) {
+            distAcc += s.a;
+            geoCnt += 1.0f;
+         }
+      }
+      float avgDist = (geoCnt > 0.5f) ? (distAcc / geoCnt) : 0.0f;
+      gOut0[dtid.xy] = float4(sanitize_rgb(colAcc * 0.25f), avgDist);
+   }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 4: PrismNeuralLightField v3 (Hierarchical Micro+Macro Pyramid GI +
+//           True Direct Sun vs Indirect Sky-Dome Re-Lighting + Long PCSS Cast
+//           Shadows + 3D Convex Bevels + Satin Contact Reflections + Hair SSS)
 // ---------------------------------------------------------------------------
 [numthreads(8, 8, 1)]
 void PrismNeuralLightField(uint3 dtid : SV_DispatchThreadID)
@@ -740,9 +802,10 @@ void PrismNeuralLightField(uint3 dtid : SV_DispatchThreadID)
    float sBR = luma709(srgb_to_linear(gTex0.Load(int3(clamp(centerPx + int2( 1, 1), int2(0, 0), maxFull), 0)).rgb));
    float gx = (sTL + 2.0f * sML + sBL) - (sTR + 2.0f * sMR + sBR);
    float gy = (sBL + 2.0f * sBC + sBR) - (sTL + 2.0f * sTC + sTR);
-   float2 bumpGrad = float2(gx, gy) * 0.25f;
+   float2 bumpGrad = float2(gx, gy) * 0.30f;
    float rawMicro = length(bumpGrad);
-   float dampedMicro = rawMicro / (1.0f + rawMicro * 3.5f);
+   // Richer PBR texture-to-normal sculpting (brings out leather stitching, metal rivets, hair & brick on 1 pass!)
+   float dampedMicro = rawMicro / (1.0f + rawMicro * 2.1f);
    bumpGrad *= (rawMicro > 1e-5f) ? (dampedMicro / rawMicro) : 0.0f;
    float microVar = dampedMicro;
 
@@ -758,9 +821,12 @@ void PrismNeuralLightField(uint3 dtid : SV_DispatchThreadID)
    float pastelLift = smoothstep(0.24f, 0.68f, lC) * (1.0f - sat * 0.55f) * (1.0f - isFloor * 0.80f);
    float sssMask    = saturate(max(warmth * 1.20f, pastelLift * 0.85f)) * (1.0f - metallic * 0.75f) * (1.0f - isFloor);
 
-   // World-space procedural concrete/asphalt & architectural micro-relief (0 on skin/hair/pastel!)
+   // World-space procedural concrete/asphalt & architectural micro-relief (excluded from ceilings, dark shadows & avatars!)
    float worldDistFade = saturate(1.0f - centerDist / 75.0f);
-   float archMask = saturate(isFloor * (1.0f - sat * 1.6f) + isWall * (1.0f - sat * 1.8f) * 0.45f) * worldDistFade;
+   float isCeiling = smoothstep(-0.22f, -0.52f, worldUpDot);
+   float lumaGate  = smoothstep(0.035f, 0.14f, lC);
+   float archMask  = saturate(isFloor * (1.0f - sat * 1.6f) + isWall * (1.0f - isCeiling) * (1.0f - sat * 1.8f) * 0.40f)
+                   * worldDistFade * lumaGate;
    float4 nMacro = vnoise3_grad(worldPos * 0.65f);
    float4 nMed   = vnoise3_grad(worldPos * 4.80f);
    float4 nFine  = vnoise3_grad(worldPos * 18.5f);
@@ -768,12 +834,16 @@ void PrismNeuralLightField(uint3 dtid : SV_DispatchThreadID)
    float2 procBump = (nMed.yw * 0.38f + nFine.yw * 0.62f) * (archMask * (0.28f + 0.35f * gLocalStructure));
 
    // Roughness: organic macro breakup on concrete/roads (damp satin 0.16..matte 0.58!), crisp metal, velvety cloth
-   float baseRough = lerp(0.34f + microVar * 1.35f, lerp(0.18f, 0.56f, macroPatch), isFloor * (1.0f - sat));
-   float roughness = saturate(baseRough - metallic * 0.20f + clothness * 0.22f);
+   float baseRough = lerp(0.32f + microVar * 1.15f, lerp(0.18f, 0.56f, macroPatch), isFloor * (1.0f - sat));
+   float roughness = saturate(baseRough - metallic * 0.22f + clothness * 0.20f);
 
-   // Build combined PBR surface normal (geometric + texture Sobel + world-locked procedural micro-relief)
-   float bumpScale = (0.38f + 0.45f * gLocalStructure) * saturate(1.0f - centerDist * 0.008f);
-   float3 N = normalize(Ngeom + float3(bumpGrad.x * bumpScale + procBump.x, bumpGrad.y * bumpScale + procBump.y, 0.0f));
+   // Build combined PBR surface normal in orthonormal tangent space (works on both floors & walls!)
+   float3 lfUp = (abs(Ngeom.y) < 0.88f) ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f);
+   float3 lfT  = normalize(cross(lfUp, Ngeom));
+   float3 lfB  = cross(Ngeom, lfT);
+   float bumpScale = (0.55f + 0.65f * gLocalStructure) * saturate(1.0f - centerDist * 0.008f);
+   float3 N = normalize(Ngeom + lfT * (bumpGrad.x * bumpScale + procBump.x)
+                              + lfB * (bumpGrad.y * bumpScale + procBump.y));
 
    // --- 3D Convex Edge Bevel Highlight (turns sharp 90-deg Roblox corners into beveled forms!) ---
    float zWideL = gTex1.Load(int3(clamp(centerPx + int2(-3, 0), int2(0, 0), maxFull), 0));
@@ -783,18 +853,20 @@ void PrismNeuralLightField(uint3 dtid : SV_DispatchThreadID)
    float dC = centerDist;
    float avgNbrD = 0.25f * (depth_to_view_dist(max(zWideL, 1e-5f)) + depth_to_view_dist(max(zWideR, 1e-5f))
                           + depth_to_view_dist(max(zWideU, 1e-5f)) + depth_to_view_dist(max(zWideD, 1e-5f)));
-   // Convex edge where center is closer than surrounding plane (bounded to exclude silhouette jumps)
+   // Convex edge where center is closer than surrounding plane (bounded to exclude silhouette jumps
+   // and attenuated on flat floors so coplanar Roblox floor Part seams never draw white lines!)
    float convexDelta = (avgNbrD - dC) / max(dC, 0.2f);
-   float edgeBevel = smoothstep(0.004f, 0.022f, convexDelta) * (1.0f - smoothstep(0.045f, 0.11f, convexDelta));
+   float edgeBevel = smoothstep(0.004f, 0.022f, convexDelta) * (1.0f - smoothstep(0.045f, 0.11f, convexDelta))
+                   * (1.0f - isFloor * 0.88f);
 
-   // --- 1. PCSS Long Soft-Penumbra Directional Cast Shadows (16 steps standard / 32 steps Extreme!) ---
+   // --- 1. PCSS Long Soft-Penumbra Directional Cast Shadows (20 steps std / 32 steps Extreme!) ---
    float castShadow = 0.0f;
    float ndotlKey = dot(Ngeom, Lkey);
    if (ndotlKey > 0.01f) {
-      int shadowSteps = isExtreme ? 32 : 16;
+      int shadowSteps = isExtreme ? 32 : 20;
       float invShadowSteps = 1.0f / float(shadowSteps);
-      float rayLen = clamp(centerDist * (isExtreme ? 0.48f : 0.34f), 1.4f, isExtreme ? 38.0f : 24.0f);
-      float baseThick = clamp(centerDist * 0.075f, 0.24f, 3.8f);
+      float rayLen = clamp(centerDist * (isExtreme ? 0.62f : 0.48f), 2.0f, isExtreme ? 50.0f : 36.0f);
+      float baseThick = clamp(centerDist * 0.085f, 0.28f, 4.5f);
       [loop]
       for (int s = 1; s <= shadowSteps; ++s) {
          float fracT = (float(s) - 0.35f + noise * 0.70f) * invShadowSteps;
@@ -807,51 +879,88 @@ void PrismNeuralLightField(uint3 dtid : SV_DispatchThreadID)
          float sDist = depth_to_view_dist(sZ);
          float rayDist = -sampleVp.z;
          float diff = rayDist - sDist;
-         float thickness = baseThick * (0.65f + fracT * 1.15f);
+         float thickness = baseThick * (0.65f + fracT * 1.25f);
          if (diff > 0.020f && diff < thickness) {
-            float softPenumbra = (1.0f - fracT * 0.35f) * (1.0f - diff / thickness);
-            castShadow = max(castShadow, saturate(softPenumbra * (isExtreme ? 1.65f : 1.55f)));
+            float softPenumbra = (1.0f - fracT * 0.30f) * (1.0f - diff / thickness);
+            castShadow = max(castShadow, saturate(softPenumbra * (isExtreme ? 1.75f : 1.65f)));
          }
       }
    }
 
-   // --- 2. Multi-Scale Horizon GTAO + Bent Normal + Multi-Bounce SSGI (24 taps standard / 40 taps Extreme!) ---
+   // --- 2. Hierarchical 4-Scale Micro+Macro Pyramid GTAO + Bent Normal + Architectural SSGI ---
+   // Combines tight full-res micro-crevices (4px/15px under hair, collars, shoes, curbs) with
+   // sweeping pyramid-accelerated mid/macro architectural GI & sky occlusion (55px/165px/310px)!
    float3 giAccum   = float3(0.0f, 0.0f, 0.0f);
    float  giW       = 0.0f;
-   float  aoAccum   = 0.0f;
-   float3 bentAccum = Ngeom * 0.65f;
+   float  microAo   = 0.0f;
+   float  macroAo   = 0.0f;
+   float3 bentAccum = Ngeom * 0.55f;
    static const float kGoldenAngle = 2.39996323f;
    float baseAng = noise * 6.2831853f;
-   static const float kRadiiStd[3] = { 6.5f, 22.0f, 62.0f };
-   static const float kRadiiExt[4] = { 4.5f, 15.0f, 40.0f, 92.0f };
+   static const float kRadiiStd[4] = { 4.5f, 16.0f, 56.0f, 175.0f };
+   static const float kRadiiExt[5] = { 3.5f, 12.0f, 42.0f, 125.0f, 300.0f };
    int dirCount = isExtreme ? 10 : 8;
-   int radCount = isExtreme ? 4 : 3;
+   int radCount = isExtreme ? 5 : 4;
 
    [loop]
    for (int dIdx = 0; dIdx < dirCount; ++dIdx) {
       float ang = baseAng + dIdx * kGoldenAngle;
       float2 dir = float2(cos(ang), sin(ang));
-      float maxHorizon = 0.0f;
+      float maxMicroH = 0.0f;
+      float maxMacroH = 0.0f;
       float3 unoccDir = normalize(Ngeom + float3(dir.x, -dir.y, 0.0f) * 0.85f);
 
       [loop]
       for (int rIdx = 0; rIdx < radCount; ++rIdx) {
          float baseR = isExtreme ? kRadiiExt[rIdx] : kRadiiStd[rIdx];
-         float rad = baseR * (0.72f + 0.56f * frac(noise * 3.17f + rIdx * 0.37f));
+         float rad = baseR * (0.74f + 0.52f * frac(noise * 3.17f + rIdx * 0.37f));
          float2 tapUv = centerUv + dir * rad * fullTexel;
          if (tapUv.x < 0.0f || tapUv.x > 1.0f || tapUv.y < 0.0f || tapUv.y > 1.0f) continue;
 
-         float tapZ = gTex1.SampleLevel(gPointClamp, tapUv, 0);
-         float3 tapLin = srgb_to_linear(gTex0.SampleLevel(gLinearClamp, tapUv, 0).rgb);
+         float3 tapLin = float3(0.0f, 0.0f, 0.0f);
+         float  tapDist = 0.0f;
+         bool   tapIsSky = true;
 
-         if (tapZ <= 1e-5f) {
+         if (rIdx <= 1) {
+            // Micro/local tier: razor-sharp full-res depth & color
+            float tapZ = gTex1.SampleLevel(gPointClamp, tapUv, 0);
+            tapLin = srgb_to_linear(gTex0.SampleLevel(gLinearClamp, tapUv, 0).rgb);
+            if (tapZ > 1e-5f) {
+               tapDist = depth_to_view_dist(tapZ);
+               tapIsSky = false;
+            }
+         } else if (rIdx == 2) {
+            // Mid tier: pre-filtered 1/4-res radiance + viewDist pyramid (t3)
+            float4 p4 = gTex3.SampleLevel(gLinearClamp, tapUv, 0);
+            tapLin = sanitize_rgb(p4.rgb);
+            tapDist = p4.a;
+            tapIsSky = (tapDist <= 0.05f);
+         } else if (rIdx == 3) {
+            // Macro building tier: pre-filtered 1/8-res pyramid (t4)
+            float4 p8 = gTex4.SampleLevel(gLinearClamp, tapUv, 0);
+            tapLin = sanitize_rgb(p8.rgb);
+            tapDist = p8.a;
+            tapIsSky = (tapDist <= 0.05f);
+         } else {
+            // Scene-wide architectural tier: pre-filtered 1/16-res pyramid (t6)
+            float4 p16 = gTex6.SampleLevel(gLinearClamp, tapUv, 0);
+            tapLin = sanitize_rgb(p16.rgb);
+            tapDist = p16.a;
+            tapIsSky = (tapDist <= 0.05f);
+         }
+
+         if (tapIsSky) {
             float skyVis = saturate(dot(N, normalize(float3(dir.x * 0.6f, -dir.y * 0.6f, 0.5f))));
-            giAccum += tapLin * skyVis * 0.28f;
-            giW += 0.28f;
+            float skyTierW = (rIdx >= 2) ? 0.42f : 0.22f;
+            giAccum += encode_hdr_reversible(tapLin, gHdrK) * (skyVis * skyTierW);
+            giW += skyTierW;
             continue;
          }
 
-         float3 tapPos = uv_depth_to_view_pos(tapUv, tapZ);
+         float2 tapNdc = float2(tapUv.x * 2.0f - 1.0f, 1.0f - tapUv.y * 2.0f);
+         float3 tapPos = float3(tapNdc.x * tapDist / max(gProjX, 0.1f),
+                                tapNdc.y * tapDist / max(gProjY, 0.1f),
+                                -tapDist);
          float3 v = tapPos - centerPos;
          float distSq = dot(v, v) + 1e-4f;
          float invDist = rsqrt(distSq);
@@ -859,43 +968,66 @@ void PrismNeuralLightField(uint3 dtid : SV_DispatchThreadID)
          float dist = distSq * invDist;
 
          float horizonCos = dot(Ngeom, L);
-         float rangeFade = 1.0f - saturate(dist / max(centerDist * (isExtreme ? 0.38f : 0.32f), isExtreme ? 5.0f : 3.8f));
-         if (horizonCos > 0.05f && rangeFade > 0.0f) {
-            maxHorizon = max(maxHorizon, saturate((horizonCos - 0.05f) * 1.50f) * rangeFade);
+         float maxRange = (rIdx <= 1)
+            ? max(centerDist * 0.24f, 3.2f)
+            : max(centerDist * (isExtreme ? 0.95f : 0.78f), isExtreme ? 24.0f : 18.0f);
+         float rangeFade = 1.0f - saturate(dist / maxRange);
+         if (horizonCos > 0.04f && rangeFade > 0.0f) {
+            float hTerm = saturate((horizonCos - 0.04f) * 1.55f) * rangeFade;
+            if (rIdx <= 1) maxMicroH = max(maxMicroH, hTerm);
+            else           maxMacroH = max(maxMacroH, hTerm);
          }
 
-         float ndotl = saturate(dot(N, L) + 0.12f);
-         float bounceAtten = rangeFade / (1.0f + dist * 0.17f);
+         float ndotl = saturate(dot(N, L) + 0.14f);
+         float bounceAtten = rangeFade / (1.0f + dist * ((rIdx <= 1) ? 0.20f : 0.065f));
+         float tierBoost = (rIdx >= 2) ? 1.35f : 0.95f;
          float3 tapHdr = encode_hdr_reversible(tapLin, gHdrK);
-         giAccum += tapHdr * (ndotl * bounceAtten);
-         giW += bounceAtten;
+         giAccum += tapHdr * (ndotl * bounceAtten * tierBoost);
+         giW += bounceAtten * tierBoost;
       }
-      aoAccum += maxHorizon;
-      bentAccum += unoccDir * saturate(1.0f - maxHorizon);
+      microAo += maxMicroH;
+      macroAo += maxMacroH;
+      float combH = max(maxMicroH, maxMacroH * 0.85f);
+      bentAccum += unoccDir * saturate(1.0f - combH);
    }
 
    float3 bentN = normalize(bentAccum);
-   float styleContrast = (gStyle == 2u) ? 1.15f : ((gStyle == 1u) ? 0.90f : 1.00f);
-   // Creamy contact occlusion under feet, hair, collars & curbs (bounded floor prevents dirty black corners!)
-   float aoRaw = saturate((aoAccum / float(dirCount)) * (0.76f + 0.26f * gLocalTone) * styleContrast);
-   float gtao = max(0.14f, saturate(1.0f - pow(aoRaw, 0.88f) * (isExtreme ? 0.86f : 0.82f)));
-   float shadowTerm = gtao * lerp(1.0f, 1.0f - castShadow * (isExtreme ? 0.68f : 0.62f), saturate(0.55f + 0.35f * gLocalTone));
+   float styleContrast = (gStyle == 2u) ? 1.18f : ((gStyle == 1u) ? 0.94f : 1.04f);
+   // Separate micro-crevice contact AO (hair/shoes/curbs) + broad architectural AO (cubes/buildings)
+   float microRaw = saturate((microAo / float(dirCount)) * (0.80f + 0.24f * gLocalTone) * styleContrast);
+   float macroRaw = saturate((macroAo / float(dirCount)) * (0.72f + 0.24f * gLocalTone) * styleContrast);
+   float gtao = max(0.14f, (1.0f - pow(microRaw, 0.86f) * 0.72f) * (1.0f - pow(macroRaw, 0.92f) * 0.56f));
+   float shadowTerm = gtao * lerp(1.0f, 1.0f - castShadow * (isExtreme ? 0.72f : 0.66f), saturate(0.58f + 0.32f * gLocalTone));
 
    // 3-Band World-Up Sky / Horizon / Ground Dome Irradiance evaluated along Bent Normal!
    float bentUp = dot(bentN, worldUpV);
-   float3 horizonCol = lerp(gndCol * 0.85f, skyCol * 0.95f, 0.55f) * 0.85f + keyCol * 0.15f;
+   float3 horizonCol = lerp(gndCol * 0.88f, skyCol * 0.96f, 0.58f) * 0.85f + keyCol * 0.15f;
    float3 skyDome = (bentUp >= 0.0f)
-      ? lerp(horizonCol, skyCol * 1.12f, pow(saturate(bentUp), 0.75f))
-      : lerp(horizonCol, gndCol * 0.70f, pow(saturate(-bentUp), 0.80f));
-   float3 bounceLight = (giW > 1e-3f) ? (giAccum / max(giW, 0.80f)) : skyDome;
-   float3 totalGi = bounceLight * 0.56f + skyDome * 0.44f;
+      ? lerp(horizonCol, skyCol * 1.24f, pow(saturate(bentUp), 0.72f))
+      : lerp(horizonCol, gndCol * 0.68f, pow(saturate(-bentUp), 0.80f));
+   float3 bounceLight = (giW > 1e-3f) ? (giAccum / max(giW, 0.75f)) : skyDome;
 
-   // --- Translucent Subsurface Scattering + Layered Hair/Character Wrap & Backlight ---
+   // --- True Physical Direct Sun vs Bright Sky-Dome + Multi-Bounce GI Irradiance Field ---
+   // Single-pass AO (no double-darkening!) with realistic open-sky hemisphere fill so shaded
+   // front-facing avatars & interiors stay bright, luminous, and airy while sunlit faces pop!
    float3 V = normalize(-centerPos);
    float ndotv = saturate(dot(N, V));
-   float backLight = pow(saturate(dot(V, -Lkey) * 0.5f + 0.5f), 2.5f) * pow(1.0f - ndotv, 2.2f);
-   float3 sssCol = lerp(float3(1.0f, 0.70f, 0.46f), keyCol * 1.15f, 0.45f);
-   totalGi += centerLin * sssCol * (sssMask * ((1.0f - shadowTerm) * 0.62f + backLight * 0.75f) * styleContrast);
+   float ndotlWrap = saturate((dot(N, Lkey) + 0.38f) / 1.38f);
+   float sunFace = lerp(saturate(dot(N, Lkey) * 0.85f + 0.15f), ndotlWrap, saturate(sssMask * 0.80f + 0.25f));
+   float sunVis = 1.0f - castShadow * 0.72f;
+
+   float3 directSunIrr = keyCol * (sunFace * sunVis * (0.78f + 0.28f * styleContrast));
+   float3 bounceBoost  = max(bounceLight * 0.56f + skyDome * 0.44f, float3(0.24f, 0.25f, 0.28f));
+   float3 indirectIrr  = (bounceBoost * 1.28f + float3(0.22f, 0.23f, 0.26f)) * lerp(0.48f, 1.0f, gtao);
+
+   // Translucent Subsurface Scattering + Silhouette Hair/Skin Backlight Transmission
+   float backLight = pow(saturate(dot(V, -Lkey) * 0.5f + 0.5f), 2.4f) * pow(1.0f - ndotv, 2.0f);
+   float3 sssCol = lerp(float3(1.0f, 0.78f, 0.58f), keyCol * 1.15f, 0.45f);
+   float3 sssIrr = sssCol * (sssMask * ((1.0f - shadowTerm) * 0.58f + backLight * 0.90f) * styleContrast);
+
+   // Normalized physical irradiance multiplier (sky-lit shade ~0.68x..0.85x, sunlit faces ~1.45x — never crushed!)
+   float sceneAmbientRef = max(lerp(0.68f, 1.12f, saturate(light.keyColour.w * 1.45f)), 0.65f);
+   float3 physLightField = clamp((directSunIrr + indirectIrr + sssIrr) / sceneAmbientRef, 0.62f, 2.40f);
 
    // --- 3. 10-Step Roughness-Aware Satin Contact Reflections + GGX + Bevel + Cloth Sheen ---
    float3 R = reflect(-V, N);
@@ -939,7 +1071,6 @@ void PrismNeuralLightField(uint3 dtid : SV_DispatchThreadID)
    float3 H = normalize(Lkey + V);
    float ndoth = saturate(dot(N, H));
    float ndotl = saturate(dot(N, Lkey));
-   float ndotlWrap = saturate((dot(N, Lkey) + 0.35f) / 1.35f);
    float a = max(roughness * roughness, 0.045f);
    float a2 = a * a;
    float denom = ndoth * ndoth * (a2 - 1.0f) + 1.0f;
@@ -952,25 +1083,30 @@ void PrismNeuralLightField(uint3 dtid : SV_DispatchThreadID)
    float D_cc = 0.026f / max(3.14159265f * ccDenom * ccDenom, 1e-4f);
    float clearcoat = (1.0f - clothness) * smoothstep(0.50f, 0.18f, roughness) * (0.10f + 0.22f * metallic);
 
-   float3 directSpec = keyCol * (F * min(D_ggx * 0.25f, 2.4f) + clearcoat * min(D_cc * 0.06f, 1.5f))
-                     * ndotl * (1.0f - castShadow * 0.82f);
-   float3 iblSpec = reflRadiance * F * (0.36f + 0.45f * metallic + 0.24f * (1.0f - roughness)) * gtao;
+   // Soft specular knee + bright diffuse cloth guard: keeps metallic rivets/skulls & hair sparkling
+   // while preventing bright white cloth/bandanas from blowing out into neon white!
+   float brightClothGuard = 1.0f - smoothstep(0.55f, 0.90f, lC) * (1.0f - metallic) * 0.72f;
+   float3 directSpec = keyCol * (F * min(D_ggx * 0.36f, 2.8f) + clearcoat * min(D_cc * 0.08f, 1.6f))
+                     * ndotl * (1.0f - castShadow * 0.84f) * brightClothGuard;
+   float3 iblSpec = reflRadiance * F * (0.42f + 0.50f * metallic + 0.28f * (1.0f - roughness)) * gtao * brightClothGuard;
    float3 clothSheen = (skyCol * 0.62f + keyCol * 0.38f) * pow(1.0f - ndotv, 2.3f)
-                     * (clothness * 0.42f + pastelLift * 0.24f) * gtao;
+                     * (clothness * 0.48f + pastelLift * 0.26f) * gtao * brightClothGuard;
    // Kajiya-Kay shifted-tangent layered hair ribbon highlight (dimensional soft hair sheen, zero plastic glare!)
    float3 hairT = normalize(worldUpV - N * dot(worldUpV, N) + float3(0.0f, 1e-4f, 0.0f));
    float3 hairShiftT = normalize(hairT + N * (0.18f + microVar * 0.45f));
    float tDotH = dot(hairShiftT, H);
    float sinTH = sqrt(max(1.0f - tDotH * tDotH, 0.0f));
-   float hairMask = sssMask * smoothstep(0.05f, 0.24f, microVar) * (1.0f - isFloor);
-   float3 hairSpec = (keyCol * 0.72f + centerLin * 0.28f) * (pow(sinTH, 18.0f) * hairMask * ndotlWrap * (1.0f - castShadow * 0.65f) * 0.42f);
-   float3 bevelCatch = (keyCol * 0.65f + skyCol * 0.35f) * (edgeBevel * (0.16f + 0.16f * (1.0f - roughness)) * gtao);
+   float hairMask = sssMask * smoothstep(0.04f, 0.22f, microVar) * (1.0f - isFloor);
+   float3 hairSpec = (keyCol * 0.72f + centerLin * 0.28f) * (pow(sinTH, 16.0f) * hairMask * ndotlWrap * (1.0f - castShadow * 0.65f) * 0.58f);
+   // Crisp 3D rounded edge-bevel catch-light on cubes, curbs & architectural corners
+   float3 bevelCatch = (keyCol * 0.72f + skyCol * 0.28f) * (edgeBevel * (0.30f + 0.26f * (1.0f - roughness)) * gtao);
 
-   // Directional key relighting factor (replaces flat Roblox diffuse with sculpted 3D form!)
-   float keySculpt = (ndotlWrap * (1.0f - castShadow * 0.72f) - 0.28f) * 0.32f * gLocalTone * styleContrast;
-   float3 totalSpec = max(directSpec + iblSpec + clothSheen + hairSpec + bevelCatch + volShaft, 0.0f) * styleContrast;
+   float3 rawSpec = max(directSpec + iblSpec + clothSheen + hairSpec + bevelCatch + volShaft, 0.0f) * styleContrast;
+   // Soft specular highlight rolloff prevents harsh clipping even on stacked multi-pass
+   float specL = luma709(rawSpec);
+   float3 totalSpec = (specL > 1.2f) ? (rawSpec * ((1.2f + (specL - 1.2f) / (1.0f + (specL - 1.2f) * 0.85f)) / specL)) : rawSpec;
 
-   gOut0[dtid.xy] = float4(totalGi + max(keySculpt, 0.0f) * keyCol * centerLin, shadowTerm);
+   gOut0[dtid.xy] = float4(physLightField, shadowTerm);
    gOut3[dtid.xy] = float4(totalSpec, saturate(fresnel * (1.0f - roughness * 0.75f) + metallic * 0.45f + backLight * sssMask * 0.65f));
 }
 
@@ -1151,8 +1287,10 @@ void PrismNeuralComposite(uint3 dtid : SV_DispatchThreadID)
 {
    if (dtid.x >= gFullWidth || dtid.y >= gFullHeight) return;
 
-   const bool hasDepth  = (gFlags & 4u) != 0u;
-   const bool isExtreme = (gFlags & 128u) != 0u;
+   const bool hasDepth    = (gFlags & 4u) != 0u;
+   const bool isExtreme   = (gFlags & 128u) != 0u;
+   const bool isSubPass   = (gFlags & 512u) != 0u;
+   const bool isFinalPass = (gFlags & 1024u) != 0u;
    float2 fullUv = (float2(dtid.xy) + 0.5f) * float2(gInvFullW, gInvFullH);
    float3 nativeLin = srgb_to_linear(gTex0.Load(int3(dtid.xy, 0)).rgb);
    float centerZ = hasDepth ? gTex1.Load(int3(dtid.xy, 0)) : 0.0f;
@@ -1210,9 +1348,13 @@ void PrismNeuralComposite(uint3 dtid : SV_DispatchThreadID)
    float antiHalo = 1.0f - smoothstep(0.10f, 0.38f, localContrast);
    float3 microDetail = clamp(nativeLin - localAvg, -0.045f, 0.045f) * antiHalo;
 
-   float str = saturate(gIntensity * 0.72f) * saturate(gTransferStrength);
-   float styleBloom = (gStyle == 2u) ? 0.56f : ((gStyle == 1u) ? 0.30f : 0.42f);
-   float styleSpec  = (gStyle == 2u) ? 0.68f : ((gStyle == 1u) ? 0.48f : 0.58f);
+   // Allow Intensity > 1.0 to genuinely deepen 3D PBR sculpting & GI bounce on a SINGLE pass
+   // (softly compressed above 1.0 so it stays rich without blowing out highlights!)
+   float rawStr = gIntensity * 0.80f * saturate(gTransferStrength);
+   float str = saturate(rawStr);
+   float pbrBoost = isSubPass ? 0.55f : (1.0f + max(rawStr - 1.0f, 0.0f) * 0.55f);
+   float styleBloom = (gStyle == 2u) ? 0.48f : ((gStyle == 1u) ? 0.28f : 0.38f);
+   float styleSpec  = ((gStyle == 2u) ? 0.74f : ((gStyle == 1u) ? 0.54f : 0.64f)) * pbrBoost;
 
    SceneLightState light = gLightStateIn[0];
    float3 skyTint = (light.groundBounce.w > 0.5f) ? sanitize_rgb(light.skyAmbient.rgb) : float3(0.65f, 0.72f, 0.85f);
@@ -1227,15 +1369,35 @@ void PrismNeuralComposite(uint3 dtid : SV_DispatchThreadID)
    if (!isSky) {
       float shadow = lerp(1.0f, saturate(bounceAo.a), str);
 
-      // --- Native Full-Res 1080p World-Locked Concrete/Asphalt/Stone Micro-Aggregate Finish! ---
-      // Gives flat Roblox sidewalks, streets, and walls crisp 1080p photoreal granular
-      // micro-relief & subtle sun-catching mineral sparkle right under the avatar's shoes,
-      // 100% locked in 3D world space (zero camera sliding, zero noise on skin/hair/pastel!).
+      // --- Exact Projective Planarity Mask (4 integer depth loads at +-5px) ---
+      // In perspective projection, raw reversed-Z is EXACTLY linear across any flat 3D plane
+      // (sidewalks, floors, curbs, architectural cubes & walls) and curved/discontinuous on
+      // avatars, hair, hats, and limbs -> puts bold photoreal world-locked concrete/stone
+      // on architecture with ZERO noise on characters!
+      float isPlanarArch = 0.0f;
+      if (hasDepth) {
+         float zL5 = gTex1.Load(int3(clamp(p + int2(-5,  0), int2(0, 0), maxP), 0));
+         float zR5 = gTex1.Load(int3(clamp(p + int2( 5,  0), int2(0, 0), maxP), 0));
+         float zU5 = gTex1.Load(int3(clamp(p + int2( 0, -5), int2(0, 0), maxP), 0));
+         float zD5 = gTex1.Load(int3(clamp(p + int2( 0,  5), int2(0, 0), maxP), 0));
+         float minZ5 = min(min(zL5, zR5), min(zU5, zD5));
+         if (minZ5 > 1e-5f) {
+            float devH = abs((zL5 + zR5) - 2.0f * centerZ) / max(centerZ, 1e-5f);
+            float devV = abs((zU5 + zD5) - 2.0f * centerZ) / max(centerZ, 1e-5f);
+            isPlanarArch = 1.0f - smoothstep(0.0025f, 0.015f, max(devH, devV));
+         }
+      }
+
+      // --- Native Full-Res 1080p World-Locked Concrete/Asphalt/Stone Material Synthesis! ---
+      // Runs ONLY on pass 0 (never stacks/blotches on multi-pass!) and strictly excludes
+      // dark indoor ceilings, dark shadows, and avatars/skin/hair/art.
       float3 microMod = float3(1.0f, 1.0f, 1.0f);
       float3 microSparkle = float3(0.0f, 0.0f, 0.0f);
-      if (hasDepth && gLocalStructure > 0.02f) {
+      float nativeLuma = luma709(nativeLin);
+      float litGate = smoothstep(0.04f, 0.16f, nativeLuma);
+      if (!isSubPass && hasDepth && gLocalStructure > 0.02f && isPlanarArch > 0.02f && litGate > 0.01f) {
          float viewDist = depth_to_view_dist(centerZ);
-         float nearFade = saturate(1.0f - viewDist / 48.0f);
+         float nearFade = saturate(1.0f - viewDist / 85.0f);
          if (nearFade > 0.01f) {
             float zDummy = 0.0f;
             float3 fullVp = float3(0.0f, 0.0f, -viewDist);
@@ -1243,54 +1405,67 @@ void PrismNeuralComposite(uint3 dtid : SV_DispatchThreadID)
             int2 dummyPx = p;
             float3 fullN = reconstruct_metric_normal(fullUv, float2(gInvFullW, gInvFullH), zDummy, fullVp, dummyUv, dummyPx);
             float upDot = dot(fullN, worldUpV);
-            float floorM = smoothstep(0.64f, 0.85f, upDot);
-            float wallM  = 1.0f - smoothstep(0.30f, 0.60f, abs(upDot));
+            float floorM    = smoothstep(0.60f, 0.84f, upDot);
+            float ceilingM  = smoothstep(-0.22f, -0.52f, upDot);
+            float wallM     = (1.0f - floorM) * (1.0f - ceilingM);
 
             float cMx = max(nativeLin.r, max(nativeLin.g, nativeLin.b));
             float cMn = min(nativeLin.r, min(nativeLin.g, nativeLin.b));
             float satF = (cMx > 1e-4f) ? ((cMx - cMn) / cMx) : 0.0f;
-            // Strictly architectural concrete/stone/asphalt/walls — never touches skin/hair/pastel/bright art
-            float surfaceMask = saturate(floorM * (1.0f - satF * 1.7f) + wallM * (1.0f - satF * 2.0f) * 0.40f)
-                              * nearFade * saturate(gLocalStructure * 0.85f) * str;
+            float texQuiet = 1.0f - smoothstep(0.035f, 0.14f, localContrast);
+            float floorArch = floorM * (1.0f - satF * 1.45f);
+            float wallArch  = wallM * (1.0f - satF * 1.75f) * (0.35f + 0.65f * texQuiet) * 0.58f;
+            float surfaceMask = saturate(floorArch + wallArch) * isPlanarArch * nearFade * litGate
+                              * saturate(gLocalStructure * 0.85f) * str;
 
             if (surfaceMask > 0.01f) {
                float3 wp = unproject_world_pos(fullUv, centerZ, fullVp);
-               float4 gMed  = vnoise3_grad(wp * 9.0f);
-               float4 gFine = vnoise3_grad(wp * 28.0f);
-               float4 gMac  = vnoise3_grad(wp * 0.75f);
-               float4 gMicro = isExtreme ? vnoise3_grad(wp * 64.0f) : float4(0.5f, 0.0f, 0.0f, 0.0f);
-               float grainVal = (gMed.x * 0.38f + gFine.x * 0.44f + gMicro.x * 0.18f) - 0.5f;
-               // Subtle micro-pitted mineral shading (modulated by world light direction)
-               float3 grainN = normalize(fullN + float3(gFine.y + gMed.y * 0.5f + gMicro.y * 0.45f,
-                                                        gFine.z + gMed.z * 0.5f + gMicro.z * 0.45f, 0.0f)
-                                         * ((isExtreme ? 0.38f : 0.28f) * surfaceMask));
+               float4 gMac   = vnoise3_grad(wp * 0.65f);
+               float4 gMed   = vnoise3_grad(wp * 5.8f);
+               float4 gFine  = vnoise3_grad(wp * 22.0f);
+               float4 gMicro = vnoise3_grad(wp * 56.0f);
+               float grainVal = (gMed.x * 0.34f + gFine.x * 0.42f + gMicro.x * 0.24f) - 0.5f;
+               float pores = smoothstep(0.32f, 0.14f, gFine.x * 0.6f + gMicro.x * 0.4f);
+               // True orthonormal tangent basis (T, B) on `fullN` so floor & wall concrete pebbles
+               // perturb strictly in the surface tangent plane (works identically on floors & walls!)
+               float3 upRef = (abs(fullN.y) < 0.88f) ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f);
+               float3 surfT = normalize(cross(upRef, fullN));
+               float3 surfB = cross(fullN, surfT);
+               float bumpAmp = (isExtreme ? 0.54f : 0.42f) * lerp(0.72f, 1.15f, floorM) * surfaceMask;
+               float gxM = gFine.y + gMed.y * 0.55f + gMicro.y * 0.50f;
+               float gyM = gFine.z + gMed.z * 0.55f + gMicro.z * 0.50f;
+               float3 grainN = normalize(fullN + (surfT * gxM + surfB * gyM) * bumpAmp);
                float grainLit = saturate(dot(grainN, Lkey)) - saturate(dot(fullN, Lkey));
-               float albedoVar = 1.0f + (grainVal * (isExtreme ? 0.19f : 0.14f)
-                                       + (gMac.x - 0.5f) * (isExtreme ? 0.12f : 0.08f)
-                                       + grainLit * (isExtreme ? 0.38f : 0.28f)) * surfaceMask;
+               // Keep macro weathering subtle on vertical walls so indoor walls stay clean (no blotches!)
+               float macroWeight = lerp(0.04f, isExtreme ? 0.14f : 0.10f, floorM);
+               float albedoVar = 1.0f + (grainVal * (isExtreme ? 0.24f : 0.18f)
+                                       + (gMac.x - 0.5f) * macroWeight
+                                       - pores * (isExtreme ? 0.12f : 0.09f)
+                                       + grainLit * (isExtreme ? 0.48f : 0.36f)) * surfaceMask;
                microMod = float3(albedoVar, albedoVar, albedoVar);
 
-               // Crisp directional mineral micro-glint (catches sunlight on concrete sidewalk grain like Vanu!)
+               // Crisp directional mineral micro-glint (sunlight catching concrete grit like Vanu!)
                float3 Vfull = normalize(-fullVp);
                float3 Hfull = normalize(Lkey + Vfull);
-               float glint = pow(saturate(dot(grainN, Hfull)), isExtreme ? 22.0f : 28.0f)
-                           * smoothstep(0.54f, 0.90f, isExtreme ? max(gFine.x, gMicro.x) : gFine.x);
-               microSparkle = keyCol * (glint * floorM * surfaceMask * shadow * (isExtreme ? 0.62f : 0.42f));
+               float glint = pow(saturate(dot(grainN, Hfull)), isExtreme ? 20.0f : 26.0f)
+                           * smoothstep(0.52f, 0.88f, max(gFine.x, gMicro.x));
+               microSparkle = keyCol * (glint * (0.24f + 0.76f * floorM) * surfaceMask * shadow * (isExtreme ? 0.70f : 0.48f));
             }
          }
       }
 
-      // --- Extreme Mode: Full-Res 1080p Depth-Aware Screen-Space Diffusion SSS ---
-      // Gives skin, pastel hair, and plush outfits that silky luminous Vanu/Cycles softness!
+      // --- Full-Res 1080p Depth-Aware Character Diffusion SSS (Active on ALL Presets!) ---
+      // Gives curved character skin, pastel hair, and plush outfits silky Cycles/Vanu softness
+      // while leaving architectural concrete and dark leather 100% sharp!
       float3 sssDiffuseHdr = hdr;
-      if (isExtreme && hasDepth) {
+      if (hasDepth && isPlanarArch < 0.85f) {
          float cMx = max(nativeLin.r, max(nativeLin.g, nativeLin.b));
          float cMn = min(nativeLin.r, min(nativeLin.g, nativeLin.b));
          float satS = (cMx > 1e-4f) ? ((cMx - cMn) / cMx) : 0.0f;
          float lS = luma709(nativeLin);
          float warmS = saturate((nativeLin.r * 0.72f + nativeLin.g * 0.28f) - nativeLin.b * 0.85f);
-         float pastelS = smoothstep(0.24f, 0.68f, lS) * (1.0f - satS * 0.55f);
-         float sssW = saturate(max(warmS * 1.15f, pastelS * 0.90f)) * str;
+         float pastelS = smoothstep(0.24f, 0.70f, lS) * (1.0f - satS * 0.55f);
+         float sssW = saturate(max(warmS * 1.15f, pastelS * 0.90f)) * (1.0f - isPlanarArch) * str;
          if (sssW > 0.05f) {
             static const int2 kSssTap[4] = { int2(2, 1), int2(-2, -1), int2(-1, 2), int2(1, -2) };
             float3 sssAcc = nativeLin * 2.0f;
@@ -1304,48 +1479,65 @@ void PrismNeuralComposite(uint3 dtid : SV_DispatchThreadID)
                sssNorm += dw;
             }
             float3 softSssLin = sssAcc / max(sssNorm, 1e-4f);
-            // Warm-tinted subsurface scatter profile blends smoothly on organic/pastel surfaces only
-            float3 scatterCol = lerp(nativeLin, softSssLin * float3(1.03f, 1.00f, 0.98f), sssW * 0.42f);
+            float sssBlend = sssW * (isExtreme ? 0.46f : 0.34f);
+            float3 scatterCol = lerp(nativeLin, softSssLin * float3(1.035f, 1.00f, 0.975f), sssBlend);
             sssDiffuseHdr = encode_hdr_reversible(scatterCol, gHdrK);
          }
       }
 
-      // 1. True Albedo-Separated Physical Relighting + Creamy Soft Contact Shadows & Sky-Matched Shadow Fill
-      float3 shadowFloor = lerp(float3(0.84f, 0.88f, 0.98f), normalize(skyTint + 0.35f) * 1.15f, 0.50f);
-      float3 shadowLift = lerp(skyTint * 0.055f, float3(0.0f, 0.0f, 0.0f), shadow) * str;
+      // 1. TRUE PHYSICAL GLOBAL-ILLUMINATION RE-LIGHTING (Single-pass AO — zero double-darkening!)
+      // physIrr already carries Direct Sun + Sky-Dome + Macro/Micro SSGI; apply only gentle
+      // contact-crevice grounding on top so the scene stays bright, airy & luminous everywhere!
       float3 baseAlbedo = sssDiffuseHdr * microMod;
-      relit = baseAlbedo * shadow * lerp(shadowFloor, float3(1.0f, 1.0f, 1.0f), shadow) + shadowLift;
+      float3 physIrr = max(sanitize_rgb(bounceAo.rgb), float3(0.62f, 0.62f, 0.64f));
+      float irrBlend = isSubPass ? saturate(0.32f * str) : saturate(0.70f * str * min(pbrBoost, 1.25f));
+      float contactGround = lerp(0.64f, 1.0f, shadow);
+      float3 shadowTint = lerp(normalize(skyTint + 0.42f) * 1.08f, float3(1.0f, 1.0f, 1.0f), shadow);
+      float3 reLitPhys = baseAlbedo * lerp(float3(1.0f, 1.0f, 1.0f), physIrr, irrBlend) * contactGround * shadowTint;
+      // Soft sky-bounce lift in deepest shadows keeps dark outfits & hair crisp and legible
+      float3 shadowFill = baseAlbedo * (skyTint * 0.55f + float3(0.28f, 0.28f, 0.30f)) * ((1.0f - shadow) * 0.24f * str);
+      relit = reLitPhys + shadowFill;
 
-      // 2. Lush 3-Band Sky-Dome Irradiance & Multi-Bounce SSGI
-      float3 albedoLift = lerp(float3(0.32f, 0.32f, 0.32f), baseAlbedo, 0.68f);
-      relit += sanitize_rgb(bounceAo.rgb) * albedoLift * (0.58f * str);
-
-      // 3. Satin GGX Specular + Contact Reflections + 3D Edge Bevel + Cloth/Hair Rim + Volumetric God-Rays + Concrete Glint
+      // 2. Satin GGX Specular + Contact Reflections + 3D Convex Bevels + Layered Hair + Volumetric Shafts + Glint
       relit += sanitize_rgb(specData.rgb) * (styleSpec * str) + microSparkle;
 
-      // 4. Gentle anti-haloed clarity (strictly controlled by Edge crispness slider, zero oversharpening!)
-      relit = max(relit + microDetail * (0.03f * gLocalStructure * str + 0.36f * gSharpness), 0.0f);
+      // 3. Strictly halo-free micro-clarity (real detail comes from 3D micro-normals, NEVER white ringing!)
+      float crispClamp = 1.0f - smoothstep(0.05f, 0.22f, localContrast);
+      relit = max(relit + microDetail * (crispClamp * (0.02f * gLocalStructure * str + 0.18f * gSharpness)), 0.0f);
 
-      // 5. Creamy filmic tone sculpting (velvety shadows + airy luminous midtones)
-      float rL = max(luma709(relit), 1e-4f);
-      float toneGamma = lerp(1.0f, (gStyle == 2u) ? 1.055f : 1.025f, saturate(gLocalTone * 0.50f) * str);
-      float sculptedL = pow(rL, toneGamma);
-      relit *= clamp(sculptedL / rL, 0.52f, gMaxRatio);
+      // 4. Airy filmic tone sculpting (keeps midtones luminous — never crushes bright or dim scenes!)
+      if (isFinalPass) {
+         float rL = max(luma709(relit), 1e-4f);
+         float toneGamma = lerp(1.0f, (gStyle == 2u) ? 1.015f : 0.965f, saturate(gLocalTone * 0.42f) * str);
+         float sculptedL = pow(rL, toneGamma);
+         relit *= clamp(sculptedL / rL, 0.68f, gMaxRatio);
 
-      // 6. Height- & Distance-Aware Atmospheric Aerial-Perspective Haze (3D cinematic depth separation!)
-      float viewDist = depth_to_view_dist(centerZ);
-      float aerial = saturate((1.0f - exp(-max(viewDist - 10.0f, 0.0f) * 0.0062f)) * 0.28f * str);
-      float3 aerialCol = encode_hdr_reversible(lerp(skyTint, keyCol * 0.85f + float3(0.15f, 0.15f, 0.15f), 0.22f), gHdrK);
-      relit = lerp(relit, aerialCol, aerial);
-   } else {
-      // Sky also receives soft volumetric god-ray scattering
+         // 5. Distance-Aware Atmospheric Aerial-Perspective Haze (3D depth separation!)
+         float viewDist = depth_to_view_dist(centerZ);
+         float aerial = saturate((1.0f - exp(-max(viewDist - 12.0f, 0.0f) * 0.0058f)) * 0.24f * str);
+         float3 aerialCol = encode_hdr_reversible(lerp(skyTint, keyCol * 0.85f + float3(0.15f, 0.15f, 0.15f), 0.22f), gHdrK);
+         relit = lerp(relit, aerialCol, aerial);
+      }
+   } else if (isFinalPass) {
+      // Sky Detail Preservation: gentle shoulder rolloff before bloom keeps cloud gradients & horizon
+      // richness instead of clipping bright skies to flat #FFFFFF!
+      float skyL = luma709(relit);
+      if (skyL > 0.82f) {
+         float compressed = 0.82f + (skyL - 0.82f) / (1.0f + (skyL - 0.82f) * 0.55f);
+         relit *= (compressed / max(skyL, 1e-4f));
+      }
       relit += sanitize_rgb(specData.rgb) * (0.65f * str);
    }
 
    // 7. Silky wide-radius volumetric Mie bloom + luminous hair/silhouette light-wrap
-   float bloomAmt = styleBloom * str * (0.62f + 0.38f * saturate(gLocalTone * 0.65f));
-   float lightWrap = isSky ? 1.0f : (1.0f + saturate(specData.a) * 0.52f);
-   relit += bloom * (bloomAmt * lightWrap);
+   // Apply full bloom ONLY on the final pass (prevents 3x stacked neon white blowout on shirts/bandanas!)
+   if (isFinalPass) {
+      float bloomAmt = styleBloom * str * (0.62f + 0.38f * saturate(gLocalTone * 0.65f));
+      float lightWrap = isSky ? 1.0f : (1.0f + saturate(specData.a) * 0.46f);
+      // Softly protect already-bright matte surfaces from neon bloom blowout
+      float bloomGuard = isSky ? 1.0f : (1.0f - smoothstep(0.65f, 0.96f, luma709(nativeLin)) * 0.48f);
+      relit += bloom * (bloomAmt * lightWrap * bloomGuard);
+   }
 
    // Guard extreme highlight explosions via gMaxRatio
    float natL = max(luma709(hdr), 0.02f);
@@ -1355,13 +1547,16 @@ void PrismNeuralComposite(uint3 dtid : SV_DispatchThreadID)
       relit *= (maxAllowedL / finL);
    }
 
-   // Natural airy colour balance
-   float cL = luma709(relit);
-   float satBoost = lerp(1.0f, gColourStrength * ((gStyle == 2u) ? 1.06f : 1.01f), str);
-   relit = max(lerp(float3(cL, cL, cL), relit, satBoost), 0.0f);
+   // Natural airy colour balance (apply full saturation & AgX tonemap once on final pass!)
+   if (isFinalPass) {
+      float cL = luma709(relit);
+      float satBoost = lerp(1.0f, gColourStrength * ((gStyle == 2u) ? 1.06f : 1.01f), str);
+      relit = max(lerp(float3(cL, cL, cL), relit, satBoost), 0.0f);
+   }
    relit = lerp(hdr, relit, saturate(gTransferStrength));
 
-   // AgX creamy cinematic highlight rolloff (silky luminous skies & skin, zero harsh clipping!)
-   float3 outLin = agx_filmic_rolloff(relit, gHdrK, (gStyle == 2u) ? 0.90f : ((gStyle == 1u) ? 0.50f : 0.70f));
+   // AgX creamy cinematic highlight rolloff on final pass; clean linear HDR decode on intermediate passes
+   float rolloff = isFinalPass ? ((gStyle == 2u) ? 0.90f : ((gStyle == 1u) ? 0.55f : 0.72f)) : 0.25f;
+   float3 outLin = agx_filmic_rolloff(relit, gHdrK, rolloff);
    gOut0[dtid.xy] = float4(linear_to_srgb(outLin), 1.0f);
 }

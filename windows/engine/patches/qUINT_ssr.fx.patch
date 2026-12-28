@@ -545,7 +545,7 @@
 @@ -336 +872 @@
 -	float SSR_FRESNEL_K = 0.04; //matches most surfaces
 +	float SSR_FRESNEL_K = SSR_FRESNEL_FLOOR;
-@@ -341,2 +877,61 @@
+@@ -341,2 +877,71 @@
 -	reflection.a   = trace.hit * schlick * fade;
 -	reflection.rgb = tex2D(sSSR_ColorTex, trace.uv).rgb * reflection.a;
 +	// Both factors of the angle fade reach zero as a floor is seen from nearer to straight on, so a
@@ -561,7 +561,13 @@
 +	float floor_weight = smoothstep(0.7, 0.92, faces_up) * (scene.depth < 0.95);
 +	float ray_moves_away = saturate(true_ray.z * 4.0);
 +
-+	fade = max(fade, SSR_STEEP_REFLECT * floor_weight * ray_moves_away);
++	// Keep steep-angle floor reflections alive even when the camera tilts high looking down:
++	// maintain a consistent floor Fresnel floor and prevent double-premultiply darkening in PS_FilterV
++	// (which blends lerp(backbuffer, reflection.rgb, alpha * fade) — expecting un-premultiplied rgb).
++	float steep_floor = SSR_STEEP_REFLECT * floor_weight;
++	float floor_schlick = lerp(schlick, max(schlick, lerp(SSR_FRESNEL_FLOOR, 0.82, 0.45) * SSR_REFLECTION_INTENSITY), steep_floor);
++	float steep_ray_keep = lerp(ray_moves_away, 1.0, 0.65 * steep_floor);
++	fade = max(fade, steep_floor * steep_ray_keep);
 +
 +	// When Hardware DXR has priority, attenuate the screen-space march proportionally so qUINT's
 +	// approximate-depth SSR hit cannot appear as a shifted second copy beside the DXR reflection.
@@ -572,11 +578,13 @@
 +	float ray_elevation = dot(true_ray, floor_up_ssr);
 +	float4 sky_seen = sky_state_at(sky_bin_position(ray_elevation));
 +	float march_confidence = saturate(trace.hit * smoothstep(0.0, 0.04, fade)) * ssr_keep;
-+	float sky_probe = SSR_SKY_PROBE * (1.0 - march_confidence) * saturate(ray_elevation * 5.0) * schlick * saturate(sky_seen.w) * floor_weight;
-+	float traced = trace.hit * schlick * fade * ssr_keep;
++	float sky_probe = SSR_SKY_PROBE * (1.0 - march_confidence) * saturate(ray_elevation * 5.0) * floor_schlick * saturate(sky_seen.w) * floor_weight;
++	float traced = trace.hit * floor_schlick * fade * ssr_keep;
 +
-+	reflection.a   = saturate(traced + sky_probe);
-+	reflection.rgb = tex2D(sSSR_ColorTex, trace.uv).rgb * traced + sky_seen.rgb * sky_probe;
++	float base_a = saturate(traced + sky_probe);
++	float3 base_rgb = (base_a > 1e-4) ? ((tex2D(sSSR_ColorTex, trace.uv).rgb * traced + sky_seen.rgb * sky_probe) / base_a) : float3(0.0, 0.0, 0.0);
++	reflection.a   = base_a;
++	reflection.rgb = base_rgb * lerp(base_a, 1.0, 0.65 * floor_weight);
 +
 +	// Where the screen-space march genuinely missed (or everywhere when SSR_RAY_PRIORITY is raised),
 +	// blend the runtime's ray traced reflection at matching falloff so hand-offs never cut off.
@@ -602,14 +610,16 @@
 +
 +	if(ray_weight > 0.001)
 +	{
-+		float ray_fade = max(fade, SSR_STEEP_REFLECT * floor_weight * ray_moves_away);
-+		float ray_strength = schlick * lerp(max(ray_fade, 0.28 * floor_weight), 1.0, SSR_RAY_PRIORITY);
++		float ray_fade = max(fade, steep_floor * steep_ray_keep);
++		float ray_strength = floor_schlick * lerp(max(ray_fade, 0.32 * floor_weight), 1.0, SSR_RAY_PRIORITY);
 +		float3 ray_colour = ray_traced.rgb / max(ray_traced.a, 1e-3);
-+		float4 ray_fill = float4(ray_colour * ray_strength, ray_strength);
++		// Avoid alpha^2 collapse on steep downward angles while keeping low-angle balance natural
++		float rgb_scale = lerp(ray_strength, 0.78, floor_weight);
++		float4 ray_fill = float4(ray_colour * rgb_scale, ray_strength);
 +
 +		reflection = lerp(reflection, ray_fill, ray_weight);
 +	}
-@@ -425,0 +1021,26 @@
+@@ -425,0 +1031,26 @@
 +		PixelShader  = PS_UpSamples;
 +		RenderTarget = SSR_UpSamplesTex;
 +	}
@@ -636,7 +646,7 @@
 +	pass
 +	{
 +		VertexShader = VS_SSR;
-@@ -427,0 +1049,14 @@
+@@ -427,0 +1059,14 @@
 +	}
 +	pass
 +	{

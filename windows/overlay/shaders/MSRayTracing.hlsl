@@ -512,7 +512,9 @@ void ComputeSkyProbeRing(uint3 gtid : SV_GroupThreadID)
         float ceilRatioGlobal = ceilGlobalW / max(ceilGlobalW + skyGlobalW, 1e-4);
         float ceilRatioFwd = (ceilFwdW > 0.45) ? (ceilFwdW / max(ceilFwdW + skyFwdW, 1e-4)) : 0.0;
         float ceilRatio = max(ceilRatioGlobal, ceilRatioFwd);
-        float indoorFactor = (ceilGlobalW > 0.25) ? smoothstep(0.45, 0.78, ceilRatio) : 0.0;
+        // Require stronger ceiling dominance so looking down past trees/arches outdoors
+        // never falsely triggers indoor mode and blanks out the sky reflection probe.
+        float indoorFactor = (ceilGlobalW > 0.35) ? smoothstep(0.55, 0.85, ceilRatio) : 0.0;
         SkyRingBufUav[48] = float4(indoorFactor, totalAnySky, totalAnyCeil, 0.0);
     }
 }
@@ -587,7 +589,7 @@ void CompleteSkyProbe(uint3 id : SV_DispatchThreadID)
     float2 az = (azLen > 1e-4) ? (horiz / azLen) : float2(0.0, -1.0);
     float2 azPerp = float2(-az.y, az.x);
     float targetE = max(dir.y, 0.02);
-    float poleBlend = smoothstep(0.70, 0.96, dir.y);
+    float poleBlend = smoothstep(0.78, 0.98, dir.y);
     float desiredE = min(targetE, 0.50);
 
     static const float2 kRingAz[12] = {
@@ -745,7 +747,7 @@ void CompleteSkyProbe(uint3 id : SV_DispatchThreadID)
     if (dir.y > refE)
     {
         float above = saturate((dir.y - refE) / max(1.0 - refE, 0.25));
-        extrapCol *= lerp(float3(1.0, 1.0, 1.0), float3(0.76, 0.78, 0.88), above * 0.60);
+        extrapCol *= lerp(float3(1.0, 1.0, 1.0), float3(0.88, 0.90, 0.96), above * 0.35);
     }
     else if (dir.y < 0.0)
     {

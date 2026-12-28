@@ -108,6 +108,7 @@ private:
    Microsoft::WRL::ComPtr<ID3D12PipelineState> psoEncode_;
    Microsoft::WRL::ComPtr<ID3D12PipelineState> psoCompose_;
    Microsoft::WRL::ComPtr<ID3D12PipelineState> psoEstimateLight_;
+   Microsoft::WRL::ComPtr<ID3D12PipelineState> psoBuildPyramid_;
    Microsoft::WRL::ComPtr<ID3D12PipelineState> psoLightField_;
    Microsoft::WRL::ComPtr<ID3D12PipelineState> psoTemporal_;
    Microsoft::WRL::ComPtr<ID3D12PipelineState> psoBloomDown_;
@@ -116,10 +117,10 @@ private:
    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> descHeap_;
    UINT descSize_ = 0;
 
-   // Up to 10 sequential passes per frame (12 x 256-byte CB slots per pass so all
+   // Up to 10 sequential passes per frame (16 x 256-byte CB slots per pass so all
    // dispatches across all passes in one command list have independent CBs).
    static constexpr UINT kMaxNeuralPasses = 10;
-   static constexpr UINT kCbSlotsPerFrame = 12 * kMaxNeuralPasses;
+   static constexpr UINT kCbSlotsPerFrame = 16 * kMaxNeuralPasses;
    Microsoft::WRL::ComPtr<ID3D12Resource> cbUpload_[kUploadFrames];
    std::uint8_t *cbMapped_[kUploadFrames]{};
    UINT frameSlot_ = 0;
