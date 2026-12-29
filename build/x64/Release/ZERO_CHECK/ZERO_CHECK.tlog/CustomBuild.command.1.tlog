@@ -1,0 +1,10 @@
+^C:\USERS\BIGAN\DOWNLOADS\MOENY\WINDOWSPORTR\PRISMSRC\BUILD\CMAKEFILES\D99F2734D645C5113F0037DF47DF85AF\GENERATE.STAMP.RULE
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" -SC:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/windows -BC:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/build --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file C:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/build/PrismShadeWindowsFoundation.sln
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

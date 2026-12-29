@@ -1,0 +1,8 @@
+{
+	"InstallScripts" : 
+	[
+		"C:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/build/cmake_install.cmake",
+		"C:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/build/engine/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

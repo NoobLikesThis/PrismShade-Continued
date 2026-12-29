@@ -1,0 +1,11 @@
+C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\loaders\MSWindowsInjector.cpp;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade-injector.dir\Release\MSWindowsInjector.obj
+C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\loaders\MSManualMap.cpp;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade-injector.dir\Release\MSManualMap.obj
+C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\loaders\MSTpDispatch.cpp;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade-injector.dir\Release\MSTpDispatch.obj
+C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\loaders\MSLoaderInject.cpp;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade-injector.dir\Release\MSLoaderInject.obj
+C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\loaders\MSNtSyscall.cpp;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade-injector.dir\Release\MSNtSyscall.obj
+C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\loaders\MSDebugHold.cpp;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade-injector.dir\Release\MSDebugHold.obj
+C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\external\MSExternalReader.cpp;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade-injector.dir\Release\MSExternalReader.obj
+C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\external\MSDepthRaster.cpp;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade-injector.dir\Release\MSDepthRaster.obj
+C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\external\MSExternalDepth.cpp;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade-injector.dir\Release\MSExternalDepth.obj
+C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\external\MSExternalScene.cpp;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade-injector.dir\Release\MSExternalScene.obj
+C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\proxy\MSProxyDepth.cpp;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade-injector.dir\Release\MSProxyDepth.obj

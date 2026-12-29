@@ -1,0 +1,313 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <PreferredToolArchitecture>x64</PreferredToolArchitecture>
+  </PropertyGroup>
+  <PropertyGroup>
+    <ResolveNugetPackages>false</ResolveNugetPackages>
+  </PropertyGroup>
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="MinSizeRel|x64">
+      <Configuration>MinSizeRel</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="RelWithDebInfo|x64">
+      <Configuration>RelWithDebInfo</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{E7B34739-2F84-32D6-9F1C-425F357BBF31}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <WindowsTargetPlatformVersion>10.0.28000.0</WindowsTargetPlatformVersion>
+    <Platform>x64</Platform>
+    <ProjectName>ALL_BUILD</ProjectName>
+    <VCProjectUpgraderObjectName>NoUpgrade</VCProjectUpgraderObjectName>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>Utility</ConfigurationType>
+    <CharacterSet>MultiByte</CharacterSet>
+    <PlatformToolset>v143</PlatformToolset>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>Utility</ConfigurationType>
+    <CharacterSet>MultiByte</CharacterSet>
+    <PlatformToolset>v143</PlatformToolset>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='MinSizeRel|x64'" Label="Configuration">
+    <ConfigurationType>Utility</ConfigurationType>
+    <CharacterSet>MultiByte</CharacterSet>
+    <PlatformToolset>v143</PlatformToolset>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='RelWithDebInfo|x64'" Label="Configuration">
+    <ConfigurationType>Utility</ConfigurationType>
+    <CharacterSet>MultiByte</CharacterSet>
+    <PlatformToolset>v143</PlatformToolset>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings">
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <PropertyGroup>
+    <_ProjectFileVersion>10.0.20506.1</_ProjectFileVersion>
+    <IntDir Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">$(Platform)\$(Configuration)\$(ProjectName)\</IntDir>
+    <IntDir Condition="'$(Configuration)|$(Platform)'=='Release|x64'">$(Platform)\$(Configuration)\$(ProjectName)\</IntDir>
+    <IntDir Condition="'$(Configuration)|$(Platform)'=='MinSizeRel|x64'">$(Platform)\$(Configuration)\$(ProjectName)\</IntDir>
+    <IntDir Condition="'$(Configuration)|$(Platform)'=='RelWithDebInfo|x64'">$(Platform)\$(Configuration)\$(ProjectName)\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <Midl>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <OutputDirectory>$(ProjectDir)/$(IntDir)</OutputDirectory>
+      <HeaderFileName>%(Filename).h</HeaderFileName>
+      <TypeLibraryName>%(Filename).tlb</TypeLibraryName>
+      <InterfaceIdentifierFileName>%(Filename)_i.c</InterfaceIdentifierFileName>
+      <ProxyFileName>%(Filename)_p.c</ProxyFileName>
+    </Midl>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <Midl>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <OutputDirectory>$(ProjectDir)/$(IntDir)</OutputDirectory>
+      <HeaderFileName>%(Filename).h</HeaderFileName>
+      <TypeLibraryName>%(Filename).tlb</TypeLibraryName>
+      <InterfaceIdentifierFileName>%(Filename)_i.c</InterfaceIdentifierFileName>
+      <ProxyFileName>%(Filename)_p.c</ProxyFileName>
+    </Midl>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='MinSizeRel|x64'">
+    <Midl>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <OutputDirectory>$(ProjectDir)/$(IntDir)</OutputDirectory>
+      <HeaderFileName>%(Filename).h</HeaderFileName>
+      <TypeLibraryName>%(Filename).tlb</TypeLibraryName>
+      <InterfaceIdentifierFileName>%(Filename)_i.c</InterfaceIdentifierFileName>
+      <ProxyFileName>%(Filename)_p.c</ProxyFileName>
+    </Midl>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='RelWithDebInfo|x64'">
+    <Midl>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <OutputDirectory>$(ProjectDir)/$(IntDir)</OutputDirectory>
+      <HeaderFileName>%(Filename).h</HeaderFileName>
+      <TypeLibraryName>%(Filename).tlb</TypeLibraryName>
+      <InterfaceIdentifierFileName>%(Filename)_i.c</InterfaceIdentifierFileName>
+      <ProxyFileName>%(Filename)_p.c</ProxyFileName>
+    </Midl>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <CustomBuild Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\CMakeLists.txt">
+      <UseUtf8Encoding>Always</UseUtf8Encoding>
+      <Message Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Building Custom Rule C:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/windows/CMakeLists.txt</Message>
+      <Command Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">setlocal
+"C:\Program Files\CMake\bin\cmake.exe" -SC:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/windows -BC:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/build --check-stamp-file C:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/build/CMakeFiles/generate.stamp
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal &amp; call :cmErrorLevel %errorlevel% &amp; goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd</Command>
+      <AdditionalInputs Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeCInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeCXXInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeCommonLanguageInclude.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeGenericSystem.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeInitializeConfigs.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeLanguageInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeRCInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeSystemSpecificInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeSystemSpecificInitialize.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CTest.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CTestUseLaunchers.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Compiler\CMakeCommonCompilerMacros.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Compiler\MSVC-C.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Compiler\MSVC-CXX.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Compiler\MSVC.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Internal\CMakeCLinkerInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Internal\CMakeCXXLinkerInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Internal\CMakeCommonLinkerInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Linker\MSVC-C.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Linker\MSVC-CXX.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Linker\MSVC.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Linker\Windows-MSVC-C.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Linker\Windows-MSVC-CXX.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Linker\Windows-MSVC.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows-Initialize.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows-MSVC-C.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows-MSVC-CXX.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows-MSVC.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\WindowsPaths.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\4.4.2\CMakeCCompiler.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\4.4.2\CMakeCXXCompiler.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\4.4.2\CMakeRCCompiler.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\4.4.2\CMakeSystem.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\addon\MSAddonVersion.rc.in;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\controller\MSControllerIcon.rc.in;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\platform\MSWindowsHost.h.in;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\test-depth.ps1;%(AdditionalInputs)</AdditionalInputs>
+      <Outputs Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\generate.stamp</Outputs>
+      <LinkObjects Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">false</LinkObjects>
+      <Message Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Building Custom Rule C:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/windows/CMakeLists.txt</Message>
+      <Command Condition="'$(Configuration)|$(Platform)'=='Release|x64'">setlocal
+"C:\Program Files\CMake\bin\cmake.exe" -SC:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/windows -BC:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/build --check-stamp-file C:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/build/CMakeFiles/generate.stamp
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal &amp; call :cmErrorLevel %errorlevel% &amp; goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd</Command>
+      <AdditionalInputs Condition="'$(Configuration)|$(Platform)'=='Release|x64'">C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeCInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeCXXInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeCommonLanguageInclude.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeGenericSystem.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeInitializeConfigs.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeLanguageInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeRCInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeSystemSpecificInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeSystemSpecificInitialize.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CTest.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CTestUseLaunchers.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Compiler\CMakeCommonCompilerMacros.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Compiler\MSVC-C.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Compiler\MSVC-CXX.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Compiler\MSVC.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Internal\CMakeCLinkerInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Internal\CMakeCXXLinkerInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Internal\CMakeCommonLinkerInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Linker\MSVC-C.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Linker\MSVC-CXX.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Linker\MSVC.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Linker\Windows-MSVC-C.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Linker\Windows-MSVC-CXX.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Linker\Windows-MSVC.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows-Initialize.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows-MSVC-C.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows-MSVC-CXX.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows-MSVC.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\WindowsPaths.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\4.4.2\CMakeCCompiler.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\4.4.2\CMakeCXXCompiler.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\4.4.2\CMakeRCCompiler.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\4.4.2\CMakeSystem.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\addon\MSAddonVersion.rc.in;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\controller\MSControllerIcon.rc.in;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\platform\MSWindowsHost.h.in;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\test-depth.ps1;%(AdditionalInputs)</AdditionalInputs>
+      <Outputs Condition="'$(Configuration)|$(Platform)'=='Release|x64'">C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\generate.stamp</Outputs>
+      <LinkObjects Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</LinkObjects>
+      <Message Condition="'$(Configuration)|$(Platform)'=='MinSizeRel|x64'">Building Custom Rule C:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/windows/CMakeLists.txt</Message>
+      <Command Condition="'$(Configuration)|$(Platform)'=='MinSizeRel|x64'">setlocal
+"C:\Program Files\CMake\bin\cmake.exe" -SC:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/windows -BC:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/build --check-stamp-file C:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/build/CMakeFiles/generate.stamp
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal &amp; call :cmErrorLevel %errorlevel% &amp; goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd</Command>
+      <AdditionalInputs Condition="'$(Configuration)|$(Platform)'=='MinSizeRel|x64'">C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeCInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeCXXInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeCommonLanguageInclude.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeGenericSystem.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeInitializeConfigs.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeLanguageInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeRCInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeSystemSpecificInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeSystemSpecificInitialize.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CTest.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CTestUseLaunchers.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Compiler\CMakeCommonCompilerMacros.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Compiler\MSVC-C.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Compiler\MSVC-CXX.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Compiler\MSVC.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Internal\CMakeCLinkerInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Internal\CMakeCXXLinkerInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Internal\CMakeCommonLinkerInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Linker\MSVC-C.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Linker\MSVC-CXX.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Linker\MSVC.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Linker\Windows-MSVC-C.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Linker\Windows-MSVC-CXX.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Linker\Windows-MSVC.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows-Initialize.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows-MSVC-C.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows-MSVC-CXX.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows-MSVC.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\WindowsPaths.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\4.4.2\CMakeCCompiler.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\4.4.2\CMakeCXXCompiler.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\4.4.2\CMakeRCCompiler.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\4.4.2\CMakeSystem.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\addon\MSAddonVersion.rc.in;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\controller\MSControllerIcon.rc.in;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\platform\MSWindowsHost.h.in;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\test-depth.ps1;%(AdditionalInputs)</AdditionalInputs>
+      <Outputs Condition="'$(Configuration)|$(Platform)'=='MinSizeRel|x64'">C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\generate.stamp</Outputs>
+      <LinkObjects Condition="'$(Configuration)|$(Platform)'=='MinSizeRel|x64'">false</LinkObjects>
+      <Message Condition="'$(Configuration)|$(Platform)'=='RelWithDebInfo|x64'">Building Custom Rule C:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/windows/CMakeLists.txt</Message>
+      <Command Condition="'$(Configuration)|$(Platform)'=='RelWithDebInfo|x64'">setlocal
+"C:\Program Files\CMake\bin\cmake.exe" -SC:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/windows -BC:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/build --check-stamp-file C:/Users/bigan/Downloads/moeny/windowsportr/prismsrc/build/CMakeFiles/generate.stamp
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal &amp; call :cmErrorLevel %errorlevel% &amp; goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd</Command>
+      <AdditionalInputs Condition="'$(Configuration)|$(Platform)'=='RelWithDebInfo|x64'">C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeCInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeCXXInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeCommonLanguageInclude.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeGenericSystem.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeInitializeConfigs.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeLanguageInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeRCInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeSystemSpecificInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CMakeSystemSpecificInitialize.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CTest.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\CTestUseLaunchers.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Compiler\CMakeCommonCompilerMacros.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Compiler\MSVC-C.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Compiler\MSVC-CXX.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Compiler\MSVC.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Internal\CMakeCLinkerInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Internal\CMakeCXXLinkerInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Internal\CMakeCommonLinkerInformation.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Linker\MSVC-C.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Linker\MSVC-CXX.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Linker\MSVC.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Linker\Windows-MSVC-C.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Linker\Windows-MSVC-CXX.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Linker\Windows-MSVC.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows-Initialize.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows-MSVC-C.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows-MSVC-CXX.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows-MSVC.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\Windows.cmake;C:\Program Files\CMake\share\cmake-4.4\Modules\Platform\WindowsPaths.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\4.4.2\CMakeCCompiler.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\4.4.2\CMakeCXXCompiler.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\4.4.2\CMakeRCCompiler.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\4.4.2\CMakeSystem.cmake;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\addon\MSAddonVersion.rc.in;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\controller\MSControllerIcon.rc.in;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\platform\MSWindowsHost.h.in;C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\windows\test-depth.ps1;%(AdditionalInputs)</AdditionalInputs>
+      <Outputs Condition="'$(Configuration)|$(Platform)'=='RelWithDebInfo|x64'">C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\CMakeFiles\generate.stamp</Outputs>
+      <LinkObjects Condition="'$(Configuration)|$(Platform)'=='RelWithDebInfo|x64'">false</LinkObjects>
+    </CustomBuild>
+  </ItemGroup>
+  <ItemGroup>
+  </ItemGroup>
+  <ItemGroup />
+  <ItemGroup>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\ZERO_CHECK.vcxproj">
+      <Project>{D64B84C7-B98C-39A5-A8F1-C8F43F182B65}</Project>
+      <Name>ZERO_CHECK</Name>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <CopyToOutputDirectory>Never</CopyToOutputDirectory>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\PrismShadeAddon.vcxproj">
+      <Project>{EA87EF12-610A-3BFF-AA6A-7844CF669A54}</Project>
+      <Name>PrismShadeAddon</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\PrismShadeDepthStub.vcxproj">
+      <Project>{6947673A-5213-3D3B-9A36-1F76C2B247D8}</Project>
+      <Name>PrismShadeDepthStub</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\PrismShadeDxgiProxy.vcxproj">
+      <Project>{4D964645-4EA6-3018-8E4A-4B841E1B8349}</Project>
+      <Name>PrismShadeDxgiProxy</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\PrismShadeLoaderControl.vcxproj">
+      <Project>{6732E5BB-1F4E-3B80-9B62-4051A37B0E00}</Project>
+      <Name>PrismShadeLoaderControl</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\PrismShadeLoaderReject.vcxproj">
+      <Project>{C0E27017-648D-3541-8A86-B323765C938F}</Project>
+      <Name>PrismShadeLoaderReject</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\PrismShadeProducer.vcxproj">
+      <Project>{E299F269-A867-3E17-AAAE-30F2E1DE805D}</Project>
+      <Name>PrismShadeProducer</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\PrismShadeRuntime.vcxproj">
+      <Project>{85655FDA-8706-33A2-9FC3-EB99FE739740}</Project>
+      <Name>PrismShadeRuntime</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\injector.vcxproj">
+      <Project>{E6E3D4BE-AF14-3A45-9D42-D14CC41C5B0C}</Project>
+      <Name>injector</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\overlay.vcxproj">
+      <Project>{B3B67272-692A-3D82-A893-CF0A0590B4A3}</Project>
+      <Name>overlay</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\engine\prismfx.vcxproj">
+      <Project>{EB3A22D8-0893-3C34-BAA4-D12E4ACC167D}</Project>
+      <Name>prismfx</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\engine\prismfx-compile.vcxproj">
+      <Project>{02C38E7D-E0D9-31F7-92EE-385CE86725E9}</Project>
+      <Name>prismfx-compile</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade-depth.vcxproj">
+      <Project>{C9AAED6E-4B4E-3F73-9464-10541EEEF1E3}</Project>
+      <Name>prismshade-depth</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade-depth-host.vcxproj">
+      <Project>{ED5E4CBF-6CF6-3CC0-9AF2-BEBF9845CD6E}</Project>
+      <Name>prismshade-depth-host</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade-injector.vcxproj">
+      <Project>{3B3C96D9-D699-3E3A-8805-C73B6F5DD344}</Project>
+      <Name>prismshade-injector</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade-injector-unelevated.vcxproj">
+      <Project>{A726590E-D9BF-3E59-8B4B-FE8D4EB9162E}</Project>
+      <Name>prismshade-injector-unelevated</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade-logcrypt-test.vcxproj">
+      <Project>{120FE345-6BBD-3AA3-B465-2564686AD0E2}</Project>
+      <Name>prismshade-logcrypt-test</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade-logview.vcxproj">
+      <Project>{51A79FC7-BD7E-3CA8-BA5F-B2636481C000}</Project>
+      <Name>prismshade-logview</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade-render.vcxproj">
+      <Project>{984D620E-25B1-30A4-867E-454B8769C64A}</Project>
+      <Name>prismshade-render</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade_control_pipe.vcxproj">
+      <Project>{C783A639-9983-38D7-99F5-D01E4D746325}</Project>
+      <Name>prismshade_control_pipe</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade_depth_target.vcxproj">
+      <Project>{C50910C1-A69B-32FB-9223-BDB2AE7AACC0}</Project>
+      <Name>prismshade_depth_target</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade_imgui.vcxproj">
+      <Project>{2F7D50B2-DDE0-309E-90AF-A076CD0686B8}</Project>
+      <Name>prismshade_imgui</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade_map_bench.vcxproj">
+      <Project>{7DEB8551-03EF-3A83-B1A2-17B0B4CB184C}</Project>
+      <Name>prismshade_map_bench</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade_menu_host_test.vcxproj">
+      <Project>{762D925A-0FE1-3EED-94FF-C73F9C910E27}</Project>
+      <Name>prismshade_menu_host_test</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade_menu_model.vcxproj">
+      <Project>{BDB075F1-A812-3D9A-9D73-CE6439FBDF58}</Project>
+      <Name>prismshade_menu_model</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade_minhook.vcxproj">
+      <Project>{929D9E0E-C4C7-314B-B49A-1B161EBD7DFC}</Project>
+      <Name>prismshade_minhook</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade_overlay_render.vcxproj">
+      <Project>{347B614B-2116-3D1B-9686-282F7A1048BA}</Project>
+      <Name>prismshade_overlay_render</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade_overlay_window.vcxproj">
+      <Project>{F21013A7-072A-3361-810E-B0AE3EB9F92C}</Project>
+      <Name>prismshade_overlay_window</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade_proxy_effects_test.vcxproj">
+      <Project>{1AEACF8F-D1A4-3B0B-AD0E-5C587E26E852}</Project>
+      <Name>prismshade_proxy_effects_test</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade_proxy_host_test.vcxproj">
+      <Project>{02646C83-E682-38EE-9235-E848A82C6CA0}</Project>
+      <Name>prismshade_proxy_host_test</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade_runtime_host_test.vcxproj">
+      <Project>{E5DF02A9-69FC-3B97-AC0A-30B7568B64C9}</Project>
+      <Name>prismshade_runtime_host_test</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade_stub_self_test.vcxproj">
+      <Project>{4C6A28A4-8422-335E-A9D2-3E57EA6A2BF2}</Project>
+      <Name>prismshade_stub_self_test</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade_windows_pipe.vcxproj">
+      <Project>{64DD56A8-B498-3693-867C-5B6B8856712B}</Project>
+      <Name>prismshade_windows_pipe</Name>
+    </ProjectReference>
+    <ProjectReference Include="C:\Users\bigan\Downloads\moeny\windowsportr\prismsrc\build\prismshade_windows_transport.vcxproj">
+      <Project>{DEEC0C93-684D-359D-8B68-EE9040A2CD6F}</Project>
+      <Name>prismshade_windows_transport</Name>
+    </ProjectReference>
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets">
+  </ImportGroup>
+</Project>
