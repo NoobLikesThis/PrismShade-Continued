@@ -548,15 +548,16 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
       if (!loaded && !seen.empty()) wrongModule = true;
    }
 
-   if (kMuteLoaderNotifications
-       && !restore_notifications(process, notificationHead, saved))
-      std::fprintf(stderr, "LOADER notifications-not-restored\n");
-   if (kMuteLoaderNotifications && hookedAt != 0 && !hookBytes.empty()) {
-      DWORD previous = 0;
-      if (protect_remote(process, hookedAt, hookBytes.size(), PAGE_EXECUTE_READWRITE, &previous)) {
-         write_remote(process, hookedAt, hookBytes.data(), hookBytes.size());
-         DWORD ignored = 0;
-         protect_remote(process, hookedAt, hookBytes.size(), previous, &ignored);
+   if constexpr (kMuteLoaderNotifications) {
+      if (!restore_notifications(process, notificationHead, saved))
+         std::fprintf(stderr, "LOADER notifications-not-restored\n");
+      if (hookedAt != 0 && !hookBytes.empty()) {
+         DWORD previous = 0;
+         if (protect_remote(process, hookedAt, hookBytes.size(), PAGE_EXECUTE_READWRITE, &previous)) {
+            write_remote(process, hookedAt, hookBytes.data(), hookBytes.size());
+            DWORD ignored = 0;
+            protect_remote(process, hookedAt, hookBytes.size(), previous, &ignored);
+         }
       }
    }
 
