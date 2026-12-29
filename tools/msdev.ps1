@@ -38,6 +38,12 @@ function Invoke-Python {
    Invoke-Checked -Executable $pythonExe -Arguments ($pythonArgs + $Arguments)
 }
 
+function Test-IsElevated {
+   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+   $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+   return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
 New-Item -ItemType Directory -Force -Path $output | Out-Null
 Start-Transcript -Path (Join-Path $output "verification.txt") -Force | Out-Null
 
@@ -61,7 +67,14 @@ try {
    Invoke-Checked -Executable "cmake" -Arguments @("--build", $output, "--config", "Release", "--parallel")
 
    if ($Action -ne "build") {
-      Invoke-Checked -Executable "ctest" -Arguments @("--test-dir", $output, "-C", "Release", "--output-on-failure")
+      $ctest = @("--test-dir", $output, "-C", "Release", "--output-on-failure")
+      if (-not (Test-IsElevated)) {
+         # These control entries launch the elevated injector/controller and return
+         # Win32 error 740 (ERROR_ELEVATION_REQUIRED) from a normal shell.
+         $ctest += @("-E", "^prismshade_windows_(gpu|automatic|observation|manual|capture_preflight|loader|restricted_loader|window_capture)_control$")
+         Write-Host "Not elevated: skipping control tests that require an administrator shell."
+      }
+      Invoke-Checked -Executable "ctest" -Arguments $ctest
    }
 
    if ($Action -eq "verify" -or $Action -eq "package" -or $Action -eq "launcher") {
@@ -93,32 +106,34 @@ try {
          }
          $kitFiles = @($overlayName) + $kitFiles
          $launcherKit = Join-Path $projectRoot "out/launcher-kit"
+         if (Test-Path $launcherKit) { Remove-Item $launcherKit -Recurse -Force }
          New-Item -ItemType Directory -Force -Path $launcherKit | Out-Null
          foreach ($name in $kitFiles) {
             $src = Join-Path $output "artifacts/$name"
             if (-not (Test-Path $src)) { $src = Join-Path $output "Release/$name" }
-            # Fail here instead of shipping an incomplete kit.
             if (-not (Test-Path $src)) { throw "kit file was not built: $name" }
             Copy-Item $src (Join-Path $launcherKit $name) -Force
          }
-         # The depth supervisor maps graphics_cache.dll (depth.rs STUB), which is
-         # built under that name in artifacts.  PrismShadeDepthStub.dll is kept
-         # as the legacy alias.  Shipping only the alias left the mapped name
-         # stale or absent in the kit.
-         $stub = Join-Path $output "artifacts/graphics_cache.dll"
-         if (-not (Test-Path $stub)) { throw "graphics_cache.dll was not built; the kit has no depth stub" }
-         Copy-Item $stub (Join-Path $launcherKit "graphics_cache.dll") -Force
-         Copy-Item $stub (Join-Path $launcherKit "PrismShadeDepthStub.dll") -Force
+         # Copy the engine config, starter effects, fonts, licenses and icon.
+         Copy-Item (Join-Path $projectRoot "windows/assets/*") $launcherKit -Recurse -Force
+         Copy-Item (Join-Path $projectRoot "LICENSE") (Join-Path $launcherKit "LICENSE") -Force
+         Copy-Item (Join-Path $projectRoot "THIRD-PARTY-NOTICES.md") (Join-Path $launcherKit "THIRD-PARTY-NOTICES.md") -Force
+         # The kit's MSVC binaries need the VC++ runtime; carry it beside them so a
+         # fresh machine needs no separate redistributable.
+         foreach ($runtime in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll")) {
+            $runtimePath = Join-Path $env:WINDIR "System32/$runtime"
+            if (-not (Test-Path $runtimePath)) { throw "missing VC runtime DLL: $runtime (install the VC++ redistributable)" }
+            Copy-Item $runtimePath (Join-Path $launcherKit $runtime) -Force
+         }
          $launcherDir = Join-Path $projectRoot "launcher"
          Invoke-Checked -Executable "npm" -Arguments @("install", "--prefix", $launcherDir)
          Invoke-Checked -Executable "npm" -Arguments @("run", "--prefix", $launcherDir, "build")
          Invoke-Checked -Executable "npm" -Arguments @("run", "--prefix", $launcherDir, "tauri", "--", "build")
-         # webview2-com-sys emits WebView2Loader.dll under the launcher cargo
-         # target directory; the loose kit needs it beside the launcher exe.
+         # webview2-com-sys emits WebView2Loader.dll under the launcher cargo target.
          $webview = $null
          foreach ($targetRoot in @(
             (Join-Path $projectRoot "out/launcher/target"),
-            (Join-Path $projectRoot "launcher/src-tauri/target")
+            (Join-Path $launcherDir "src-tauri/target")
          )) {
             foreach ($config in @("release", "debug")) {
                $buildDir = Join-Path $targetRoot "$config/build"
@@ -134,7 +149,33 @@ try {
          }
          if (-not $webview) { throw "WebView2Loader.dll not found under the launcher cargo target; the loose kit has no WebView2 loader" }
          Copy-Item $webview (Join-Path $launcherKit "WebView2Loader.dll") -Force
-         Write-Host "Launcher installer: $launcherDir/src-tauri/target/release/bundle/nsis/"
+
+         $builtLauncher = Join-Path $projectRoot "out/launcher/target/release/PrismShade.exe"
+         if (-not (Test-Path $builtLauncher)) {
+            $builtLauncher = Join-Path $projectRoot "out/launcher/target/release/prismshade-windows-launcher.exe"
+         }
+         if (-not (Test-Path $builtLauncher)) { throw "the Tauri launcher executable was not produced" }
+
+         # Pack the kit as a plain zip and embed it as a .pskit section for a single
+         # self-contained PrismShade.exe. The loose kit stays available beside it.
+         $kitZip = Join-Path $projectRoot "out/kit.zip"
+         if (Test-Path $kitZip) { Remove-Item $kitZip -Force }
+         Add-Type -AssemblyName System.IO.Compression.FileSystem
+         [System.IO.Compression.ZipFile]::CreateFromDirectory($launcherKit, $kitZip,
+            [System.IO.Compression.CompressionLevel]::Optimal, $false)
+         $singleExe = Join-Path $projectRoot "out/PrismShade.exe"
+         if (Test-Path $singleExe) { Remove-Item $singleExe -Force }
+         Invoke-Python @((Join-Path $projectRoot "tools/embed_payload.py"), $builtLauncher, $kitZip, $singleExe)
+         Remove-Item $kitZip -Force -ErrorAction SilentlyContinue
+         Copy-Item $builtLauncher (Join-Path $launcherKit "PrismShade.exe") -Force
+
+         Invoke-Python @((Join-Path $projectRoot "tools/verify_distribution.py"), $launcherKit,
+            "--build-id", "local-$(Get-Date -Format yyyyMMddHHmmss)",
+            "--manifest", (Join-Path $projectRoot "out/kit-manifest.json"))
+
+         Write-Host "Loose launcher + kit: $launcherKit"
+         Write-Host "Single-file launcher: $singleExe"
+         Write-Host "Tauri installer: $(Join-Path $projectRoot 'out/launcher/target/release/bundle/nsis/')"
       }
    }
 } finally {

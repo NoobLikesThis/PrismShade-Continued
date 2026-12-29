@@ -1,51 +1,23 @@
 # Documentation
 
-[ARCHITECTURE-2026-12-19-new-engine.md](ARCHITECTURE-2026-12-19-new-engine.md) describes the
-current `new-engine` build at commit `060cb4e` (2026-12-20): launcher/kit extraction, the
-mapped client stub and bridge rings, colour/depth pairing, under-UI scene service, the
-overlay and own D3D11 FX engine with Steady effects and Real Distances, menu
-compatibility, offsets, build/give-out and diagnostics.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — how the kit, client stub, bridge, overlay, engine, menu and launcher fit together.
+- [BUILD.md](BUILD.md) — prerequisites, build, test and packaging commands for a fresh checkout.
+- [USAGE.md](USAGE.md) — running the launcher and kit, in-game menu, effects, captures and optional upscaling runtimes.
+- [UNDER-UI-FX-DEV-NOTES.md](UNDER-UI-FX-DEV-NOTES.md) — Under-UI rendering contract and depth-effect debugging notes.
+- [WINDOWS-RAYTRACING.md](WINDOWS-RAYTRACING.md) — hardware DXR 1.1 ray tracing pipeline and shader rebuild notes.
 
-Current-version references:
+Component guides:
 
-- [BUG_AUDIT.md](BUG_AUDIT.md) - master bug audit, root causes, implemented fixes, and regression verification
-- [PERFORMANCE_AUDIT.md](PERFORMANCE_AUDIT.md) - performance engineering audit, optimizations, and benchmarks
-- [UI_UX_AUDIT.md](UI_UX_AUDIT.md) - launcher and in-game overlay UI/UX consistency audit
-- [windows/TESTING.md](../windows/TESTING.md) - setup and diagnostics (older sections marked
-  as historical in its top banner)
-- [windows/engine/README.md](../windows/engine/README.md) - engine library API, host
-  integration, tests and limits
-- [tools/diag/README.md](../tools/diag/README.md) - `pair-align` build/run reference
-
-[REFERENCES.md](REFERENCES.md) lists the external sources the Windows port relies on.
-
-## Architecture decision records
-
-Each record under `adr/` captures one Windows-port decision, its context and its
-consequences. Records are append-only: a later record supersedes an earlier one explicitly
-instead of editing it. Several records predate the own-engine build; treat their
-ReShade/window-capture framing as the historical context they recorded.
-
-| ADR | Decision |
-| --- | --- |
-| [0030](adr/0030-windows-starts-with-a-versioned-frame-transport.md) | Windows starts with a versioned frame transport |
-| [0031](adr/0031-windows-runtime-loading-needs-an-explicit-validated-boundary.md) | Windows runtime loading needs an explicit validated boundary |
-| [0032](adr/0032-windows-depth-test-uses-standard-loading-and-cpu-readback.md) | Windows depth test uses standard loading and CPU readback |
-| [0033](adr/0033-windows-overlay-starts-automatically-through-explicit-setup.md) | Windows overlay starts automatically through explicit setup |
-| [0035](adr/0035-windows-capture-and-manual-overlay-have-separate-lifecycles.md) | Windows capture and manual overlay have separate lifecycles |
-| [0036](adr/0036-the-windows-menu-is-a-reshade-add-on.md) | The Windows menu is a ReShade add-on |
-| [0037](adr/0037-the-simple-view-is-the-add-ons-own-window.md) | The simple view is the add-on's own window |
-| [0038](adr/0038-windows-color-comes-from-window-capture.md) | Windows color comes from window capture |
-| [0039](adr/0039-the-windows-launcher-is-a-tauri-app-in-the-games-look.md) | The Windows launcher is a Tauri app in the Games look |
-| [0039](adr/0039-windows-color-is-delivered-by-manual-map.md) | Windows color is delivered by manual map |
-| [0040](adr/0040-windows-10-capture-without-a-border-uses-desktop-duplication.md) | Windows 10 capture without a border uses desktop duplication |
-| [0041](adr/0041-windows-menu-floats-and-browses-the-installed-effect-library.md) | The Windows menu floats and browses the installed effect library |
-| [0042](adr/0042-the-windows-menu-is-a-compact-bubbly-window.md) | The Windows menu is a compact window in a Fluent or bubbly style |
-| [0043](adr/0043-windows-menu-follows-the-light-and-dark-fluent-reference.md) | The Windows menu follows the light and dark Fluent reference |
-| [0044](adr/0044-rounded-fluent-controls-use-cached-acrylic-grain.md) | Rounded Fluent controls use cached acrylic grain |
-| [0045](adr/0045-winrt-capture-interfaces-require-external-linkage.md) | WinRT capture interfaces require external linkage |
-| [0046](adr/0046-mingw-imgui-vector-returns-use-an-abi-bridge.md) | MinGW ImGui vector returns use an ABI bridge |
-| [0047](adr/0047-windows-material-menu-and-offline-first-effects.md) | Windows Material menu and offline starter effects |
-| [0048](adr/0048-single-exe-delivery-prepares-a-versioned-kit.md) | Single-EXE delivery prepares a versioned kit |
-
-ADR 0034 is not present in this repository.
+- [README.md](../README.md) — project overview and quick start.
+- [launcher/README.md](../launcher/README.md) — Tauri launcher pages, features and development.
+- [windows/README.md](../windows/README.md) — native Windows modules and target map.
+- [windows/TESTING.md](../windows/TESTING.md) — kit operation, diagnostics and test controls.
+- [windows/engine/README.md](../windows/engine/README.md) — Direct3D 11 FX compiler and runtime.
+- [windows/bridge/README.md](../windows/bridge/README.md) — bridge page and shared colour/depth rings.
+- [windows/loaders/README.md](../windows/loaders/README.md) — manual mapper and delivery paths.
+- [windows/overlay/README.md](../windows/overlay/README.md) — overlay host and rendering pipeline.
+- [windows/addon/README.md](../windows/addon/README.md) — in-game menu add-on.
+- [windows/transport/README.md](../windows/transport/README.md) — legacy frame/depth transport contracts.
+- [tools/diag/README.md](../tools/diag/README.md) — `pair-align` bridge diagnostic.
+- [tools/qwley-dumper/README.md](../tools/qwley-dumper/README.md) — runtime Roblox offset dumper.
+- [prismshade-framegen/README.md](../prismshade-framegen/README.md) — optional DLSS/FSR runtime DLL placement.

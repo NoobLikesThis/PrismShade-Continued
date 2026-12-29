@@ -1,53 +1,46 @@
-# Windows runtime loading boundary
+# Loaders and depth host
 
-> **Current version (2026-12-20, `new-engine` @ `060cb4e`).** The supported launcher
-> path is the manual map in `MSManualMap.cpp`: `mapdisguised` + `patchom` into the client
-> (see [docs/ARCHITECTURE-2026-12-19-new-engine.md](../../docs/ARCHITECTURE-2026-12-19-new-engine.md)).
-> On that route the injector stages through a private-DACL, high-integrity-label handoff
-> rather than a world-readable temp file; every PE structure is bounds-checked against
-> `SizeOfImage` and the file size and fails closed; TLS is installed; per-pid caches are
-> keyed by pid and process creation time; and the `NtCreateSection` syscall number is read
-> from the on-disk ntdll, not hard-coded. The standard-LoadLibrary description below is the
-> older explicit-load route, still used by the synthetic controls and `--hook-capture`.
+`windows/loaders/` builds `prismshade-injector.exe`, the loader/depth-host CLI used by the
+launcher, and the code used by the controller's manual delivery path.
 
-`prismshade-injector.exe {start|stop} <x64 PID> <absolute DLL path>` uses normal Windows
-DLL loading and explicit `prism_runtime_start` / `prism_runtime_stop` exports. It validates
-target architecture and DLL exports, locates the remote Windows loader module independently
-of local ASLR addresses, and verifies the exact DLL path in the target module list.
-On Windows 11 the process-machine query distinguishes an emulated AMD64 process from
-native ARM64; older systems fall back only to an unambiguous native AMD64 result.
-Before start, observed dynamic-code and binary-signature restrictions can decline delivery.
-The injector never changes target mitigations. Stop remains available for cleanup.
-Remote thread waits are bounded. Failure reports the observed error and ends the operation.
-A module snapshot of the target is taken again, for at most two seconds, while Windows
-reports the target's loader list as changing (`ERROR_BAD_LENGTH` or `ERROR_PARTIAL_COPY`),
-which a graphics driver still loading its user-mode modules on another thread causes; each
-`LOAD` lookup line records the retries it needed. Any other error ends the lookup at once.
+## Commands
 
-`DllMain` records the module handle only. Graphics and worker initialization run through
-an explicit entry outside loader lock. Repeated active starts are idempotent; stop disables
-capture, joins the worker and releases resources. The DLL and hook trampolines remain
-resident until target exit to keep in-flight callbacks valid. Startup after stop can reuse
-the installed hooks; that restart still requires a Windows control.
+`prismshade-injector.exe` provides:
 
-Delivery remains separate from graphics observation. Only explicit tester commands load
-the DLL; normal Roblox launch remains vanilla. The linked module-stomping injector is not
-imported or integrated. This standard loader is cross-compiled, but Windows runtime and
-Roblox delivery remain unverified. See [ADR 0032](../../docs/adr/0032-windows-depth-test-uses-standard-loading-and-cpu-readback.md)
-and [TESTING.md](../TESTING.md).
+- `mapdisguised <x64 PID> <absolute DLL path>` — maps the client stub with the manual
+  mapper (section-backed image, relocations, imports, TLS) and records the image base for
+  patching.
+- `patchom <x64 PID> <source DLL> <slot>` — patches the client's D3D11 context/Present
+  tables for the stub's hook entry points.
+- `start <x64 PID> <absolute DLL path>` / `stop` — standard Windows loader delivery used
+  by diagnostic controls and the runtime export path.
+- `dump <x64 PID>` — writes `offsets.json` / `offsets.h` for the client version.
 
-## Persistent capture controller
+## Manual mapper (`MSManualMap.cpp/.h`)
 
-`injector.exe` keeps a live console and tray menu and prepares capture for visible
-Roblox sessions. It does not register login startup: the controller calls
-`startup(false)` and removes a legacy `PrismShadeWindows` Run entry. The controller
-launches the overlay automatically once on the current path; the older manual
-open-and-reopen workflow is kept for the explicit-load routes. Both filename variants
-have the same lifecycle. Closing/reopening the renderer preserves capture readiness.
+- Validates PE headers, section bounds, imports and TLS against the mapped view and fails
+  closed on malformed images.
+- Resolves NT syscall numbers from the on-disk `ntdll.dll` (`MSNtSyscall.cpp`) and emits
+  syscall stubs in a private page; no user-mode hooks are crossed for the mapper's memory
+  calls.
+- Uses a private DACL / integrity-labeled handoff record between injector commands instead
+  of a world-readable temp file.
+- Caches per-process lookups by PID and process creation time.
+- Supports a section-backed bring-up route (`manual_map_section`), the disguised map
+  (`manual_map_disguised`) and the OM table patch (`manual_map_patch_om`), plus
+  `manual_map_find_swapchain` with bounded retry while the client's swapchain is created.
+- The producer image (`PrismShadeProducer.dll`, built in `windows/proxy/`) uses the static
+  CRT and an explicit `ProducerStartup` entry so it can be manual-mapped without CRT
+  initialization.
 
-Retained target and renderer creation identities reject PID reuse. The standard loader
-revalidates target identity on its actual delivery handle. Shutdown requests renderer
-closure and the explicit runtime stop entry; Roblox remains running. Only diagnostic
-`--attach` launches use owned overlay child jobs. `--prepare <PID>` is the synthetic/manual
-capture control without login registration. See [TESTING.md](../TESTING.md) and
-[ADR 0035](../../docs/adr/0035-windows-capture-and-manual-overlay-have-separate-lifecycles.md).
+## Standard loader (`MSWindowsInjector.cpp`, `MSLoaderInject.cpp`)
+
+Validates the target architecture and DLL exports, locates the Windows loader module
+independently of local ASLR, requires the exact DLL path in the target module list, waits
+for bounded module snapshots while the loader list changes, and supports clean stop.
+
+## Tests
+
+`prismshade_loader_bounds` exercises malformed PE images and offset round-trips. The
+loader/depth-host control entries are listed in [../TESTING.md](../TESTING.md); they need
+an elevated shell.

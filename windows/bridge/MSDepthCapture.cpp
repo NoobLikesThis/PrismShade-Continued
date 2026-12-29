@@ -14,9 +14,8 @@ extern "C" {
 }
 
 
-// Raw step log for live bring-up builds only.  A hardened build must not write
-// C:\Users\Public\ps_rt.log from inside the target: the file path and the step
-// strings are a static signature, and the write itself is observable.
+// Raw step log for live bring-up diagnostic builds only; enabled by
+// PRISMSHADE_RUNTIME_DIAG at configure time.
 #ifdef PRISMSHADE_RUNTIME_DIAG
 static LARGE_INTEGER diagFreq{};
 static LARGE_INTEGER diagStart{};

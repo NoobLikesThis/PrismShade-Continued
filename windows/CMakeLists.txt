@@ -563,7 +563,7 @@ endif()
    endif()
    foreach(target prismshade-injector prismshade-depth prismshade-depth-host PrismShadeRuntime overlay injector
       PrismShadeLoaderControl PrismShadeLoaderReject PrismShadeAddon PrismShadeDepthStub
-      PrismShadeDxgiProxy prismshade-render)
+      PrismShadeProducer PrismShadeDxgiProxy prismshade-render)
       set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/artifacts")
       foreach(configuration DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
          set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY_${configuration} "${CMAKE_BINARY_DIR}/artifacts")

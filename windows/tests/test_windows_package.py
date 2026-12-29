@@ -48,6 +48,16 @@ class WindowsKitNames(unittest.TestCase):
       (root / "third_party/reshadefx/LICENSE.md").write_text("Test FX compiler license\n")
       (root / "third_party/imgui-docking").mkdir(parents=True)
       (root / "third_party/imgui-docking/LICENSE.txt").write_text("Test header license\n")
+      (root / "THIRD-PARTY-NOTICES.md").write_text("Test notices\n")
+      assets = root / "windows/assets"
+      assets.mkdir(parents=True)
+      (assets / "PrismShadeEngine.ini").write_text("[GENERAL]\nSkipLoadingDisabledEffects=1\n")
+      (assets / "PrismShadePreset.ini").write_text("Techniques=\n")
+      for relative in ("prismshade-shaders/Shaders/PrismShadeColor.fx",
+         "fonts/Jua-Latin.ttf", "fonts/Jua-OFL.txt", "licenses/FX-Compiler-LICENSE.md"):
+         path = assets / relative
+         path.parent.mkdir(parents=True, exist_ok=True)
+         path.write_text("asset\n")
       return build
 
    def test_renamed_build_packages_matching_executable_and_instructions(self):
@@ -68,6 +78,10 @@ class WindowsKitNames(unittest.TestCase):
             self.assertIn("PrismShade.addon", names)
             self.assertIn("FX-Compiler-LICENSE.md", names)
             self.assertIn("ImGui-LICENSE.txt", names)
+            self.assertIn("PrismShadeEngine.ini", names)
+            self.assertIn("PrismShadePreset.ini", names)
+            self.assertIn("PrismShadeColor.fx", names)
+            self.assertIn("Jua-Latin.ttf", names)
             prefix = "PrismShade-Windows-NVIDIA-Test-x64/"
             readme = package.read(prefix + "README.md").decode()
             self.assertIn("`eurotrucks2.exe`", readme)
@@ -87,7 +101,7 @@ class WindowsKitNames(unittest.TestCase):
             self.assertNotIn("requires_reshade", manifest)
             self.assertEqual(manifest["engine"], "PrismShadeEngine.dll")
             self.assertIn("renderer opens automatically", manifest["startup"])
-            self.assertEqual(manifest["build"], "2026-10-09-bootstrap-clients")
+            self.assertEqual(manifest["build"], "local")
             self.assertIn("PrismShade.addon", manifest["sha256"])
             self.assertIn("PrismShade engine", manifest["menu_addon"])
             for name, digest in manifest["sha256"].items():

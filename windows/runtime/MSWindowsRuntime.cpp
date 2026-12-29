@@ -7,12 +7,8 @@
 
 static HMODULE runtimeModule = nullptr;
 
-// Raw Win32 step log — no CRT required, safe before any initialization.
-// Diagnostic builds only: in a hardened build the process must not touch the
-// disk from inside the target, and the step strings are a static signature.
-// Crash reporting is always compiled in: it writes only from an exception
-// filter, so a healthy target never touches the disk, and the faulting module
-// plus RIP is the only way to tell our detour from a client integrity kill.
+// Raw Win32 step log; no CRT required, safe before initialization. Enabled only
+// by PRISMSHADE_RUNTIME_DIAG at configure time.
 #ifdef PRISMSHADE_RUNTIME_DIAG
 static void diag(const char *msg)
 {

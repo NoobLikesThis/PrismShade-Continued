@@ -16,7 +16,7 @@ $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = (Resolve-Path (Join-Path $here "..\..")).Path
 $src  = Join-Path $root "windows\driver"
-$out  = Join-Path $root "windows\build-hardened\driver"
+$out  = Join-Path $root "out\driver"
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 function Get-KitRoot {

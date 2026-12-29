@@ -28,16 +28,16 @@
 #include "MSApiResolve.h"
 
 // Manual-map PE loader: maps PrismShadeRuntime.dll into the target process
-// without calling LoadLibrary.  No new thread is created — an existing target
+// without calling LoadLibrary.  No new thread is created; an existing target
 // thread is hijacked for the duration of the entry call.
 //
-// Algorithm (ADR 0039, hardened per ADR 0049):
+// Algorithm:
 //   1.  Read the PE file and parse its headers.
 //   2.  NtCreateSection + NtMapViewOfSection at the DLL's preferred base; fall back to anywhere.
 //   3.  Build the virtual-layout image, apply relocations, resolve imports,
 //       erase the export directory, seed the security cookie.
 //   4.  Write zeroed headers (no MZ/PE signature ever lands) then each section.
-//   5.  Apply per-section protections: .text RX, .rdata R, .data RW — no RWX.
+//   5.  Apply per-section protections: .text RX, .rdata R, .data RW (no RWX).
 //   6.  Randomised completion event; payload and entry stub live in the
 //       section slack, never in a private allocation.
 //   7.  Suspend a target thread, save CONTEXT, point Rip at the stub, resume.

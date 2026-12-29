@@ -208,24 +208,6 @@ def verify_active_documents(root: Path) -> list[str]:
    return errors
 
 
-def verify_decision_records(root: Path, files: list[str]) -> list[str]:
-   errors: list[str] = []
-
-   for relative in files:
-      is_decision_record = relative.startswith("docs/adr/") and relative.endswith(".md")
-
-      if not is_decision_record:
-         continue
-
-      head = (root / relative).read_text(encoding="utf-8", errors="replace").splitlines()[:8]
-
-      for header in ADR_HEADER_LINES:
-         if not any(line.startswith(header) for line in head):
-            errors.append(f"{relative}: missing {header} line in the decision record header")
-
-   return errors
-
-
 def verify_entrypoint_references(root: Path, files: list[str]) -> list[str]:
    """Every tools/ path the Windows entrypoint invokes exists, and every action the
    documentation passes to it is one the entrypoint accepts."""
@@ -406,7 +388,6 @@ def main() -> int:
    errors.extend(verify_cmake_sources(root, files))
    errors.extend(verify_shader_root(root, files))
    errors.extend(verify_active_documents(root))
-   errors.extend(verify_decision_records(root, files))
    errors.extend(verify_entrypoint_references(root, files))
    errors.extend(verify_packager_sources(root))
    errors.extend(verify_archive_banners(root, files))
