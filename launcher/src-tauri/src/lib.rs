@@ -1168,8 +1168,6 @@ pub fn run() {
             // overlay get the same close Stop sends, so nothing is left watching
             // for Roblox after PrismShade is gone.
             let _ = control::stop_session();
-            // Nothing of ours stays on disk once the app is closed.
-            let _ = payload::discard();
          }
       });
 }

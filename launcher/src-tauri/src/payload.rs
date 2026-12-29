@@ -369,30 +369,6 @@ fn restore_presets(folder: &Path) {
    }
 }
 
-// The kit only exists while the app runs. Called on the way out, after the
-// controller and overlay have stopped, so the binaries are not left in a folder
-// for anyone to open; the embedded payload inside the executable is the only
-// at-rest copy.
-pub fn discard() -> bool {
-   let Some(folder) = target_folder() else { return false };
-   if !folder.is_dir() {
-      return true;
-   }
-   keep_presets(&folder);
-   // The overlay's process can hold a file for a moment after the stop is sent;
-   // a short bounded retry removes the rest rather than leaving binaries behind.
-   for attempt in 0..5u8 {
-      if attempt > 0 {
-         std::thread::sleep(std::time::Duration::from_millis(200));
-      }
-      let _ = fs::remove_dir_all(&folder);
-      if !folder.exists() {
-         return true;
-      }
-   }
-   !folder.exists()
-}
-
 // Zip entries are data: a name with a drive, an absolute path or a `..` in it is a
 // refused order, not a file to write outside the folder we own.
 fn safe_relative(name: &Path) -> Option<PathBuf> {
@@ -461,7 +437,6 @@ pub fn kit() -> Option<PathBuf> {
             restore_menu_prefs_in(&menu_prefs, &store, &folder, None);
          }
       }
-      protect_kit_folder(&folder);
       // Idempotent, and it rewrites the search paths and preset path even when
       // the folder was kept: the engine ini is the one payload file skipped by
       // the hash check, so its dangerous keys are the launcher's, not a file's.
@@ -502,8 +477,7 @@ pub fn kit() -> Option<PathBuf> {
             } else if let Some(ref ini) = saved_menu_ini {
                let _ = fs::write(folder.join("PrismShade.ini"), ini);
             }
-            protect_kit_folder(&folder);
-            let _ = fs::write(&stamp, &wanted);
+                  let _ = fs::write(&stamp, &wanted);
             adopt_user_effects(&bytes, &folder);
             configure_engine_config(&folder);
             *guard = Some(folder.clone());
@@ -709,69 +683,6 @@ fn kit_matches_payload(bytes: &[u8], folder: &Path) -> bool {
 
    true
 }
-
-// The kit folder lives under the person's own profile, so the same person's
-// medium-integrity processes can write the binaries that this elevated process
-// is about to run. After extraction the folder belongs to Administrators and
-// SYSTEM, with read-only access for everyone else: the kit's children inherit
-// the elevated token and keep full access, and a medium process can neither
-// replace a file nor take the folder back by changing its DACL.
-#[cfg(windows)]
-fn protect_kit_folder(folder: &Path) {
-   if !crate::elevation::is_elevated() {
-      return;
-   }
-
-   // icacls by its real path, never by PATH: this process is elevated and a
-   // user-writable PATH entry would be an image plant.
-   let icacls_exe = crate::control::system_tool("icacls.exe");
-
-   let icacls = |arguments: &[&std::ffi::OsStr]| -> bool {
-      let mut command = std::process::Command::new(&icacls_exe);
-      command.args(arguments);
-      crate::control::hide_console(&mut command);
-      command.status().map(|status| status.success()).unwrap_or(false)
-   };
-
-   use std::ffi::OsStr;
-   // The owner first: an owner can always rewrite a DACL, so a DACL alone does
-   // not stop the person's own medium process. Administrators is the elevated
-   // token's owner, so the privilege to set it is already there. /T because an
-   // inherited ACE on a child that is still owned by the user is just as good
-   // as one on the folder; /C so one open file does not end the walk.
-   let owned = icacls(&[
-      folder.as_os_str(),
-      OsStr::new("/setowner"),
-      OsStr::new("*S-1-5-32-544"),
-      OsStr::new("/T"),
-      OsStr::new("/C"),
-   ]);
-   // Inheritance flags only take effect on the folder; applying them with /T
-   // directly to files strips inheritance and leaves an empty DACL, which is
-   // what made every kit binary fail with Access denied. Set the folder once,
-   // then reset the children so they inherit these ACEs.
-   let restricted = icacls(&[
-      folder.as_os_str(),
-      OsStr::new("/inheritance:r"),
-      OsStr::new("/grant:r"),
-      OsStr::new("*S-1-5-18:(OI)(CI)F"),
-      OsStr::new("*S-1-5-32-544:(OI)(CI)F"),
-      OsStr::new("*S-1-5-32-545:(OI)(CI)RX"),
-   ]);
-   let children = folder.join("*");
-   let propagated = icacls(&[
-      children.as_os_str(),
-      OsStr::new("/reset"),
-      OsStr::new("/T"),
-      OsStr::new("/C"),
-   ]);
-   if !owned || !restricted || !propagated {
-      eprintln!("kit folder could not be restricted (owner={owned}, dacl={restricted}, children={propagated})");
-   }
-}
-
-#[cfg(not(windows))]
-fn protect_kit_folder(_folder: &Path) {}
 
 // A buffer that wipes itself. The extracted kit exists for the length of the
 // extraction call and is overwritten on every path out of it, including an error.
