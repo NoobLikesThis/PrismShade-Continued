@@ -2,7 +2,7 @@
   <img src="launcher/src-tauri/icons/128x128.png" width="128" alt="PrismShade logo">
 </p>
 
-<h1 align="center">PrismShade for Windows</h1>
+<h1 align="center">PrismShade for Windows CONTINUED</h1>
 
 <p align="center">
   Native Direct3D 11 post-processing engine and in-game overlay for Roblox on Windows, with paired client colour/depth, <code>.fx</code> shader compilation, optional DLSS/FSR upscaling and frame generation, hardware ray tracing, and a dedicated Tauri launcher.
