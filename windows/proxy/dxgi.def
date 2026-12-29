@@ -1,0 +1,32 @@
+; The names a client imports are attached here rather than by __declspec,
+; because dxgi.h already declares the public ones and a second declaration with
+; different linkage is a compile error.  Every named export of the system dxgi
+; is covered: the seven entry points this proxy implements itself, and the rest
+; as lazy pass-through stubs in MSDxgiProxy.cpp.  A name missing here is a
+; module that fails to load against this proxy with "entry point not found".
+; Imports by ordinal are not mirrored - the system table's ordinals do not line
+; up with this one - so a client that imports an ordinal gets the name table's
+; order instead; every import seen in practice is by name.
+EXPORTS
+    CreateDXGIFactory=proxy_create_factory
+    CreateDXGIFactory1=proxy_create_factory1
+    CreateDXGIFactory2=proxy_create_factory2
+    DXGIGetDebugInterface1=proxy_get_debug_interface1
+    DXGIDeclareAdapterRemovalSupport=proxy_declare_adapter_removal_support
+    D3D11CreateDevice=proxy_d3d11_create_device
+    D3D11CreateDeviceAndSwapChain=proxy_d3d11_create_device_and_swapchain
+    ApplyCompatResolutionQuirking=proxy_apply_compat_resolution_quirking
+    CompatString=proxy_compat_string
+    CompatValue=proxy_compat_value
+    DXGIDumpJournal=proxy_dxgi_dump_journal
+    PIXBeginCapture=proxy_pix_begin_capture
+    PIXEndCapture=proxy_pix_end_capture
+    PIXGetCaptureState=proxy_pix_get_capture_state
+    SetAppCompatStringPointer=proxy_set_app_compat_string_pointer
+    UpdateHMDEmulationStatus=proxy_update_hmd_emulation_status
+    DXGID3D10CreateDevice=proxy_dxgid3d10_create_device
+    DXGID3D10CreateLayeredDevice=proxy_dxgid3d10_create_layered_device
+    DXGID3D10GetLayeredDeviceSize=proxy_dxgid3d10_get_layered_device_size
+    DXGID3D10RegisterLayers=proxy_dxgid3d10_register_layers
+    DXGIDisableVBlankVirtualization=proxy_dxgi_disable_vblank_virtualization
+    DXGIReportAdapterConfiguration=proxy_dxgi_report_adapter_configuration
