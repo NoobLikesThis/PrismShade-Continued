@@ -87,7 +87,7 @@ if(WIN32)
    target_compile_features(prismshade_overlay_window PUBLIC cxx_std_17)
    target_link_libraries(prismshade_overlay_window PUBLIC user32 dwmapi)
    prismshade_windows_warnings(prismshade_overlay_window)
-   add_executable(prismshade-injector loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp loaders/MSDebugHold.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp)
+   add_executable(prismshade-injector loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSOffsetDump.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp loaders/MSDebugHold.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp)
    target_compile_features(prismshade-injector PRIVATE cxx_std_17)
    target_link_libraries(prismshade-injector PRIVATE prismshade_windows_transport prismshade_windows_pipe d3d11)
    prismshade_windows_warnings(prismshade-injector)
@@ -95,7 +95,7 @@ if(WIN32)
    # Same entry points without the requireAdministrator manifest: the runtime
    # injector only needs rights on a same-user client, and asking for elevation
    # makes a live test impossible from a normal desktop session.
-   add_executable(prismshade-injector-unelevated loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp loaders/MSDebugHold.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp)
+   add_executable(prismshade-injector-unelevated loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSOffsetDump.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp loaders/MSDebugHold.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp)
    target_compile_features(prismshade-injector-unelevated PRIVATE cxx_std_17)
    target_link_libraries(prismshade-injector-unelevated PRIVATE prismshade_windows_transport prismshade_windows_pipe d3d11)
    prismshade_windows_warnings(prismshade-injector-unelevated)
