@@ -1606,15 +1606,16 @@ bool NeuralRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource *col
    }
 
    // Built-in AAA PrismNeural PBR (always available on every D3D12 GPU!)
-   // Distinct lightfield scales per Speed Profile (including Extreme 0.85x cinema mode).
-   float lightScale = 0.50f;
+   // Leaner lighting-field scales keep GPU time ultra-low on mid/low GPUs while native 1080p
+   // textures, concrete micro-aggregate, SSS & bilateral edges stay 100% full resolution.
+   float lightScale = 0.46f;
    switch (params.settings.quality_preset) {
-      case 0u: lightScale = 0.42f; break; // Turbo
-      case 1u: lightScale = 0.50f; break; // Balanced
-      case 2u: lightScale = 0.56f; break; // Quality
-      case 3u: lightScale = 0.65f; break; // Ultra
-      case 5u: lightScale = 0.85f; break; // Extreme (full-cinema reference overhaul)
-      default: lightScale = std::clamp(params.settings.working_scale * 0.65f, 0.35f, 0.85f); break;
+      case 0u: lightScale = 0.38f; break; // Turbo (max FPS on iGPU / low-end GPU)
+      case 1u: lightScale = 0.46f; break; // Balanced
+      case 2u: lightScale = 0.52f; break; // Quality
+      case 3u: lightScale = 0.58f; break; // Ultra
+      case 5u: lightScale = 0.72f; break; // Extreme (high-res cinema overhaul)
+      default: lightScale = std::clamp(params.settings.working_scale * 0.58f, 0.35f, 0.72f); break;
    }
    const UINT halfW = align_even(static_cast<UINT>(std::lround(params.width * lightScale)), 160u);
    const UINT halfH = align_even(static_cast<UINT>(std::lround(params.height * lightScale)), 90u);

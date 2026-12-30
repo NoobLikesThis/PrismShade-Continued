@@ -669,9 +669,9 @@ bool WeatherSystem::apply_post_fx(ID3D11Device *device, ID3D11DeviceContext *con
 
    if (hasParticles) {
       const float intensity = std::clamp(settings_.intensity, 0.0f, 1.0f);
-      const float maxCount = (preset == 4u || preset == 6u) ? 34000.0f
-         : ((preset == 1u) ? 3500.0f : ((preset == 8u) ? 9000.0f : 26000.0f));
-      const UINT particleCount = std::clamp(static_cast<UINT>(intensity * maxCount), 120u, 34000u);
+      const float maxCount = (preset == 4u || preset == 6u) ? 18000.0f
+         : ((preset == 1u) ? 2500.0f : ((preset == 8u) ? 6500.0f : 14000.0f));
+      const UINT particleCount = std::clamp(static_cast<UINT>(intensity * maxCount), 120u, 18000u);
 
       context->OMSetBlendState(blendAlpha_.Get(), blendFactor, 0xFFFFFFFFu);
       context->VSSetShader(particleVS_.Get(), nullptr, 0);

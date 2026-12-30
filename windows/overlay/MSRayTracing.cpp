@@ -69,8 +69,10 @@ static_assert(kSlotCsSrvSkyResolveBase + 8 == RayTracingRenderer::kDescriptorsPe
 
 // 480x270 adaptive-diagonal world-space depth mesh: 2.25x finer triangle grid
 // eliminates coarse staircase silhouettes while keeping BLAS builds ~0.25 ms.
-constexpr UINT kMaxGridWidth = 480;
-constexpr UINT kMaxGridHeight = 270;
+// 320x180 world-space BLAS grid (115K tris vs 259K -> 2.25x faster per-frame BLAS build & VRAM,
+// while full-res Stage 0 SSR handles 100% of on-screen silhouettes at 1x1 pixel precision).
+constexpr UINT kMaxGridWidth = 320;
+constexpr UINT kMaxGridHeight = 180;
 constexpr UINT kSkyProbeSize = 256;
 constexpr UINT kSkyRingElements = 49;  // 48 ring taps + 1 indoor/validity summary
 

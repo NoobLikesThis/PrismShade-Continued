@@ -539,13 +539,14 @@
 +	return tex2Dlod(sSSR_RayTex, float4(uv, 0, 0));
 +}
 +
-@@ -295 +831 @@
+@@ -295 +831,2 @@
 -	trace.num_steps = 20;
-+	trace.num_steps = (int)SSR_RAY_STEPS;
-@@ -336 +872 @@
++	float ssr_keep_pre = SSR_RAYTRACED > 0.5 ? saturate(1.0 - SSR_RAY_PRIORITY * SSR_RAY_LAYER) : 1.0;
++	trace.num_steps = (ssr_keep_pre <= 0.001) ? 0 : (int)SSR_RAY_STEPS;
+@@ -336 +873 @@
 -	float SSR_FRESNEL_K = 0.04; //matches most surfaces
 +	float SSR_FRESNEL_K = SSR_FRESNEL_FLOOR;
-@@ -341,2 +877,71 @@
+@@ -341,2 +878,79 @@
 -	reflection.a   = trace.hit * schlick * fade;
 -	reflection.rgb = tex2D(sSSR_ColorTex, trace.uv).rgb * reflection.a;
 +	// Both factors of the angle fade reach zero as a floor is seen from nearer to straight on, so a
@@ -588,25 +589,33 @@
 +
 +	// Where the screen-space march genuinely missed (or everywhere when SSR_RAY_PRIORITY is raised),
 +	// blend the runtime's ray traced reflection at matching falloff so hand-offs never cut off.
-+	// Foreground-only silhouette & grazing-normal guard: suppresses the 1px bright outline on
-+	// avatar/cube foreground edges where finite-difference normals hit grazing Fresnel=1, while
-+	// keeping 100% reflection on background floor pixels behind the avatar (zero holes).
-+	float2 px = qUINT::PIXEL_SIZE;
-+	float dL  = ssr_linear_depth(i.uv + float2(-px.x,  0.0));
-+	float dR  = ssr_linear_depth(i.uv + float2( px.x,  0.0));
-+	float dU  = ssr_linear_depth(i.uv + float2( 0.0, -px.y));
-+	float dD  = ssr_linear_depth(i.uv + float2( 0.0,  px.y));
-+	float dUL = ssr_linear_depth(i.uv + float2(-px.x, -px.y));
-+	float dUR = ssr_linear_depth(i.uv + float2( px.x, -px.y));
-+	float dDL = ssr_linear_depth(i.uv + float2(-px.x,  px.y));
-+	float dDR = ssr_linear_depth(i.uv + float2( px.x,  px.y));
-+	float max_nbr_d = max(max(max(dL, dR), max(dU, dD)), max(max(dUL, dUR), max(dDL, dDR)));
-+	float fg_edge = (max_nbr_d - scene.depth) / max(scene.depth, 1e-4);
-+	float fg_sil_guard = 1.0 - smoothstep(0.018, 0.06, fg_edge);
-+	float grazing_guard = smoothstep(0.04, 0.16, saturate(dot(-scene.eyedir, scene.normal)));
-+
-+	float4 ray_traced = sample_ray_traced(i.uv);
-+	float ray_weight = SSR_RAYTRACED > 0.5 ? saturate(ray_traced.a) * lerp(1.0 - march_confidence, 1.0, SSR_RAY_PRIORITY) * SSR_RAY_LAYER * fg_sil_guard * grazing_guard : 0.0;
++	// Lazy foreground-only silhouette & grazing-normal guard: skips all 8 depth fetches on sky
++	// and non-reflective pixels while still zeroing 1px avatar/cube outline artifacts.
++	float4 ray_traced = SSR_RAYTRACED > 0.5 ? sample_ray_traced(i.uv) : float4(0.0, 0.0, 0.0, 0.0);
++	float ray_weight = SSR_RAYTRACED > 0.5 ? saturate(ray_traced.a) * lerp(1.0 - march_confidence, 1.0, SSR_RAY_PRIORITY) * SSR_RAY_LAYER : 0.0;
++	if(ray_weight > 0.001)
++	{
++		float grazing_guard = smoothstep(0.04, 0.16, saturate(dot(-scene.eyedir, scene.normal)));
++		if(grazing_guard > 0.001)
++		{
++			float2 px = qUINT::PIXEL_SIZE;
++			float dL  = ssr_linear_depth(i.uv + float2(-px.x,  0.0));
++			float dR  = ssr_linear_depth(i.uv + float2( px.x,  0.0));
++			float dU  = ssr_linear_depth(i.uv + float2( 0.0, -px.y));
++			float dD  = ssr_linear_depth(i.uv + float2( 0.0,  px.y));
++			float dUL = ssr_linear_depth(i.uv + float2(-px.x, -px.y));
++			float dUR = ssr_linear_depth(i.uv + float2( px.x, -px.y));
++			float dDL = ssr_linear_depth(i.uv + float2(-px.x,  px.y));
++			float dDR = ssr_linear_depth(i.uv + float2( px.x,  px.y));
++			float max_nbr_d = max(max(max(dL, dR), max(dU, dD)), max(max(dUL, dUR), max(dDL, dDR)));
++			float fg_edge = (max_nbr_d - scene.depth) / max(scene.depth, 1e-4);
++			ray_weight *= (1.0 - smoothstep(0.018, 0.06, fg_edge)) * grazing_guard;
++		}
++		else
++		{
++			ray_weight = 0.0;
++		}
++	}
 +
 +	if(ray_weight > 0.001)
 +	{
@@ -619,7 +628,7 @@
 +
 +		reflection = lerp(reflection, ray_fill, ray_weight);
 +	}
-@@ -425,0 +1031,26 @@
+@@ -425,0 +1040,26 @@
 +		PixelShader  = PS_UpSamples;
 +		RenderTarget = SSR_UpSamplesTex;
 +	}
@@ -646,7 +655,7 @@
 +	pass
 +	{
 +		VertexShader = VS_SSR;
-@@ -427,0 +1059,14 @@
+@@ -427,0 +1068,14 @@
 +	}
 +	pass
 +	{
