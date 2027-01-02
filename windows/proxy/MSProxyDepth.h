@@ -27,7 +27,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 struct ProxyDepthRecord {
    volatile std::uint64_t sequence;   // odd while a record is being written

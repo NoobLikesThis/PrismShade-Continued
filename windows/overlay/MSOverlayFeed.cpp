@@ -6,7 +6,7 @@
 #include <cstring>
 #include <exception>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 bool OverlayFeed::start(FILE *log)
 {
@@ -21,7 +21,7 @@ bool OverlayFeed::start(FILE *log)
    sceneRequestEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
    if (!sceneRequestEvent_) return false;
    wchar_t doneName[64]{};
-   _snwprintf_s(doneName, _countof(doneName), _TRUNCATE, L"Local\\PrismShadeSceneDone-%lu",
+   _snwprintf_s(doneName, _countof(doneName), _TRUNCATE, L"Local\\DazedSceneDone-%lu",
       static_cast<unsigned long>(process_));
    sceneDoneEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, doneName));
    if (!sceneDoneEvent_) return false;
@@ -166,7 +166,7 @@ void OverlayFeed::receive_depth()
 }
 
 // Bridge fallback.  The host route publishes depth into the bridge page named
-// by %TEMP%\prismshade-bridge-<pid>.txt (a 32x18 thumbnail at 0xC00 with its
+// by %TEMP%\dazed-bridge-<pid>.txt (a 32x18 thumbnail at 0xC00 with its
 // header at 0xB88) and writes nothing to the pipe, so without this the overlay
 // comes up with no depth at all.  It only publishes when the pipe is not
 // producing, and only when the thumbnail's sample counter has moved.
@@ -187,7 +187,7 @@ void OverlayFeed::close_pass_ring()
 
 void OverlayFeed::drain_pass_ring(HANDLE process, std::uintptr_t base)
 {
-   namespace ring = prismshade::windows::bridge;
+   namespace ring = dazed::windows::bridge;
    if (passRingEntries_.size() != ring::kPassRingCapacity) {
       passRingEntries_.resize(ring::kPassRingCapacity);
    }
@@ -201,11 +201,11 @@ void OverlayFeed::drain_pass_ring(HANDLE process, std::uintptr_t base)
       wchar_t folder[MAX_PATH]{};
       if (GetTempPathW(MAX_PATH, folder) == 0) return;
       wchar_t flag[MAX_PATH]{};
-      _snwprintf_s(flag, MAX_PATH, _TRUNCATE, L"%lsprismshade-pass-order.flag", folder);
+      _snwprintf_s(flag, MAX_PATH, _TRUNCATE, L"%lsdazed-pass-order.flag", folder);
       const bool wanted = GetFileAttributesW(flag) != INVALID_FILE_ATTRIBUTES;
       if (wanted && passRingFile_ == nullptr) {
          wchar_t path[MAX_PATH]{};
-         _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsprismshade-pass-order-%lu.log", folder,
+         _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsdazed-pass-order-%lu.log", folder,
             static_cast<unsigned long>(process_));
          FILE *opened = nullptr;
          if (_wfopen_s(&opened, path, L"w") == 0 && opened != nullptr) {
@@ -695,7 +695,7 @@ void OverlayFeed::receive_bridge()
          wchar_t folder[MAX_PATH]{};
          if (GetTempPathW(MAX_PATH, folder) != 0) {
             wchar_t path[MAX_PATH]{};
-            _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsprismshade-bridge-%lu.txt", folder,
+            _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsdazed-bridge-%lu.txt", folder,
                static_cast<unsigned long>(process_));
             HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);

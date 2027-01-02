@@ -1,4 +1,4 @@
-# PrismShade — where the depth route stands
+# Dazed — where the depth route stands
 
 Written while you were away. Everything below is measured, not guessed.
 
@@ -31,7 +31,7 @@ unreadable entry refuses with stage 67 instead of faulting.
 
 ## The second route, and what the bench says about it
 
-`prismshade-om-notrampoline.flag` arms Dr1 only. The handler clears the breakpoint
+`dazed-om-notrampoline.flag` arms Dr1 only. The handler clears the breakpoint
 for the calling thread, the detour calls the real entry, and re-arms on the way
 out. Nothing of dxgi is ever copied — no trampoline, no private page, no prologue.
 
@@ -121,7 +121,7 @@ working, and the window had no way to return.
 
 The next run stopped at `[4/5] ... waiting 20 seconds for the scene` and stayed
 there. It was not the script: the window title read **`Select Administrator:
-PrismShade - live depth test`**, and a `Select` prefix means the console is in
+Dazed - live depth test`**, and a `Select` prefix means the console is in
 QuickEdit selection mode — a click or drag in the window had started a text
 selection, and Windows blocks every write from the program until it is cleared.
 Diagnosis, each one independent:
@@ -166,10 +166,10 @@ the identical code publishes on the trampoline route. That is now the only open
 question on this route, and it is fully reproducible in the no-UAC bench:
 
 ```
-windows\build-msvc\Release> set PRISMSHADE_BODY_STAGE=23
-windows\build-msvc\Release> set PRISMSHADE_PATCH_SWAPCHAIN=1
-windows\build-msvc\Release> echo 1> prismshade-om-notrampoline.flag
-windows\build-msvc\Release> prismshade_map_bench.exe ..\artifacts\PrismShadeDepthStub.dll 1 8
+windows\build-msvc\Release> set DAZED_BODY_STAGE=23
+windows\build-msvc\Release> set DAZED_PATCH_SWAPCHAIN=1
+windows\build-msvc\Release> echo 1> dazed-om-notrampoline.flag
+windows\build-msvc\Release> dazed_map_bench.exe ..\artifacts\DazedDepthStub.dll 1 8
 ```
 
 ## The live full arm survived — and the stage word was lying
@@ -329,7 +329,7 @@ if (install_present_detour(entry, &hook_om_set_targets, true)) {
 }
 ```
 
-Behind `prismshade-om-patch.flag` -> bridge word 0x390, so it is exercised on
+Behind `dazed-om-patch.flag` -> bridge word 0x390, so it is exercised on
 purpose instead of replacing the old route blind. `run-live-elevated.cmd patch`
 sets exactly that flag and clears it again on exit.
 
@@ -355,9 +355,9 @@ only falls back to the mapper's page if the client refuses it. Breadcrumbs 96/99
 100 will name the exact step if it still dies.
 
 **2. The ReShade route (exists, known good).** The kit ships `client/dxgi.dll`
-(ReShade 5.5 MB) and `client/PrismShade.addon`, and the README records ReShade
+(ReShade 5.5 MB) and `client/Dazed.addon`, and the README records ReShade
 6.8.0 loading the add-on and rendering with it. The external depth host skips it
-whenever `PRISMSHADE_BODY_STAGE >= 18` (`reshade loaded=0 stage=skipped
+whenever `DAZED_BODY_STAGE >= 18` (`reshade loaded=0 stage=skipped
 capture-route`) because the stub is meant to make ReShade unnecessary. It is the
 one depth path in this repo with a working end-to-end result, and it is reachable
 by dropping the body stage below 18.
@@ -419,7 +419,7 @@ route working.
 **2. The copy itself is fatal, wherever it lands.** Then the fix is the
 no-trampoline route: nothing of dxgi is copied at all. It is already wired and
 bench-clean apart from the publish gap above — fix that first, then test live with
-`prismshade-om-notrampoline.flag`.
+`dazed-om-notrampoline.flag`.
 
 **3. Dr1 is observable.** A guarded client can read `Dr7` on its own threads. If
 both routes die at the arm, the fallback is Dr0-only: Present already runs there
@@ -498,17 +498,17 @@ fallback, which `kRealDepthOnly` skips, so the stub route does not touch them.
 The host now resolves its own offsets instead of trusting a hand-built table:
 
 ```
-%%LOCALAPPDATA%%/PrismShade/offsets/<stamp>-<size>/offsets.json
+%%LOCALAPPDATA%%/Dazed/offsets/<stamp>-<size>/offsets.json
 ```
 
 - Keyed by the client's **PE identity** (`TimeDateStamp`-`SizeOfImage`), which is
   the same identity `offsets_match_build` validates against, so a moved build can
   never be served a stale table.
-- Before the map — the mapper reads `PRISMSHADE_OFFSETS` from its own environment,
+- Before the map — the mapper reads `DAZED_OFFSETS` from its own environment,
   so setting it after the map is setting it too late — the host looks for that
   entry. A hit costs a file read and the map proceeds unchanged.
 - A miss runs the same read-only dump the `dump` sub-command runs, straight into
-  that folder, then points `PRISMSHADE_OFFSETS` at it. Measured: **4.4 s** cold on
+  that folder, then points `DAZED_OFFSETS` at it. Measured: **4.4 s** cold on
   a live client, **1.5 s** warm.
 - An entry that does not parse is deleted and rewritten, never used. A dump that
   resolved no wrapper table deletes its own folder, so a failed harvest is retried
@@ -526,7 +526,7 @@ wrapper table and swapchain field — the values the mapper consumes at runtime.
 ### Where the 2 minutes went
 
 A cold run measured 123 s and looked like a pathological scan. It was the UAC
-prompt for `prismshade-injector.exe` sitting unanswered — the binary is manifest-
+prompt for `dazed-injector.exe` sitting unanswered — the binary is manifest-
 `requireAdministrator`. Same command, prompt answered: **4.4 s**. Nothing to fix.
 
 ## Unattended checklist when you are back
@@ -534,7 +534,7 @@ prompt for `prismshade-injector.exe` sitting unanswered — the binary is manife
 1. ~~`live-buildonly.cmd`~~ — **done, survived** (above).
 2. `live-full.cmd` — the Dr1 arm, the copy, depth on screen. This is the one that
    has never survived live.
-3. If it dies: `prismshade-om-notrampoline.flag` + `live-full.cmd`.
+3. If it dies: `dazed-om-notrampoline.flag` + `live-full.cmd`.
 4. If that dies too: read the stage word and use the table above, then swap the
    Dr1 breakpoint for MinHook on `PSSetShader` as the reference build does.
 
@@ -583,7 +583,7 @@ That is the build staged right now.
 The client survived once. It was `MODE=full` (a bare double-click), and the log says
 what it actually did: `peak=76`, final stage 49, `frames=0`. Stage 76 is the OM entry
 read; 49 is `build_call_trampoline` refusing a private page. The 0x390 word is only
-written when `prismshade-om-patch.flag` exists, so the entry-patch branch was skipped
+written when `dazed-om-patch.flag` exists, so the entry-patch branch was skipped
 entirely and the stub returned without touching the client. Alive because idle.
 
 `MODE=patch` still kills it, twice, both times at `peak=110` - the guarded read of the
@@ -607,7 +607,7 @@ Bench after both: 12 records, format=41, stage 102. Selftest: exit 0.
 
 ## 21:40 - the kill is the injected thread reading their entry, not the write
 
-Bisect switch `prismshade-om-stop-before-write.flag` raises `bridge+0x3A0`; the stub
+Bisect switch `dazed-om-stop-before-write.flag` raises `bridge+0x3A0`; the stub
 refuses at stage 118 immediately before it flips the entry's page. Bench with the
 flag up: `stage=118`, clean refusal, 0 records. Live with the flag up: still
 `peak=111`, client gone. The park was never reached, so everything from the page
@@ -701,7 +701,7 @@ byte-image slot (`0x440`) is gone; a host built before this change will read the
 step array as image bytes and crash the target, so host and stub must be staged
 together.
 
-Bench result (unelevated, `prismshade_map_bench`, om-patch up)
+Bench result (unelevated, `dazed_map_bench`, om-patch up)
 --------------------------------------------------------------
 ```
 MANUALMAP entry-bytes 40 53 48 83 ec 30 48 8b

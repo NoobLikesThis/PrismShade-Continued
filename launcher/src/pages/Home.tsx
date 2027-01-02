@@ -61,7 +61,7 @@ interface HomeProps {
    statusError?: string | null;
 }
 
-const BANNER_DISMISSED = "prismshade.dismissAccountBanner";
+const BANNER_DISMISSED = "dazed.dismissAccountBanner";
 
 function LoadingRow({ title }: { title: string }) {
    return (
@@ -158,11 +158,11 @@ export function Home({
    const engineMissing = !kit.nvidia && !kit.engine;
    const setupAlert =
       kit.dir === null
-         ? "PrismShade kit not found. Choose your kit folder to enable effects."
+         ? "Dazed kit not found. Choose your kit folder to enable effects."
          : !kit.injector || !kit.overlay
-           ? "The PrismShade kit is incomplete. Re-extract the kit into one folder."
+           ? "The Dazed kit is incomplete. Re-extract the kit into one folder."
            : engineMissing
-             ? "The PrismShade engine is missing from the kit folder."
+             ? "The Dazed engine is missing from the kit folder."
              : null;
 
    const fromHistory = played.length > 0;
@@ -287,7 +287,7 @@ export function Home({
          {/* Subtle Lanczos-style edge crispness filter for full-bleed lossless PNG banners */}
          <svg width="0" height="0" aria-hidden="true" style={{ position: "absolute", pointerEvents: "none" }}>
             <defs>
-               <filter id="prism-banner-crisp" colorInterpolationFilters="sRGB">
+               <filter id="dazed-banner-crisp" colorInterpolationFilters="sRGB">
                   <feConvolveMatrix
                      order="3"
                      kernelMatrix="0 -0.18 0 -0.18 1.72 -0.18 0 -0.18 0"
@@ -298,7 +298,7 @@ export function Home({
          </svg>
 
          {/* Full-bleed lossless PNG Cinema Hero */}
-         <section className="cinema-hero" data-tone={hero.tone} aria-label="Featured game and PrismShade status">
+         <section className="cinema-hero" data-tone={hero.tone} aria-label="Featured game and Dazed status">
             <div className="cinema-hero__bg" aria-hidden="true">
                <AnimatePresence mode="sync">
                   <motion.img
@@ -312,7 +312,7 @@ export function Home({
                      transition={{ duration: 0.42, ease: [0.22, 1, 0.36, 1] }}
                   />
                </AnimatePresence>
-               <div className="cinema-hero__prism" />
+               <div className="cinema-hero__dazed" />
                <div className="cinema-hero__scrim" />
             </div>
 
@@ -504,7 +504,7 @@ export function Home({
                <div className="link-banner" role="region" aria-label="Link Roblox account">
                   <span className="link-banner__text">
                      <strong>Link your Roblox account</strong>
-                     <span>to show your Roblox name and avatar in PrismShade.</span>
+                     <span>to show your Roblox name and avatar in Dazed.</span>
                   </span>
                   <div className="link-banner__actions">
                      <button type="button" className="button button--small" disabled={accountBusy} onClick={() => void onSignIn()}>
@@ -551,7 +551,7 @@ export function Home({
 
             {feed?.source === "offline" ? (
                <p className="banner banner--warn">
-                  The live Roblox feed is not reachable right now, so the shelves below are PrismShade’s offline picks.
+                  The live Roblox feed is not reachable right now, so the shelves below are Dazed’s offline picks.
                </p>
             ) : null}
 

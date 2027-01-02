@@ -1,4 +1,4 @@
-// Throw-away bring-up probe: maps PrismShadeRuntime.dll into a live target with
+// Throw-away bring-up probe: maps DazedRuntime.dll into a live target with
 // the known-good external mapper from C:\Users\Kai\MappingDLL-main so the two
 // loader paths can be compared on the same binary and the same target.
 //

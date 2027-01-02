@@ -17,7 +17,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // Row-major 4x4 matrices, matching the convention used elsewhere in the tree.
 struct CameraView {

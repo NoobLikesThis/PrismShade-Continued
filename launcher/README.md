@@ -1,7 +1,7 @@
-# PrismShade launcher for Windows
+# Dazed launcher for Windows
 
 A Tauri 2 and React app that starts and watches the Windows kit: the watcher (`injector.exe`),
-the overlay, PrismShade and `PrismShade.addon`. It adds nothing to the capture path
+the overlay, Dazed and `Dazed.addon`. It adds nothing to the capture path
 ([ADR 0039](../docs/adr/0039-the-windows-launcher-is-a-tauri-app-in-the-games-look.md)).
 
 ## What it does
@@ -15,20 +15,20 @@ the overlay, PrismShade and `PrismShade.addon`. It adds nothing to the capture p
   checklist and the in-game Home key hint.
 - Games lists the account's real played history first, then live explore categories with search,
   launch-by-card and an open-by-ID/`roblox.com/games/...` link field. Launching starts or reuses
-  the PrismShade session, opens Roblox's official `roblox://experiences/start?placeId=` deep link, and records the recent
+  the Dazed session, opens Roblox's official `roblox://experiences/start?placeId=` deep link, and records the recent
   game.
 - **Roblox account linking:** Sign in opens Roblox's own login page in a private, isolated Tauri
   webview (`roblox-login`, not in any capability). The `.ROBLOSECURITY` cookie is read once to
   confirm the profile and then dropped; only `{ userId, username, displayName }` is stored in
   `roblox-account.json` and the avatar is fetched as a PNG data URL. Sign out removes the profile.
 - **In-game customisation:** Settings lets you import a custom cursor PNG, a custom emote-wheel PNG
-  and a custom `.ttf`/`.otf` font. Files are kept in `%LOCALAPPDATA%\PrismShade\customization`,
+  and a custom `.ttf`/`.otf` font. Files are kept in `%LOCALAPPDATA%\Dazed\customization`,
   originals are backed up per Roblox version, and the replacements are applied to every installed
   Roblox content folder on import, launcher start and session start. **Restore default** puts the
   originals back.
 - **Play history:** `played_games` parses confirmed joins from the newest Roblox `*_Player_*.log`
   files in `%LOCALAPPDATA%\Roblox\logs` (skipping crash/studio/oversized logs), merges them into
-  `%LOCALAPPDATA%\PrismShade\played-history.json` so older sessions survive log rotation, then
+  `%LOCALAPPDATA%\Dazed\played-history.json` so older sessions survive log rotation, then
   enriches the newest entries with public Roblox names, creators, player counts and icons.
 - Effects uses the supplied 2,049-entry JSON catalog, grouped into 62 GitHub collections, plus
   quick packs. Select individual effects, a collection, search matches, or the entire catalog.
@@ -64,7 +64,7 @@ npm run dev          # browser preview with mocked commands, http://localhost:14
 npm run tauri dev    # the real window, on Windows
 ```
 
-Preview scenes: `ready`, `waiting`, `rendering`, `failed`, `setup`, `noprism`, `limited`,
+Preview scenes: `ready`, `waiting`, `rendering`, `failed`, `setup`, `nodazed`, `limited`,
 `onboarding`.
 
 ## Check it
@@ -83,14 +83,14 @@ Nothing here has been run inside the Tauri window yet.
 ## Community effect installation
 
 The JSON lists sources; it is not a license grant. Catalog effects are fetched on demand
-from GitHub, rather than redistributed in the PrismShade ZIP. Each project retains its
+from GitHub, rather than redistributed in the Dazed ZIP. Each project retains its
 upstream terms, including any restrictions embedded in individual shaders. The devs must
 review those terms before bundling third-party effects in a release.
 
 The installer downloads each selected repository/reference archive once per batch. It
 installs only selected FX files, plus the archive's shared FXH headers, textures and license
 notices. Directory structure and repository/reference namespaces keep repeated filenames
-separate. Shared `PrismShade.fxh` and `PrismShadeUI.fxh` are fetched from upstream
+separate. Shared `Dazed.fxh` and `DazedUI.fxh` are fetched from upstream
 at revision `fd0022170615ce0d8162d219bff07232fa6dd84f` when missing.
 
 Archived paths must match the supplied catalog. Moved files, missing branches, unavailable

@@ -1,8 +1,8 @@
-# PrismShade Windows new-engine architecture (2026-12-20, commit `060cb4e`)
+# Dazed Windows new-engine architecture (2026-12-20, commit `060cb4e`)
 
 Status: current for `new-engine` at `060cb4e` ("Keep raw depth for MXAO and Zeal_RimLight
 under Real Distances", 2026-12-20). This describes the own-engine Direct3D 11 build:
-PrismShade compiles and runs FX in its own runtime, with its own in-process menu host, and
+Dazed compiles and runs FX in its own runtime, with its own in-process menu host, and
 does not host or require ReShade. The filename keeps the 2026-12-19 name; its content is
 re-baselined at HEAD.
 
@@ -13,17 +13,17 @@ current implementation is defined by the source paths cited below.
 
 | Component | Built from / delivered as | Owns |
 | --- | --- | --- |
-| Launcher (`PrismShade.exe`) | `launcher/` (Tauri 2 + React); single-EXE payload from `tools/build-spoofed.ps1` | Kit extraction, session setup, Roblox auto-boot, depth supervisor, offsets UI, preset/effect management |
+| Launcher (`Dazed.exe`) | `launcher/` (Tauri 2 + React); single-EXE payload from `tools/build-spoofed.ps1` | Kit extraction, session setup, Roblox auto-boot, depth supervisor, offsets UI, preset/effect management |
 | Controller (`injector.exe`) | `windows/controller/MSWindowsController.cpp` | Watches Roblox, reserves a session, starts the overlay automatically, control pipe, tray actions |
-| Depth host (`prismshade-injector.exe`) | `windows/loaders/MSWindowsInjector.cpp` + `MSManualMap.cpp` | Maps the client stub (`mapdisguised`), seeds/patches hooks (`patchom`), offsets dump (`dump`) |
-| Client stub (`graphics_cache.dll`, copied as `PrismShadeDepthStub.dll`) | `windows/stub/MSDepthStub.cpp` target `PrismShadeDepthStub` in `windows/CMakeLists.txt` | Hooks the client's immediate context and Present tables; publishes client colour and paired depth into shared rings through the bridge page; records scene viewport |
+| Depth host (`dazed-injector.exe`) | `windows/loaders/MSWindowsInjector.cpp` + `MSManualMap.cpp` | Maps the client stub (`mapdisguised`), seeds/patches hooks (`patchom`), offsets dump (`dump`) |
+| Client stub (`graphics_cache.dll`, copied as `DazedDepthStub.dll`) | `windows/stub/MSDepthStub.cpp` target `DazedDepthStub` in `windows/CMakeLists.txt` | Hooks the client's immediate context and Present tables; publishes client colour and paired depth into shared rings through the bridge page; records scene viewport |
 | Overlay (`overlay.exe`; spoofed build `eurotrucks2.exe`) | `windows/overlay/MSWindowsOverlay.cpp` + `MSOverlayRender.cpp` + `MSOverlayFeed.cpp` | Imports the client colour/depth pair, raw pass / frame generation, window capture fallback, overlay window and input, hosting the engine module |
-| Engine module (`PrismShadeEngine.dll`) | Copy of the `PrismShadeDxgiProxy` target (`windows/proxy/MSProxyEffects.cpp`, `MSDxgiProxy.cpp`, `../engine/`) | `MSEffectRuntime`, host exports (`PrismShadeInitEngine`, `PrismShadeDrawFrame`, `PrismShadeDrawFrameTo`, `PrismShadeDrawMenu`, `PrismShadeUsesDepth`) |
-| Own FX engine (`prismfx` static library) | `windows/engine/` | `.fx` preprocess/parse/reflect, DXBC compile via D3DCompile, device resources, presets, pass execution |
-| Menu add-on (`PrismShade.addon`) | `windows/addon/` | ImGui menu drawn into the overlay back buffer; `windows/addon/MSCompat.cpp` implements the small `prism::` API surface the ported menu uses over `MSEffectRuntime` |
+| Engine module (`DazedEngine.dll`) | Copy of the `DazedDxgiProxy` target (`windows/proxy/MSProxyEffects.cpp`, `MSDxgiProxy.cpp`, `../engine/`) | `MSEffectRuntime`, host exports (`DazedInitEngine`, `DazedDrawFrame`, `DazedDrawFrameTo`, `DazedDrawMenu`, `DazedUsesDepth`) |
+| Own FX engine (`dazedfx` static library) | `windows/engine/` | `.fx` preprocess/parse/reflect, DXBC compile via D3DCompile, device resources, presets, pass execution |
+| Menu add-on (`Dazed.addon`) | `windows/addon/` | ImGui menu drawn into the overlay back buffer; `windows/addon/MSCompat.cpp` implements the small `dazed::` API surface the ported menu uses over `MSEffectRuntime` |
 | Bridge page + rings | `windows/bridge/MSBridgeLayout.h`, `windows/stub/MSDepthStub.cpp` | One 1 MiB shared-memory control block in the client: identity and bisect words, 8 colour slots + 8 depth slots, under-UI switch/ack/heartbeat/params, scene-FX API, camera block, under-UI scene handshake, pass ring, diagnostics |
 
-The old `PrismShadeRuntime.dll` / `MSDepthCapture.cpp` / pipe publisher and the
+The old `DazedRuntime.dll` / `MSDepthCapture.cpp` / pipe publisher and the
 `windows/external/` external-depth/raster route remain in the tree and in some kits, but
 are not the supported launcher path described here.
 
@@ -34,20 +34,20 @@ are not the supported launcher path described here.
 - The kit is a ZIP inside the launcher image read from the `.pskit` PE section
   (`payload_bytes`, `section_payload`), optionally wrapped in the `PSA1` AES-256-GCM
   container with the build's compiled-in key (`open_container`).
-- `kit()` extracts to `%LOCALAPPDATA%\PrismShade\kit` (`target_folder`), checks required
-  files (`injector.exe`, overlay, `PrismShade.addon`, `PrismShadeEngine.dll`, `dxgi.dll`),
+- `kit()` extracts to `%LOCALAPPDATA%\Dazed\kit` (`target_folder`), checks required
+  files (`injector.exe`, overlay, `Dazed.addon`, `DazedEngine.dll`, `dxgi.dll`),
   writes a `.payload` identity marker, and retries/heals when required files are missing.
-- Presets live outside the disposable kit in `%LOCALAPPDATA%\PrismShade\presets`
-  (`preset_store`); user effects live in `%LOCALAPPDATA%\PrismShade\user-effects`
-  (`adopt_user_effects`). Generated files (`PrismShadeEngine.ini`, `PrismShadeEngine2.ini`,
+- Presets live outside the disposable kit in `%LOCALAPPDATA%\Dazed\presets`
+  (`preset_store`); user effects live in `%LOCALAPPDATA%\Dazed\user-effects`
+  (`adopt_user_effects`). Generated files (`DazedEngine.ini`, `DazedEngine2.ini`,
   `Session.ini`) are never restored from the store.
 - `configure_engine_config()` points `IntermediateCachePath` at
-  `%LOCALAPPDATA%\PrismShade\prismshade-cache`, forces single unquoted
-  `EffectSearchPaths=.\prismshade-shaders\Shaders\**` and
-  `TextureSearchPaths=.\prismshade-shaders\Textures\**`, and sets
+  `%LOCALAPPDATA%\Dazed\dazed-cache`, forces single unquoted
+  `EffectSearchPaths=.\dazed-shaders\Shaders\**` and
+  `TextureSearchPaths=.\dazed-shaders\Textures\**`, and sets
   `SkipLoadingDisabledEffects=1`. `configure_preset_path()` chooses a usable stored preset or
-  falls back to `PrismShadePreset.ini`.
-- On launcher exit `discard()` keeps presets and removes the unpacked kit; `PrismShade.exe
+  falls back to `DazedPreset.ini`.
+- On launcher exit `discard()` keeps presets and removes the unpacked kit; `Dazed.exe
   --extract-kit <folder>` extracts and then calls `adopt_pending()` for upgrades.
 
 `launcher/src-tauri/src/lib.rs`:
@@ -57,25 +57,25 @@ are not the supported launcher path described here.
   or client (`roblox::launch`), writes `Session.ini` (`outputHeight`, `frameGeneration`,
   `captureFps`, `accent`, `snow`), and starts the depth supervisor with `depth::start()`.
   The same supervisor also starts in the app `setup` hook.
-- It starts `injector.exe` with `PRISMSHADE_CLOSE_ROBLOX=1|0` (`control::start_watcher`) if
+- It starts `injector.exe` with `DAZED_CLOSE_ROBLOX=1|0` (`control::start_watcher`) if
   not already running, and opens the overlay (`control::open_overlay`) with
-  `PRISMSHADE_OUTPUT`, `PRISMSHADE_FRAMEGEN`, and `PRISMSHADE_RECORD_FPS` when the
+  `DAZED_OUTPUT`, `DAZED_FRAMEGEN`, and `DAZED_RECORD_FPS` when the
   controller has not already auto-started the renderer.
 - `control::open_overlay()` runs the kit's overlay executable (`overlay.exe`, or
   `eurotrucks2.exe` in the spoofed/NVIDIA-named kit) from the kit folder.
 
 `launcher/src-tauri/src/depth.rs` (the arm sequence):
 
-- Consts: `HOST = prismshade-injector.exe`, `STUB = graphics_cache.dll`, `DISGUISE =
+- Consts: `HOST = dazed-injector.exe`, `STUB = graphics_cache.dll`, `DISGUISE =
   C:\Windows\System32\d3d9.dll`.
 - Polls for `RobloxPlayerBeta.exe`/`RobloxPlayerBeta`; once per client (`ARMED`) it runs:
-  1. `prismshade-injector.exe mapdisguised <pid> <kit>\graphics_cache.dll C:\Windows\System32\d3d9.dll`
-     with `PRISMSHADE_BRINGUP=1`, then sleeps 2 s;
-  2. `prismshade-injector.exe patchom <pid> <kit>\graphics_cache.dll 33` with
-     `PRISMSHADE_BRINGUP=1`; on failure sleeps 3 s and retries the patch once (never a second
+  1. `dazed-injector.exe mapdisguised <pid> <kit>\graphics_cache.dll C:\Windows\System32\d3d9.dll`
+     with `DAZED_BRINGUP=1`, then sleeps 2 s;
+  2. `dazed-injector.exe patchom <pid> <kit>\graphics_cache.dll 33` with
+     `DAZED_BRINGUP=1`; on failure sleeps 3 s and retries the patch once (never a second
      map).
 - Logs go to `<kit>\logs\depth-supervisor.log` and `depth-<pid>.log`; failures also write
-  `logs\depth.txt`. `bridge_is_live(pid)` checks `%TEMP%\prismshade-bridge-<pid>.txt` is
+  `logs\depth.txt`. `bridge_is_live(pid)` checks `%TEMP%\dazed-bridge-<pid>.txt` is
   newer than the client's start time. The arm is one-shot per client; a graphics-level change
   means restarting Roblox.
 
@@ -84,7 +84,7 @@ target, calls `prepare_window_capture()` on the default route (no runtime loadin
 automatically launches the overlay once. `--hook-capture` keeps the old loader/manual-map
 path for clients that accept it; `--observe` is the capture-free baseline. The controller
 calls `startup(false)` at startup: the current build does **not** register login startup and
-removes a legacy `PrismShadeWindows` Run entry.
+removes a legacy `DazedWindows` Run entry.
 
 ## 3. Client stub, bridge page and hooks
 
@@ -97,11 +97,11 @@ removes a legacy `PrismShadeWindows` Run entry.
   over it while keeping the host's PE headers, resolves its imports, restores section
   protections, and returns the base. The stub therefore appears as a `d3d9.dll`-backed view
   whose code is the stub.
-- `mapdisguised` writes the stub base to `%TEMP%\prismshade-section-<pid>.txt`, and with
-  `PRISMSHADE_BRINGUP=1` calls `manual_map_bringup_section()` (`:6366`). That function waits
+- `mapdisguised` writes the stub base to `%TEMP%\dazed-section-<pid>.txt`, and with
+  `DAZED_BRINGUP=1` calls `manual_map_bringup_section()` (`:6366`). That function waits
   (up to 60 x 500 ms) for a swapchain, allocates the bridge page and argument page in the
   client, starts the stub's exported `DxCacheStartThread` with `bodyStage = 25` (minimal OM
-  record route), and writes `%TEMP%\prismshade-bridge-<pid>.txt` containing three hex tokens:
+  record route), and writes `%TEMP%\dazed-bridge-<pid>.txt` containing three hex tokens:
   `bridgeBase bridgeSize swapchainObject`. `:6412-6499`
 - `patchom` (`manual_map_patch_om`, `:7068`) reads the stub image layout, resolves exports
   `DxCacheOmRecord`, `gHostSeed`, `DxCachePresentHook`, `DxCacheRsSetViewports`, writes the
@@ -183,7 +183,7 @@ in the table lives in the first 0x2000 bytes except the scene preset path and er
 
 Other blocks (`kFaultRecord`, factory counters, DSV table, depth thumbnail/probe, pass ring)
 remain diagnostics. `kPassRingOffset = 0x8000` (`windows/transport/MSBridgeRing.h`) stores
-OM/clear call order; the overlay drains it to `%TEMP%\prismshade-pass-order-<pid>.log` when
+OM/clear call order; the overlay drains it to `%TEMP%\dazed-pass-order-<pid>.log` when
 the flag file exists.
 
 Bridge handoff frame ids use the client Present count (`present_colour_count()`), not a
@@ -260,7 +260,7 @@ block and colour block do not agree.
   `feed.bridge_color()` -> `take_bridge_color()`; once client colour is live, window capture is
   released/paused. Window capture starts only when client colour has been absent for >3 s
   after start-up (`:1076-1085`, grace period 8 s in capture start at `:1291-1296`), or when
-  the session flags request it. `PRISMSHADE_ALLOW_WGC=0` disables the capture fallback.
+  the session flags request it. `DAZED_ALLOW_WGC=0` disables the capture fallback.
 
 ### 3.6 Under-UI scene service
 
@@ -298,8 +298,8 @@ in the bridge page:
   `ResolveSubresource` on it is invalid and silently produced nothing.
 - The camera block is handed to the engine before the scene service runs, not after, so a
   graded scene uses the camera of its own frame.
-- `PrismShadeSceneReady(int width, int height)` takes the scene size and validates it;
-  `PrismShadeRenderScene` grades the shared colour/depth pair.
+- `DazedSceneReady(int width, int height)` takes the scene size and validates it;
+  `DazedRenderScene` grades the shared colour/depth pair.
 
 ## 4. Overlay render path
 
@@ -312,10 +312,10 @@ in the bridge page:
   subclass. It compiles the raw-pass shaders (scene sample, optional sharpen/box scale,
   depth write via `SV_Depth`, frame-generation cross-fade, colour-only final pass).
 - `resize()` keeps the swapchain at the game window's size. `renderHeight`
-  (`PRISMSHADE_OUTPUT`, from launcher `output_scale`) only toggles `sharpenOutput_`; the
+  (`DAZED_OUTPUT`, from launcher `output_scale`) only toggles `sharpenOutput_`; the
   5-tap unsharp is applied in the final/raw pass at native size rather than rendering
   supersampled. Downscale uses a 4-tap box; the two branches are mutually exclusive.
-  `PRISMSHADE_UI_SCALE` is derived from `present_size` and normally cleared.
+  `DAZED_UI_SCALE` is derived from `present_size` and normally cleared.
 - `import_color()` (`:467`) marks `clientColour_`, opens the shared colour slot on the
   overlay device, validates its descriptor and `MISC_SHARED_KEYEDMUTEX`, acquires key `0`
   with a 6 ms timeout, opens `pairedDepthHandle` once per slot (`R32_FLOAT` SRV for
@@ -334,17 +334,17 @@ in the bridge page:
     `pointScene` + `fullDepthPoint` use direct point loads of both colour and depth.
   - **Own-engine single-pass path (frame generation off):** draw the raw client/capture
     frame + depth into the swapchain, release the client colour key, then call
-    `PrismShadeDrawFrame(swap, device, context, depth, frame)` (`:1834-1843`). The engine
+    `DazedDrawFrame(swap, device, context, depth, frame)` (`:1834-1843`). The engine
     module renders the chain into the swapchain back buffer and then draws the menu
     (`proxy_effects_present`, `windows/proxy/MSProxyEffects.cpp:387-460`). The overlay then
     calls `swap_->Present`.
   - **Manual post-FX frame-generation path:** selected when `frameGeneration_` is true,
-    `drawFrameTo_` (`PrismShadeDrawFrameTo`) is available, and
+    `drawFrameTo_` (`DazedDrawFrameTo`) is available, and
     `ensure_postfx_targets()` succeeds (`:1658`). `postFxTexture_[2]` are typeless
     BGRA/RGBA 8-bit render-target/SRV pairs at the swapchain size. For a new client colour
     frame the overlay draws the raw scene + paired depth into `postFxTarget_[current]`, writes
     `outputDepth_`, releases the client colour key, calls
-    `PrismShadeDrawFrameTo(postFxTexture_[current], engineDepthReady ? outputDepth_ : nullptr,
+    `DazedDrawFrameTo(postFxTexture_[current], engineDepthReady ? outputDepth_ : nullptr,
     frame)`, and lets the engine run the chain in place into that texture. It then presents
     an interpolated frame (`prepare_final(0.5, true)`: cross-fade of `postFxView_[latest]`
     and `postFxView_[previous]`, depth disabled), draws the menu, calls `Present`, then
@@ -361,7 +361,7 @@ in the bridge page:
 - Overlay window/input: layered opaque, click-through (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`
   toggled by input state), owned by the target window, follows client bounds, hides on
   focus loss/minimize/stale data, ignores cloaked/hidden foreground windows, and restores
-  editing state. Menu/overlay communication uses registered message `PrismShade.Overlay`
+  editing state. Menu/overlay communication uses registered message `Dazed.Overlay`
   (`windows/platform/MSWindowsHost.h.in`): input chord, input on/off, frame pacing,
   counters pointer, menu heartbeat, driver depth exposure, depth status, recording.
 - Frame pacing (`windows/overlay/MSFramePacer.h`): Display (refresh rate), Match Game, or
@@ -374,7 +374,7 @@ in the bridge page:
 - **Front end:** `MSEffectCompiler.cpp` uses vendored `third_party/reshadefx/` for
   preprocessing, parsing, reflection and DXBC code generation (`effect_codegen_hlsl.cpp`,
   `effect_codegen_dxbc.cpp`), with D3DCompile (shader model 5.0). `MSEffectIni.cpp` reads
-  and writes `PrismShadeEngine.ini` and PrismShade preset syntax (`Techniques=Name@File.fx`,
+  and writes `DazedEngine.ini` and Dazed preset syntax (`Techniques=Name@File.fx`,
   `TechniqueSorting=...`, per-effect uniform sections). `MSImage.cpp` decodes texture sources
   to RGBA8 via `stb_image`.
 - **Runtime:** `MSEffectRuntime::initialize`, `load_settings_ini`, `load_effects`, `render`
@@ -415,29 +415,29 @@ in the bridge page:
   INI parsing fails on a malformed line rather than silently skipping it.
 - **Engine module host (`windows/proxy/MSProxyEffects.cpp`):**
   - `proxy_effects_init` (`:359`) creates an `MSEffectRuntime`, loads
-    `<module dir>\PrismShadeEngine.ini` (fallback
-    `%LOCALAPPDATA%\PrismShade\PrismShadeEngine.ini`), applies default search paths and
+    `<module dir>\DazedEngine.ini` (fallback
+    `%LOCALAPPDATA%\Dazed\DazedEngine.ini`), applies default search paths and
     `RESHADE_DEPTH_INPUT_IS_REVERSED=1` / `UPSIDE_DOWN=0` / `LOGARITHMIC=0` when the ini is
-    missing/empty, adds `%LOCALAPPDATA%\PrismShade\user-effects\Shaders` and `\Textures` if
-    present, loads `PrismShade.addon` from the same module directory (`load_addon`, `:115`),
-    and calls `PrismShadeMenuInit` with the shared `MSEffectRuntime`, window and
+    missing/empty, adds `%LOCALAPPDATA%\Dazed\user-effects\Shaders` and `\Textures` if
+    present, loads `Dazed.addon` from the same module directory (`load_addon`, `:115`),
+    and calls `DazedMenuInit` with the shared `MSEffectRuntime`, window and
     device/context. `MSEffectRuntime` compiles effects on a worker thread; until ready,
     `proxy_effects_present` still lets the menu draw and the overlay keep presenting.
   - `proxy_effects_present` (`:387`) renders the engine on the back buffer (when effects are
     enabled and ready), then calls `menu_render(backbuffer)`; `proxy_effects_render_to`
     (`:462`) runs the chain into a supplied target without drawing the menu or presenting.
-  - `windows/proxy/MSDxgiProxy.cpp:788-821` exports `PrismShadeInitEngine`,
-    `PrismShadeDrawFrame`, `PrismShadeDrawFrameTo`, `PrismShadeDrawMenu`,
-    `PrismShadeShutdownEngine`, `PrismShadeUsesDepth`, plus test seams. `windows/CMakeLists.txt`
-    copies the proxy DLL to `PrismShadeEngine.dll` beside the overlay; the kit also carries
+  - `windows/proxy/MSDxgiProxy.cpp:788-821` exports `DazedInitEngine`,
+    `DazedDrawFrame`, `DazedDrawFrameTo`, `DazedDrawMenu`,
+    `DazedShutdownEngine`, `DazedUsesDepth`, plus test seams. `windows/CMakeLists.txt`
+    copies the proxy DLL to `DazedEngine.dll` beside the overlay; the kit also carries
     `dxgi.dll`. The overlay's `hostEngine` load checks a loaded `dxgi.dll` exporting
-    `PrismShadeInitEngine` first, then falls back to `PrismShadeEngine.dll` beside
+    `DazedInitEngine` first, then falls back to `DazedEngine.dll` beside
     `overlay.exe` (`MSWindowsOverlay.cpp:1130-1154`). The same module is intentionally not
     installed into the Roblox folder by the launcher; the stub is the client-side component.
-  - `MSProxyEffects` logs engine lifecycle to `%TEMP%\prismshade-engine.txt`.
+  - `MSProxyEffects` logs engine lifecycle to `%TEMP%\dazed-engine.txt`.
   - The older `windows/proxy/MSDxgiProxy.cpp` hooks (`hook_present`, `hook_set_shader`,
     factory hooks, `MSProxyDepth`) remain for the proxy/external/legacy routes and tests.
-    `overlay_process()` refuses Proxy hooks in the overlay process (`PrismShadeOverlayDepthView`
+    `overlay_process()` refuses Proxy hooks in the overlay process (`DazedOverlayDepthView`
     export detection, `:402-410`); the overlay uses the explicit engine exports instead.
   - Proxy depth and staging: a `TEXTURE2DMS` source is accepted and resolved through the
     shader resolve, not rejected. Staging is double-buffered and mapped with
@@ -450,29 +450,29 @@ in the bridge page:
 
 ## 6. Menu and add-on compatibility
 
-`windows/addon/` builds `PrismShade.addon` with the `PrismShadeMenuHost` exports
+`windows/addon/` builds `Dazed.addon` with the `DazedMenuHost` exports
 (`windows/addon/MSMenuHost.h`):
 
-- `PrismShadeMenuInit`, `PrismShadeMenuShutdown`, `PrismShadeMenuRender`,
-  `PrismShadeMenuReleaseTargets`, `PrismShadeMenuOpen`, `PrismShadeMenuToggle`
+- `DazedMenuInit`, `DazedMenuShutdown`, `DazedMenuRender`,
+  `DazedMenuReleaseTargets`, `DazedMenuOpen`, `DazedMenuToggle`
   (`MSMenuHost.cpp:167-339`).
 - `MSMenuHost.cpp` creates an ImGui context and Win32/DX11 backends on the overlay's
   window/device/context, subclasses the window WndProc, loads fonts (`MSMenuHost.cpp:124-150`:
   Segoe UI or the ImGui default, plus `fonts\fontawesome-webfont.ttf` from the add-on/kit
   folder merged when present), and registers the overlay hotkey from `[INPUT] KeyOverlay` in
-  `PrismShadeEngine.ini` (default `36`, `VK_HOME`). `PrismShadeMenuRender` renders
-  `prismshade::menu::draw_overlay`, saves/restores target/viewport, and draws onto the
+  `DazedEngine.ini` (default `36`, `VK_HOME`). `DazedMenuRender` renders
+  `dazed::menu::draw_overlay`, saves/restores target/viewport, and draws onto the
   supplied back-buffer texture.
 - The ported menu (`MSMenu.cpp`, `MSMenuShell.cpp`, `MSMenuTheme.cpp`, `MSMenuModel.cpp`,
   `MSMenuPrefs.cpp`, `MSEffectFiles.cpp`, `MSSystemStats.cpp`, `MSWidgets.cpp`,
-  `MSMenuGrain.h`) calls the local `prism::` API in `MSCompat.cpp/.h`; `third_party/prism-api`
+  `MSMenuGrain.h`) calls the local `dazed::` API in `MSCompat.cpp/.h`; `third_party/dazed-api`
   is no longer present. `MSCompat` implements techniques, uniforms, presets, annotations,
-  config file (`PrismShadeEngine.ini`), log (`%TEMP%\prismshade-menu.log`), and device
+  config file (`DazedEngine.ini`), log (`%TEMP%\dazed-menu.log`), and device
   resource helpers over `MSEffectRuntime`. Texture-variable enumeration, texture bindings,
   screenshot saving, and `open_overlay` are intentionally stubbed (`MSCompat.cpp:475-503`,
   `:775-861`): the advanced ReShade-hosted window and texture-variable UI do not exist on
   this path.
-- Menu state/preferences live in `PrismShade.ini` beside the add-on; `Session.ini` supplies
+- Menu state/preferences live in `Dazed.ini` beside the add-on; `Session.ini` supplies
   `snow=1` and accent/session values. Pages are Effects, Performance, Settings, About, and
   DLSS 5 only when the feeder files are present. The overlay uses the menu's posted
   `OverlayInputChord`/`OverlayInputOn`/`OverlayInputOff`, `OverlayFramePacing`,
@@ -480,13 +480,13 @@ in the bridge page:
 - Uniform widgets follow the uniform's signedness (`as_int` for signed, `as_uint` for
   unsigned). Effect import is atomic and polled from `draw_overlay`, so a half-written
   file is never listed. Key matching uses the full chord, not just the last key. Menu
-  preferences own the `PrismShadeRealDepth` and `PrismShadeMeasuredFov` switches and seed
+  preferences own the `DazedRealDepth` and `DazedMeasuredFov` switches and seed
   them from the preset on load; the engine does not re-override them every frame.
 - The legacy overlay `resolve_addon_api()` lookup and its
-  `PrismShadeAddonRenderEffects`/`EffectsEnabled`/`EffectsRuns` branches were removed in
-  the optimisation pass; the current add-on exports only the `PrismShadeMenu*` functions
+  `DazedAddonRenderEffects`/`EffectsEnabled`/`EffectsRuns` branches were removed in
+  the optimisation pass; the current add-on exports only the `DazedMenu*` functions
   above. The manual post-FX frame-generation path is selected by
-  `PrismShadeDrawFrameTo` from the engine module, and `FRAME` no longer emits the old
+  `DazedDrawFrameTo` from the engine module, and `FRAME` no longer emits the old
   `FX runs=` field.
 
 ## 7. Offsets: cache, harvest, use
@@ -496,15 +496,15 @@ in the bridge page:
   the live OM route (`om_anchor_slot = 53`, `om_forward_slot = 33`, `om_table_object`,
   `om_clear_rva`, `om_forward_rva`), `present_rva`, `swapchain_object`, `wrapper_object`,
   `wrapper_table_rva`. Format 1-3 files still load, missing keys read 0.
-- `prismshade-injector.exe dump <pid> [outdir]` (`windows/loaders/MSWindowsInjector.cpp:660`)
+- `dazed-injector.exe dump <pid> [outdir]` (`windows/loaders/MSWindowsInjector.cpp:660`)
   calls `dump_offsets()` (`MSManualMap.cpp:2866`). It is read-only: reads the client's
   modules and bridge page when present (live route), otherwise falls back to a bounded
   swapchain/wrapper reference scan; writes `offsets.json`, `offsets.h`, and with default
   `shipKit=true` copies kit binaries into `<outdir>\bin`. Default outdir is
   `offsets-<pid>` beside the injector. It returns failure when `om_forward_rva == 0`.
-  OM slot numbers are written and read in decimal; `prismshade_loader_bounds` round-trips
+  OM slot numbers are written and read in decimal; `dazed_loader_bounds` round-trips
   them through a dump and a load to catch a base mix-up.
-- Cache location: `%LOCALAPPDATA%\PrismShade\offsets\<TimeDateStamp:08x>-<SizeOfImage:x>\offsets.json`;
+- Cache location: `%LOCALAPPDATA%\Dazed\offsets\<TimeDateStamp:08x>-<SizeOfImage:x>\offsets.json`;
   the same key format is implemented in `launcher/src-tauri/src/offsets.rs:37-39`,
   `windows/external/MSExternalDepth.cpp:611-617`, and `windows/loaders/MSManualMap.cpp:2999+`.
 - Launcher UI: `offsets_status()` checks the installed Roblox client's PE identity against
@@ -513,13 +513,13 @@ in the bridge page:
   waits for `bridge_is_live(pid) && is_armed(pid)` (up to 25 x 2 s), runs `dump` for the
   running client (or boots one when none is open), retries once, and leaves the client
   running.
-- Consuming offsets: `manual_map_pid` reads `PRISMSHADE_OFFSETS` and validates
+- Consuming offsets: `manual_map_pid` reads `DAZED_OFFSETS` and validates
   `offsets_match_build` (client size + timestamp) before applying them (`MSManualMap.cpp:3769-3789`,
   `3099`); a mismatched file is rejected. The `external` host auto-harvests offsets before its
   map (`MSExternalDepth.cpp:1072-1079`, `630-686`), with `no-auto-offsets.txt` beside the host
   disabling it; it drops entries that fail to dump. The current launcher `mapdisguised` /
   `patchom` path resolves the live table/bridge directly and does not depend on
-  `PRISMSHADE_OFFSETS`; the offset cache is the launcher's update/status data and the
+  `DAZED_OFFSETS`; the offset cache is the launcher's update/status data and the
   legacy/manual/external routes' build-specific data.
 
 ## 8. Build, package and give-out
@@ -536,7 +536,7 @@ in the bridge page:
     `ctest --test-dir out/windows-x64 -C Release --output-on-failure`, and
     `py -3 tools/verify_repository.py --root .`. The MSVC Windows CTest set currently has
     44 entries (40 Windows CMake tests excluding the MinGW-only capture-dispatch test, plus
-    4 engine tests) with `PRISMSHADE_ALLOW_PIPE_PUBLISHER=ON` (42 with it off); old 21/22/39 counts are stale. `verify_repository.py`
+    4 engine tests) with `DAZED_ALLOW_PIPE_PUBLISHER=ON` (42 with it off); old 21/22/39 counts are stale. `verify_repository.py`
     is green on tracked files with named warnings (tracked key material among them), so
     no claim in this file rests on a checker that was red.
   - `windows build` / `windows test` / `windows package` / `windows launcher` are the other
@@ -545,25 +545,25 @@ in the bridge page:
     and builds the Tauri installer.
   - `-Nvidia` switches the output folder and overlay name to `eurotrucks2.exe` for the
     filename experiment.
-- **Standalone engine** (`windows/engine/CMakeLists.txt`): `prismfx` static library,
-  `prismfx-compile`, `prismfx-runtime-test`, `prismfx-alignment-test`, CTest entries
-  `fx_compile_sample`, `fx_runtime_offscreen`, `fx_alignment`, `prismshade_steady`. Build/test commands are in
+- **Standalone engine** (`windows/engine/CMakeLists.txt`): `dazedfx` static library,
+  `dazedfx-compile`, `dazedfx-runtime-test`, `dazedfx-alignment-test`, CTest entries
+  `fx_compile_sample`, `fx_runtime_offscreen`, `fx_alignment`, `dazed_steady`. Build/test commands are in
   `windows/engine/README.md` (`cmake -S windows/engine -B out/engine-build ...`).
 - **Current single-file give-out** (`tools/build-spoofed.ps1`):
-  - Configures/builds the spoof tree (`-DPRISMSHADE_SPOOF=ON -DPRISMSHADE_PROTECT=ON`) for
-    `overlay injector prismshade-logview`, matching `PRISMSHADE_PAYLOAD_KEY`/log key. The
+  - Configures/builds the spoof tree (`-DDAZED_SPOOF=ON -DDAZED_PROTECT=ON`) for
+    `overlay injector dazed-logview`, matching `DAZED_PAYLOAD_KEY`/log key. The
     guard runs last, after scrub, obfuscate and signing: `tools/pe_guard.py` seals the
     code section (located by `IMAGE_SCN_CNT_CODE`, not by name), then
     `tools/pe_guard.py --check` must report `armed=yes` for `eurotrucks2.exe` and
     `injector.exe`, and the build fails otherwise. A protector that owns image integrity
     replaces this step.
-  - Configures/builds the plain tree for `PrismShadeDepthStub`, `PrismShadeAddon`,
-    `prismshade-injector` (so the kit gets fresh stub, add-on and depth host).
+  - Configures/builds the plain tree for `DazedDepthStub`, `DazedAddon`,
+    `dazed-injector` (so the kit gets fresh stub, add-on and depth host).
   - Stages the kit from `out/windows-x64/artifacts` / `out/windows-x64/Release` plus assets:
-    `prismshade-injector.exe`, `prismshade-depth.exe`, `prismshade-depth-host.exe`,
-    `prismshade-render.exe`, `PrismShadeRuntime.dll`, loader fixtures, `graphics_cache.dll`,
-    `PrismShade.addon`, `PrismShadeEngine.dll`, `dxgi.dll`, `PrismShade.ini`,
-    `PrismShadePreset.ini`, `PrismShadeEngine.ini` (assets), `PrismShadeProducer.dll`,
+    `dazed-injector.exe`, `dazed-depth.exe`, `dazed-depth-host.exe`,
+    `dazed-render.exe`, `DazedRuntime.dll`, loader fixtures, `graphics_cache.dll`,
+    `Dazed.addon`, `DazedEngine.dll`, `dxgi.dll`, `Dazed.ini`,
+    `DazedPreset.ini`, `DazedEngine.ini` (assets), `DazedProducer.dll`,
     `windows-kit.json`; replaces the overlay/controller with the spoofed
     `eurotrucks2.exe`/`injector.exe`; copies VC++ runtime DLLs, starter shaders/root
     library, fonts and licenses; removes `Zeal_RimLight.fx` (copyright) and key-like files;
@@ -571,13 +571,13 @@ in the bridge page:
     hard error, not a warning, and the assembled kit must pass
     `tools/verify_distribution.py` (required files, forbidden extensions, hashes) before it
     is zipped.
-  - `-Portable` writes `out/spoofed/PrismShade/` loose kit + `PrismShade.exe` and
-    `PrismShade-portable.zip`.
+  - `-Portable` writes `out/spoofed/Dazed/` loose kit + `Dazed.exe` and
+    `Dazed-portable.zip`.
   - Default path builds the launcher (`npm run tauri -- build --no-bundle [--features spoof]`),
     zips the kit, encrypts with `payload_crypt.exe` (unless `-NoEncrypt`) into `kit.psa`, embeds
     it as a `.pskit` PE section with `tools/embed_payload.py`, optionally signs, and builds the
-    NSIS installer (`tools/spoofed-installer.nsi`) into `out/spoofed/PrismShade-Setup.exe` plus
-    `PrismShade.exe`, `README.txt`, `licenses`. The version comes from
+    NSIS installer (`tools/spoofed-installer.nsi`) into `out/spoofed/Dazed-Setup.exe` plus
+    `Dazed.exe`, `README.txt`, `licenses`. The version comes from
     `launcher/src-tauri/tauri.conf.json`, the one version source for the payload and the
     setup. `-SkipWindows` / `-SkipLauncher` reuse prior
     outputs; `-NoGuard` uses the plain tree and no spoof hooks; `-Thumbprint` signs
@@ -585,10 +585,10 @@ in the bridge page:
     exported as a PFX). `-NoEncrypt` ships the kit unencrypted and guards its own cleanup so
     it does not remove a `$null` path.
   - `tools/build-single-exe.ps1` is the older C# bootstrap wrapper path for a ZIP (outputs
-    `PrismShade.exe` with embedded ZIP and `.sha256`); `tools/test-single-exe.ps1` tests
+    `Dazed.exe` with embedded ZIP and `.sha256`); `tools/test-single-exe.ps1` tests
     extraction, hashes, repair, and preset/effect preservation against
-    `%LOCALAPPDATA%\PrismShade\bootstrap-last-run.json`. `tools/build-zip.sh` is the macOS/Linux
-    MinGW cross-build path producing `out/PrismShade-Windows-x64.zip` and verifying with
+    `%LOCALAPPDATA%\Dazed\bootstrap-last-run.json`. `tools/build-zip.sh` is the macOS/Linux
+    MinGW cross-build path producing `out/Dazed-Windows-x64.zip` and verifying with
     `tools/verify_distribution.py`.
   - `tools/verify_distribution.py` requires the kit's binary/asset manifest entries and
     matching hashes/archive contents; `tools/test_distribution.py` and
@@ -596,7 +596,7 @@ in the bridge page:
   - The NSIS installer (`tools/spoofed-installer.nsi`) installs the new launcher over the
     old one before deleting anything, so a failed write leaves the old install intact. It
     stops only processes whose executable path is under the install folder or
-    `%LOCALAPPDATA%\PrismShade`, matched by path and PID and excluding itself, never by
+    `%LOCALAPPDATA%\Dazed`, matched by path and PID and excluding itself, never by
     image name alone. Its version is the same `tauri.conf.json` value.
 
 Known release blocker: key material is still tracked in the index
@@ -607,29 +607,29 @@ Signing uses a certificate thumbprint from the user's store, never a PFX export.
 ## 9. Tests and diagnostics
 
 - **CTest in `windows/CMakeLists.txt`** (source of truth for the current list; counts in old
-  docs are stale): portable checks include `prismshade_windows_contract`,
-  `prismshade_depth_packet`, `prismshade_color_packet`, `prismshade_frame_pacer`,
-  `prismshade_overlay_launch`, `prismshade_capture_policy`, `prismshade_control`,
-  `prismshade_menu_model`, `prismshade_material_color`, `prismshade_color_scale`,
-  `prismshade_depth_codec`, `prismshade_loader_preflight`, `prismshade_input_shortcut`,
-  `prismshade_overlay_window`, `prismshade_process_log`, `prismshade_logcrypt`,
-  `prismshade_fixture_shutdown`, plus Python repository coverage/package/fixture checks.
-  Newer portable entries: `prismshade_protect`, `prismshade_bridge_layout`,
-  `prismshade_loader_bounds`, `prismshade_runtime_host` (only with the pipe publisher on),
-  and `prismshade_spoof_self` / `prismshade_spoof_guarded` in spoof builds. With
+  docs are stale): portable checks include `dazed_windows_contract`,
+  `dazed_depth_packet`, `dazed_color_packet`, `dazed_frame_pacer`,
+  `dazed_overlay_launch`, `dazed_capture_policy`, `dazed_control`,
+  `dazed_menu_model`, `dazed_material_color`, `dazed_color_scale`,
+  `dazed_depth_codec`, `dazed_loader_preflight`, `dazed_input_shortcut`,
+  `dazed_overlay_window`, `dazed_process_log`, `dazed_logcrypt`,
+  `dazed_fixture_shutdown`, plus Python repository coverage/package/fixture checks.
+  Newer portable entries: `dazed_protect`, `dazed_bridge_layout`,
+  `dazed_loader_bounds`, `dazed_runtime_host` (only with the pipe publisher on),
+  and `dazed_spoof_self` / `dazed_spoof_guarded` in spoof builds. With
   `BUILD_TESTING=ON` and the pipe publisher on the MSVC set is 44 entries (42 with it
   off); the 8 `windows_*_control` tests need an elevated shell and return Win32 error 740
   when run unelevated.
-  Windows GPU controls include `prismshade_windows_gpu_control`,
-  `prismshade_windows_automatic_control`, `prismshade_windows_observation_control`,
-  `prismshade_windows_manual_control`, `prismshade_windows_capture_preflight_control`,
-  `prismshade_windows_loader_control`,
-  `prismshade_windows_restricted_loader_control`,
-  `prismshade_windows_window_capture_control`, `prismshade_stub_self`,
-  `prismshade_color_ring`, `prismshade_overlay_manual`, `prismshade_proxy_self`,
-  `prismshade_sky_cluster`, `menu_host_offscreen`, `proxy_host_offscreen`,
-  `proxy_effects_offscreen`, and `prismshade_windows_capture_dispatch` on MinGW.
-  `prismshade_overlay_manual` (`windows/tests/MSOverlayManualTest.cpp`) is the offscreen
+  Windows GPU controls include `dazed_windows_gpu_control`,
+  `dazed_windows_automatic_control`, `dazed_windows_observation_control`,
+  `dazed_windows_manual_control`, `dazed_windows_capture_preflight_control`,
+  `dazed_windows_loader_control`,
+  `dazed_windows_restricted_loader_control`,
+  `dazed_windows_window_capture_control`, `dazed_stub_self`,
+  `dazed_color_ring`, `dazed_overlay_manual`, `dazed_proxy_self`,
+  `dazed_sky_cluster`, `menu_host_offscreen`, `proxy_host_offscreen`,
+  `proxy_effects_offscreen`, and `dazed_windows_capture_dispatch` on MinGW.
+  `dazed_overlay_manual` (`windows/tests/MSOverlayManualTest.cpp`) is the offscreen
   control for the paired shared colour/depth -> raw pass -> engine manual post-FX chain ->
   processed output / idle reuse / cropped scene-rect path.
 - **Pair diagnostic** (`tools/diag/pair-align.cpp`, README `tools/diag/README.md`):
@@ -644,12 +644,12 @@ Signing uses a certificate thumbprint from the user's store, never a PFX export.
   `COLOUR bridge=live|absent`, `SYNC ... pair=delayed|presented|previous changes=...`,
   `FRAME ... frame-gen=... frame-gen-now=... paired=1 depth-sampled=1`,
   `IMPORT calls/ok/busy`, `CAPTURE ...`.
-- **Stub/depth diagnostics**: depth handoff file `%TEMP%\prismshade-bridge-<pid>.txt`,
-  `%TEMP%\prismshade-engine.txt`, `%TEMP%\prismshade-menu.log`, depth supervisor log,
-  `logs\depth-<pid>.log`; `PRISMSHADE_DEPTH_DIAG=1` in the stub is read from the client's
+- **Stub/depth diagnostics**: depth handoff file `%TEMP%\dazed-bridge-<pid>.txt`,
+  `%TEMP%\dazed-engine.txt`, `%TEMP%\dazed-menu.log`, depth supervisor log,
+  `logs\depth-<pid>.log`; `DAZED_DEPTH_DIAG=1` in the stub is read from the client's
   environment, but the launcher's `patchom` route does not propagate a host env var into the
   client, so it is not effective there. Pass-order recording is enabled by the menu's
-  `Record pass order` setting (`%TEMP%\prismshade-pass-order.flag`).
+  `Record pass order` setting (`%TEMP%\dazed-pass-order.flag`).
 
 ## 10. Known limits and unverified items
 
@@ -660,18 +660,18 @@ Signing uses a certificate thumbprint from the user's store, never a PFX export.
   pairing (`pair=delayed`) with mock-client validation during development and failure
   guards, but it is not covered by an automated CTest and no live `pair-align`
   measurement after `3fe34be` is recorded in this repository; `pair=delayed` is not
-  live-verified here. `prismshade_overlay_manual` covers the overlay raw/manual path, not
+  live-verified here. `dazed_overlay_manual` covers the overlay raw/manual path, not
   the stub delayed-pairing code. The prediction in the measurement document
   (`DIFFLAG +0`) is not a live-verified result for `3fe34be`.
 - **Frame generation:** 50/50 cross-fade between two processed frames, capped at 2x, not
   motion-compensated; fast motion shows ghosting. With the own engine, the manual post-FX
   path runs the chain once per new client frame with that frame's paired depth and only
   cross-fades already-processed frames; duplicate/idle menu draws reuse the last processed
-  frame. This path is selected only when `PrismShadeDrawFrameTo` is present and
+  frame. This path is selected only when `DazedDrawFrameTo` is present and
   `ensure_postfx_targets()` succeeds; otherwise the own-engine entry disables interpolation.
   No live measurement of the 2026-12-19 manual path is recorded in this repository.
 - **Output scaling:** the overlay swapchain stays at client/window size; `outputHeight` only
-  enables 5-tap sharpening at native size. It is not supersampling. `PRISMSHADE_UI_SCALE` is
+  enables 5-tap sharpening at native size. It is not supersampling. `DAZED_UI_SCALE` is
   normally cleared.
 - **Engine/colour format:** sample/target source images decode to RGBA8; inputs requiring
   RGBA16F/R32F precision sample the same 8-bit values. The engine's default settings report
@@ -681,7 +681,7 @@ Signing uses a certificate thumbprint from the user's store, never a PFX export.
   stub's shader pass before the overlay sees it; a multisampled depth passed directly to
   `MSEffectRuntime` is not resolved. Input-driven special uniforms and screenshots are not
   wired (menu `save_screenshot` is a no-op).
-- **Legacy / fallback paths:** `PrismShadeRuntime.dll` and the MinHook pipe publishers,
+- **Legacy / fallback paths:** `DazedRuntime.dll` and the MinHook pipe publishers,
   `windows/external` external-depth/raster, the `client/` prebuilt folder, and window capture
   fallback remain in the tree/some kits but are not the current launcher path. Window capture
   has no paired client depth; it is a fallback when the bridge colour is absent.
@@ -695,8 +695,8 @@ Signing uses a certificate thumbprint from the user's store, never a PFX export.
 - **Under-UI:** the scene handshake has no automated end-to-end test; it needs a live client
   and overlay. The bridge-layout test checks its regions, not the round trip.
 - **Menu compat gaps:** `MSCompat` stubs texture-variable enumeration/bindings, screenshots,
-  and `open_overlay`; there is no external PrismShade advanced window or legacy add-on host.
-  The legacy optional `PrismShadeAddonRenderEffects`/`EffectsEnabled`/`EffectsRuns` symbols
+  and `open_overlay`; there is no external Dazed advanced window or legacy add-on host.
+  The legacy optional `DazedAddonRenderEffects`/`EffectsEnabled`/`EffectsRuns` symbols
   are neither exported nor looked up by the current overlay.
 
 ## 11. Historical / superseded documents

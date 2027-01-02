@@ -22,7 +22,7 @@
 #include <cstring>
 #include <cwctype>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 namespace {
 
@@ -38,7 +38,7 @@ std::wstring to_lower_copy(const wchar_t *value)
 
 sl::float4x4 to_streamline_matrix_transposed(const float colMajorRowStorage[16])
 {
-   // PrismShade stores 4x4 matrices in row-major memory for column-vector
+   // Dazed stores 4x4 matrices in row-major memory for column-vector
    // multiplication (clip = M * world). Streamline uses row-vector
    // multiplication (clip = world * M_sl), which is the transpose of M.
    sl::float4x4 m{};
@@ -115,7 +115,7 @@ const char *sl_result_name(sl::Result result)
 bool create_system_dxgi_factory2(Microsoft::WRL::ComPtr<IDXGIFactory2> &factory, std::string *error)
 {
    // Load CreateDXGIFactory2 directly from System32\dxgi.dll so Streamline's
-   // D3D12 swapchain factory does not collide with PrismShade's local dxgi.dll
+   // D3D12 swapchain factory does not collide with Dazed's local dxgi.dll
    // proxy sitting beside the overlay executable.
    wchar_t sysDir[MAX_PATH]{};
    const UINT len = GetSystemDirectoryW(sysDir, MAX_PATH);
@@ -482,7 +482,7 @@ constexpr std::uint8_t kNvngxMfgValidatorPatchedPattern[] = {
 bool should_force_nvngx_mfg(const DXGI_ADAPTER_DESC &desc, bool &explicitSetting)
 {
    wchar_t value[32]{};
-   const DWORD length = GetEnvironmentVariableW(L"PRISMSHADE_DLSSG_FORCE_MFG",
+   const DWORD length = GetEnvironmentVariableW(L"DAZED_DLSSG_FORCE_MFG",
       value, static_cast<DWORD>(std::size(value)));
    if (length > 0 && length < std::size(value)) {
       const std::wstring setting = to_lower_copy(value);
@@ -2188,7 +2188,7 @@ bool build_streamline_constants(const CameraState &current, const CameraState &p
 std::filesystem::path default_framegen_plugin_dir()
 {
    wchar_t envPath[MAX_PATH * 2]{};
-   const DWORD envLen = GetEnvironmentVariableW(L"PRISMSHADE_FRAMEGEN_DIR", envPath,
+   const DWORD envLen = GetEnvironmentVariableW(L"DAZED_FRAMEGEN_DIR", envPath,
       static_cast<DWORD>(std::size(envPath)));
    if (envLen > 0 && envLen < std::size(envPath)) {
       return std::filesystem::path(envPath);
@@ -2197,7 +2197,7 @@ std::filesystem::path default_framegen_plugin_dir()
    const DWORD exeLen = GetModuleFileNameW(nullptr, exePath,
       static_cast<DWORD>(std::size(exePath)));
    if (exeLen > 0 && exeLen < std::size(exePath)) {
-      const std::filesystem::path beside = std::filesystem::path(exePath).parent_path() / L"prismshade-framegen";
+      const std::filesystem::path beside = std::filesystem::path(exePath).parent_path() / L"dazed-framegen";
       std::error_code ec;
       const auto has_runtime = [&](const std::filesystem::path &dir) {
          return std::filesystem::is_regular_file(dir / L"sl.interposer.dll", ec)
@@ -2211,14 +2211,14 @@ std::filesystem::path default_framegen_plugin_dir()
          static_cast<DWORD>(std::size(localAppData)));
       if (localLen > 0 && localLen < std::size(localAppData)) {
          const std::filesystem::path persistent =
-            std::filesystem::path(localAppData) / L"PrismShade" / L"prismshade-framegen";
+            std::filesystem::path(localAppData) / L"Dazed" / L"dazed-framegen";
          if (has_runtime(persistent)) {
             return persistent;
          }
       }
       return beside;
    }
-   return std::filesystem::path(L"prismshade-framegen");
+   return std::filesystem::path(L"dazed-framegen");
 }
 
 std::unique_ptr<IFrameGenBackend> create_passthrough_backend()
@@ -2236,4 +2236,4 @@ std::unique_ptr<IFrameGenBackend> create_fsr31_backend(const std::filesystem::pa
    return std::make_unique<Fsr31Backend>(pluginDirectory);
 }
 
-}  // namespace prismshade::windows
+}  // namespace dazed::windows

@@ -3,7 +3,7 @@
 
 #include <algorithm>
 
-namespace prismshade::menu {
+namespace dazed::menu {
 
 namespace {
 const Palette *g_active_palette = nullptr;

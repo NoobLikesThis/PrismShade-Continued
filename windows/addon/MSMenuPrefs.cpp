@@ -18,7 +18,7 @@
 #include <windows.h>
 #endif
 
-namespace prismshade::menu {
+namespace dazed::menu {
 
 namespace {
 
@@ -758,7 +758,7 @@ bool same_prefs(const Prefs &left, const Prefs &right)
 
 namespace {
 
-constexpr std::string_view kPresetSettingsHeader = "[PrismShade.Settings]";
+constexpr std::string_view kPresetSettingsHeader = "[Dazed.Settings]";
 
 std::string strip_preset_settings_section(std::string_view text)
 {

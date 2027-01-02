@@ -1,3 +1,3 @@
 @echo off
-title PrismShade - live step: decode only
+title Dazed - live step: decode only
 call "%~dp0run-live-elevated.cmd" decode

@@ -38,7 +38,7 @@ DANS_MARKER = b"DanS"
 # logs "initialization was not successful" and the menu never appears.
 DEBUG_DIRECTORY_INDEX = 6
 
-# Strings that give a reader a foothold.  ``PrismShade`` and the log path are
+# Strings that give a reader a foothold.  ``Dazed`` and the log path are
 # product identity; ``.pdb`` and ``Rich`` are toolchain identity.
 # Only identifiers that mean something here.  "Rich" and "MSVC" appear as
 # ordinary bytes inside .rdata on a legitimately stripped image, so the Rich

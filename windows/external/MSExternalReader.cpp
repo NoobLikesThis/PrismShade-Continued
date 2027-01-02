@@ -5,7 +5,7 @@
 #include <cstdio>
 #include <string>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 namespace {
 
 // A depth frame is a few megabytes; anything at or above this is a bug in the

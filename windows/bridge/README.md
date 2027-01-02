@@ -15,10 +15,10 @@ overlay and diagnostics. The page is 1 MiB (`kBridgeBytes` in
 switches sit at `0x308`..`0x328`, below the identity word, because `0x380`.. are
 shared-depth record fields.
 
-- `MSDepthStub.cpp` is mapped by `prismshade-injector.exe mapdisguised` and its
+- `MSDepthStub.cpp` is mapped by `dazed-injector.exe mapdisguised` and its
   hooks are seeded/installed from outside by `patchom` (or by the stub's
   `DxCacheStartThread` entry point during bring-up). The stub writes into a
-  host-allocated bridge page; `%TEMP%\prismshade-bridge-<pid>.txt` holds
+  host-allocated bridge page; `%TEMP%\dazed-bridge-<pid>.txt` holds
   `bridgeBase bridgeSize swapchainObject` so the overlay and `pair-align` can
   find it without touching the client.
 - **Colour ring:** 8 slots of `D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX` textures.
@@ -61,7 +61,7 @@ the colour identity words, GPU handoff words, paired depth handle and colour
 frame id before accepting a frame. Accepted frames are queued (4 deep) and
 logged as `COLOUR`, `ALIGN` and `SYNC ... pair=...` lines.
 
-## Older diagnostic path (historical, still compiled for `PrismShadeRuntime.dll`)
+## Older diagnostic path (historical, still compiled for `DazedRuntime.dll`)
 
 The rest of this directory belongs to the earlier in-process runtime and pipe
 diagnostic route and is not the current launcher path:

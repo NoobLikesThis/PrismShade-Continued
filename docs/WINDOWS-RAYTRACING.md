@@ -1,6 +1,6 @@
-# Windows PrismShade — Hardware Ray Tracing Architecture
+# Windows Dazed — Hardware Ray Tracing Architecture
 
-PrismShade's Windows ray tracer is a **D3D12 DXR 1.1 Inline RayQuery** engine (`MSRayTracing`) that runs inside the overlay's D3D12 interop presenter (`MSInteropPresenter`). Because PrismShade sits outside Roblox's internal scene graph and does not receive raw game meshes, it reconstructs a **live + persistent world-space 3D triangle representation** from Roblox's colour buffer, reversed-Z depth buffer, motion vectors, and real camera matrices, then traces reflections and diffuse GI/AO on hardware RT Cores.
+Dazed's Windows ray tracer is a **D3D12 DXR 1.1 Inline RayQuery** engine (`MSRayTracing`) that runs inside the overlay's D3D12 interop presenter (`MSInteropPresenter`). Because Dazed sits outside Roblox's internal scene graph and does not receive raw game meshes, it reconstructs a **live + persistent world-space 3D triangle representation** from Roblox's colour buffer, reversed-Z depth buffer, motion vectors, and real camera matrices, then traces reflections and diffuse GI/AO on hardware RT Cores.
 
 ---
 
@@ -29,7 +29,7 @@ flowchart TD
 - **Adaptive diagonal splitting & silhouette cutting:** For each quad, the shader checks depth discontinuities between corners and chooses the cleaner diagonal; triangles spanning a depth jump (e.g. avatar edge over distant floor/sky) are written with a quiet-NaN vertex sentinel, which DXR 1.1 treats as **inactive primitives** so they never create stretched "curtain" polygons or block rays.
 
 ### B. 8-Slot Persistent World-Space Keyframe BLAS/TLAS Ring
-Screen-space reflections disappear as soon as geometry leaves the screen or you look up. PrismShade solves this by maintaining an **8-slot hardware BVH ring** in world space:
+Screen-space reflections disappear as soon as geometry leaves the screen or you look up. Dazed solves this by maintaining an **8-slot hardware BVH ring** in world space:
 - **Slot 0 (Live Frame, mask `0x01`):** Rebuilt every frame with `PREFER_FAST_BUILD` and traced with `RAY_FLAG_FORCE_OPAQUE` (100% fixed-function RT Core hardware, zero shader callbacks).
 - **Slots 1–7 (Cached World Keyframes, mask `0x02`):** Whenever the camera moves or rotates past a threshold, the current depth mesh + half-res colour snapshot (`CopyKeyframeColour`) is promoted into a persistent `PREFER_FAST_TRACE` BLAS slot.
 - All active slots are combined into a single **TLAS** (`SceneBVH`) each frame, giving rays real 3D world geometry behind the camera, above the frustum, and behind occluders.
@@ -72,13 +72,13 @@ When running Under-UI effects, `MSInteropPresenter` exports the denoised reflect
 
 ## 4. Requirements, Files & Rebuilding Shaders
 
-- **Hardware Requirement:** DirectX 12 GPU supporting **DXR Tier 1.1** (`D3D12_RAYTRACING_TIER_1_1` for inline `RayQuery` in `cs_6_5` compute shaders). On unsupported GPUs, `RayTracingRenderer::initialize` cleanly reports unavailable and PrismShade falls back to normal screen-space effects with zero crashes.
+- **Hardware Requirement:** DirectX 12 GPU supporting **DXR Tier 1.1** (`D3D12_RAYTRACING_TIER_1_1` for inline `RayQuery` in `cs_6_5` compute shaders). On unsupported GPUs, `RayTracingRenderer::initialize` cleanly reports unavailable and Dazed falls back to normal screen-space effects with zero crashes.
 - **Key Source Files:**
-  - Host & D3D12 BVH/TLAS/pipeline orchestration: [MSRayTracing.h](file:///C:/Users/Kai/windows%20prismshade%20new%20engine/windows/overlay/MSRayTracing.h), [MSRayTracing.cpp](file:///C:/Users/Kai/windows%20prismshade%20new%20engine/windows/overlay/MSRayTracing.cpp)
-  - All 12 SM 6.5 HLSL kernels: [MSRayTracing.hlsl](file:///C:/Users/Kai/windows%20prismshade%20new%20engine/windows/overlay/shaders/MSRayTracing.hlsl)
-  - Embedded precompiled DXIL bytecode (12 kernels): [MSRayTracingDxil.h](file:///C:/Users/Kai/windows%20prismshade%20new%20engine/windows/overlay/MSRayTracingDxil.h)
-  - Interop wiring & layer export: [MSInteropPresenter.cpp](file:///C:/Users/Kai/windows%20prismshade%20new%20engine/windows/overlay/MSInteropPresenter.cpp)
-  - FX shader integration patch: [qUINT_ssr.fx.patch](file:///C:/Users/Kai/windows%20prismshade%20new%20engine/windows/engine/patches/qUINT_ssr.fx.patch), [MSEffectPatch.cpp](file:///C:/Users/Kai/windows%20prismshade%20new%20engine/windows/engine/MSEffectPatch.cpp)
-  - Hardware & Under-UI test suites: [MSRayTracingD3D12Test.cpp](file:///C:/Users/Kai/windows%20prismshade%20new%20engine/windows/tests/MSRayTracingD3D12Test.cpp), [MSUnderUiRayTracingTest.cpp](file:///C:/Users/Kai/windows%20prismshade%20new%20engine/windows/tests/MSUnderUiRayTracingTest.cpp)
+  - Host & D3D12 BVH/TLAS/pipeline orchestration: [MSRayTracing.h](file:///C:/Users/Kai/windows%20dazed%20new%20engine/windows/overlay/MSRayTracing.h), [MSRayTracing.cpp](file:///C:/Users/Kai/windows%20dazed%20new%20engine/windows/overlay/MSRayTracing.cpp)
+  - All 12 SM 6.5 HLSL kernels: [MSRayTracing.hlsl](file:///C:/Users/Kai/windows%20dazed%20new%20engine/windows/overlay/shaders/MSRayTracing.hlsl)
+  - Embedded precompiled DXIL bytecode (12 kernels): [MSRayTracingDxil.h](file:///C:/Users/Kai/windows%20dazed%20new%20engine/windows/overlay/MSRayTracingDxil.h)
+  - Interop wiring & layer export: [MSInteropPresenter.cpp](file:///C:/Users/Kai/windows%20dazed%20new%20engine/windows/overlay/MSInteropPresenter.cpp)
+  - FX shader integration patch: [qUINT_ssr.fx.patch](file:///C:/Users/Kai/windows%20dazed%20new%20engine/windows/engine/patches/qUINT_ssr.fx.patch), [MSEffectPatch.cpp](file:///C:/Users/Kai/windows%20dazed%20new%20engine/windows/engine/MSEffectPatch.cpp)
+  - Hardware & Under-UI test suites: [MSRayTracingD3D12Test.cpp](file:///C:/Users/Kai/windows%20dazed%20new%20engine/windows/tests/MSRayTracingD3D12Test.cpp), [MSUnderUiRayTracingTest.cpp](file:///C:/Users/Kai/windows%20dazed%20new%20engine/windows/tests/MSUnderUiRayTracingTest.cpp)
 - **Recompiling DXIL after editing `MSRayTracing.hlsl`:**
   Compile all 12 kernels with `dxc.exe -T cs_6_5 -O3` using their pass defines (`COMPUTE_PREPASS=1`, `COMPUTE_SKY_RING=1`, `COMPUTE_UTILITY=1`, `TRACE_PASS=1`, `DENOISE_PASS=1` + `DENOISE_MODE=0..3`) and pack them into `MSRayTracingDxil.h` via `tools/gen_dxil_header.py --multi`.

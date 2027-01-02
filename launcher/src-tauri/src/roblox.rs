@@ -361,7 +361,7 @@ mod tests {
    use super::*;
 
    fn scratch(name: &str) -> PathBuf {
-      let folder = std::env::temp_dir().join(format!("prismshade-roblox-test-{name}-{}", std::process::id()));
+      let folder = std::env::temp_dir().join(format!("dazed-roblox-test-{name}-{}", std::process::id()));
 
       let _ = fs::remove_dir_all(&folder);
       fs::create_dir_all(&folder).unwrap();
@@ -450,7 +450,7 @@ mod tests {
       assert!(!allowed(&strap.join("notes.exe"), local), "not a bootstrapper executable");
 
       // Outside LocalAppData entirely.
-      let outside = std::env::temp_dir().join(format!("prismshade-outside-{}.exe", std::process::id()));
+      let outside = std::env::temp_dir().join(format!("dazed-outside-{}.exe", std::process::id()));
       fs::write(&outside, b"x").unwrap();
       assert!(!allowed(&outside, local));
       let _ = fs::remove_file(outside);

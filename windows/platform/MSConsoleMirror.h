@@ -5,13 +5,13 @@
 #include <filesystem>
 #include <thread>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 class ConsoleMirror {
 public:
    explicit ConsoleMirror(const std::filesystem::path &path) {
       if (!GetConsoleWindow()) AllocConsole();
-      SetConsoleTitleW(L"PrismShade injector - live status (keep open)");
+      SetConsoleTitleW(L"Dazed injector - live status (keep open)");
       // HKCU\Console leaves QuickEdit on by default, and a console sitting in
       // selection mode stops scrolling output until a key is pressed, which
       // looks exactly like a hung startup. STD_INPUT_HANDLE is not reliably a

@@ -4,7 +4,7 @@
 
 #include <memory>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 struct DesktopCaptureState;
 

@@ -92,9 +92,9 @@ const char *kRaytraceProbe =
    "technique RaytraceProbe { pass P { VertexShader = VS; PixelShader = PS; } }\n";
 
 const char *kRaytraceGiProbe =
-   "uniform float PRISM_RAYTRACED_GI < source = \"raytrace_gi\"; >;\n"
-   "texture2D PRISM_RayGiTex : RAYTRACE_GI;\n"
-   "sampler2D sPRISM_RayGiTex { Texture = PRISM_RayGiTex; MinFilter = LINEAR; MagFilter = LINEAR; AddressU = CLAMP; AddressV = CLAMP; };\n"
+   "uniform float DAZED_RAYTRACED_GI < source = \"raytrace_gi\"; >;\n"
+   "texture2D DAZED_RayGiTex : RAYTRACE_GI;\n"
+   "sampler2D sDAZED_RayGiTex { Texture = DAZED_RayGiTex; MinFilter = LINEAR; MagFilter = LINEAR; AddressU = CLAMP; AddressV = CLAMP; };\n"
    "void VS(in uint id : SV_VertexID, out float4 position : SV_Position, out float2 uv : TEXCOORD0)\n"
    "{\n"
    "   uv = float2((id << 1) & 2, id & 2);\n"
@@ -102,8 +102,8 @@ const char *kRaytraceGiProbe =
    "}\n"
    "float4 PS(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target\n"
    "{\n"
-   "   float4 gi = tex2D(sPRISM_RayGiTex, uv);\n"
-   "   return float4(gi.r, PRISM_RAYTRACED_GI, gi.a, 1.0);\n"
+   "   float4 gi = tex2D(sDAZED_RayGiTex, uv);\n"
+   "   return float4(gi.r, DAZED_RAYTRACED_GI, gi.a, 1.0);\n"
    "}\n"
    "technique RaytraceGiProbe { pass P { VertexShader = VS; PixelShader = PS; } }\n";
 
@@ -112,7 +112,7 @@ const char *kRaytraceGiProbe =
 int main(int argc, char **argv)
 {
    if (argc < 2) {
-      std::printf("usage: prismfx-raytracing-test <shipped shaders directory>\n");
+      std::printf("usage: dazedfx-raytracing-test <shipped shaders directory>\n");
       return 2;
    }
 
@@ -272,13 +272,13 @@ int main(int argc, char **argv)
    runtime.render(colour.Get(), depth.Get(), 0.128, 0.016, 8, motion.Get());
    check(read_center(device.Get(), context.Get(), colour.Get(), pixel), "raytrace GI probe read back (active)");
    check(std::fabs(pixel[0] - 0.65f) < 0.03f && pixel[1] > 0.95f && std::fabs(pixel[2] - 0.50f) < 0.03f,
-      "RAYTRACE_GI texture and PRISM_RAYTRACED_GI=1 reach shader");
+      "RAYTRACE_GI texture and DAZED_RAYTRACED_GI=1 reach shader");
 
    runtime.set_raytrace_gi_texture(nullptr);
    runtime.render(colour.Get(), depth.Get(), 0.144, 0.016, 9, motion.Get());
    check(read_center(device.Get(), context.Get(), colour.Get(), pixel), "raytrace GI probe read back (off)");
    check(pixel[0] < 0.02f && pixel[1] < 0.02f && pixel[2] > 0.95f,
-      "RAYTRACE_GI falls back cleanly to (0,0,0,1) and PRISM_RAYTRACED_GI=0 when off");
+      "RAYTRACE_GI falls back cleanly to (0,0,0,1) and DAZED_RAYTRACED_GI=0 when off");
 
    check(runtime.load_preset("raytrace_both.ini", &errors), "combined raytrace preset loaded");
    check(runtime.uses_raytrace_mask() == 3u, "uses_raytrace_mask returns 3 when both RAYTRACE and RAYTRACE_GI are active");

@@ -1,6 +1,6 @@
 #include "MSWindowsFrame.h"
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 static constexpr std::uint32_t Magic = 0x46575350U;
 static constexpr std::uint32_t Version = 1;

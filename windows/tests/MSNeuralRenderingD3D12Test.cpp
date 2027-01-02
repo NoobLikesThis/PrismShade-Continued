@@ -1,5 +1,5 @@
 // Hardware D3D12 test & GPU timestamp benchmark for MSNeuralRendering
-// (Built-in AAA PrismNeural PBR + Direct Native DLSS 5 NGX Feature 18).
+// (Built-in AAA DazedNeural PBR + Direct Native DLSS 5 NGX Feature 18).
 
 #include "../overlay/MSNeuralRendering.h"
 
@@ -17,9 +17,9 @@
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
-using prismshade::windows::NeuralFrameParams;
-using prismshade::windows::NeuralRenderer;
-using prismshade::windows::OverlayNeuralSettings;
+using dazed::windows::NeuralFrameParams;
+using dazed::windows::NeuralRenderer;
+using dazed::windows::OverlayNeuralSettings;
 
 namespace {
 
@@ -445,7 +445,7 @@ int main(int argc, char **argv)
       check(maxFloorRowJump < 3.0, "no horizontal scanline banding on flat floor");
    };
 
-   // 1. Auto mode (tries signed DLSS 5 NGX first, seamlessly falls back to PrismNeural PBR)
+   // 1. Auto mode (tries signed DLSS 5 NGX first, seamlessly falls back to DazedNeural PBR)
    {
       OverlayNeuralSettings s{};
       s.enabled = 1;
@@ -454,50 +454,50 @@ int main(int argc, char **argv)
       s.style = 2;          // Cinematic
       run_profile("Auto (Balanced, Cinematic)", s);
    }
-   // 2. PrismNeural PBR Turbo (0.42x lightfield -> max FPS on iGPU/laptop)
+   // 2. DazedNeural PBR Turbo (0.42x lightfield -> max FPS on iGPU/laptop)
    {
       OverlayNeuralSettings s{};
       s.enabled = 1;
       s.backend_mode = 2;
       s.quality_preset = 0;
       s.style = 2;
-      run_profile("PrismNeural PBR Turbo", s);
+      run_profile("DazedNeural PBR Turbo", s);
    }
-   // 3. PrismNeural PBR Balanced (0.50x lightfield)
+   // 3. DazedNeural PBR Balanced (0.50x lightfield)
    {
       OverlayNeuralSettings s{};
       s.enabled = 1;
       s.backend_mode = 2;
       s.quality_preset = 1;
       s.style = 2;
-      run_profile("PrismNeural PBR Balanced", s);
+      run_profile("DazedNeural PBR Balanced", s);
    }
-   // 4. PrismNeural PBR Natural
+   // 4. DazedNeural PBR Natural
    {
       OverlayNeuralSettings s{};
       s.enabled = 1;
       s.backend_mode = 2;
       s.quality_preset = 2;
       s.style = 1;
-      run_profile("PrismNeural PBR Natural", s);
+      run_profile("DazedNeural PBR Natural", s);
    }
-   // 5. PrismNeural PBR Ultra (0.65x lightfield)
+   // 5. DazedNeural PBR Ultra (0.65x lightfield)
    {
       OverlayNeuralSettings s{};
       s.enabled = 1;
       s.backend_mode = 2;
       s.quality_preset = 3;
       s.style = 2;
-      run_profile("PrismNeural PBR Ultra", s);
+      run_profile("DazedNeural PBR Ultra", s);
    }
-   // 6. PrismNeural PBR Extreme (0.85x near-native + 32-step PCSS + 40-tap GI + 1080p diffusion SSS)
+   // 6. DazedNeural PBR Extreme (0.85x near-native + 32-step PCSS + 40-tap GI + 1080p diffusion SSS)
    {
       OverlayNeuralSettings s{};
       s.enabled = 1;
       s.backend_mode = 2;
       s.quality_preset = 5;
       s.style = 2;
-      run_profile("PrismNeural PBR Extreme", s);
+      run_profile("DazedNeural PBR Extreme", s);
    }
    // 7. Kai's Recommendation (Natural curve + maxed sliders + 1.00x scale)
    {
@@ -527,7 +527,7 @@ int main(int argc, char **argv)
       s.quality_preset = 1;
       s.style = 2;
       s.passes = 3;
-      run_profile("PrismNeural PBR (3 passes)", s);
+      run_profile("DazedNeural PBR (3 passes)", s);
    }
 
    neural.shutdown();

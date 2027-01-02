@@ -13,13 +13,13 @@ from package_windows import check_x64_image
 
 
 REQUIRED = (
-   "PrismShade.exe", "overlay.exe", "injector.exe", "PrismShade.addon",
-   "PrismShadeRuntime.dll", "prismshade-render.exe", "prismshade-injector.exe", "prismshade-depth.exe",
-   "prismshade-depth-host.exe", "PrismShadeLoaderControl.dll", "PrismShadeLoaderReject.dll",
-   "dxgi.dll", "PrismShadeEngine.dll", "graphics_cache.dll", "PrismShadeProducer.dll",
+   "Dazed.exe", "overlay.exe", "injector.exe", "Dazed.addon",
+   "DazedRuntime.dll", "dazed-render.exe", "dazed-injector.exe", "dazed-depth.exe",
+   "dazed-depth-host.exe", "DazedLoaderControl.dll", "DazedLoaderReject.dll",
+   "dxgi.dll", "DazedEngine.dll", "graphics_cache.dll", "DazedProducer.dll",
    "WebView2Loader.dll", "vcruntime140.dll", "vcruntime140_1.dll",
-   "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "PrismShadeEngine.ini",
-   "PrismShadePreset.ini", "prismshade-shaders/Shaders/PrismShadeColor.fx",
+   "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "DazedEngine.ini",
+   "DazedPreset.ini", "dazed-shaders/Shaders/DazedColor.fx",
    "fonts/Jua-Latin.ttf", "fonts/Jua-OFL.txt",
 )
 
@@ -77,8 +77,8 @@ def verify_distribution(folder, build_id=None, archive=None, required=REQUIRED, 
          if fnmatch.fnmatch(relative, pattern):
             raise ValueError(f"Distribution carries a file it must not ship: {relative}")
 
-   config = (folder / "PrismShadeEngine.ini").read_text(encoding="utf-8")
-   for setting in ("EffectSearchPaths=.\\prismshade-shaders\\Shaders\\**", "SkipLoadingDisabledEffects=1", "PresetPath=.\\PrismShadePreset.ini"):
+   config = (folder / "DazedEngine.ini").read_text(encoding="utf-8")
+   for setting in ("EffectSearchPaths=.\\dazed-shaders\\Shaders\\**", "SkipLoadingDisabledEffects=1", "PresetPath=.\\DazedPreset.ini"):
       if setting not in config:
          raise ValueError(f"Distribution effect configuration is missing: {setting}")
    if not (folder / "fonts/Jua-Latin.ttf").read_bytes().startswith(b"\x00\x01\x00\x00"):
@@ -103,12 +103,12 @@ def verify_distribution(folder, build_id=None, archive=None, required=REQUIRED, 
       with zipfile.ZipFile(archive) as package:
          if package.testzip() is not None:
             raise ValueError("Distribution archive failed its CRC check")
-         expected = {f"PrismShade/{name}" for name in (*required, "manifest.json")}
+         expected = {f"Dazed/{name}" for name in (*required, "manifest.json")}
          files = [item.filename for item in package.infolist() if not item.is_dir()]
          if len(files) != len(expected) or set(files) != expected:
             raise ValueError("Distribution archive has missing, duplicate or unexpected files")
          for name in (*required, "manifest.json"):
-            if package.read(f"PrismShade/{name}") != (folder / name).read_bytes():
+            if package.read(f"Dazed/{name}") != (folder / name).read_bytes():
                raise ValueError(f"Archive differs from staged build: {name}")
    print(f"PASS: AMD64 kit and hashes verified ({manifest.get('build_id')})")
 

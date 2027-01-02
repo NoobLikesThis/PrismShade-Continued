@@ -5,7 +5,7 @@
 #include <d3d11.h>
 #include <cstdint>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 bool color_publisher_start();
 void color_publisher_stop();

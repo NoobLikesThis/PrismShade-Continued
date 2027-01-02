@@ -187,7 +187,7 @@ pub struct Settings {
    // launcher offers, or None for the default (bootstrapper, then newest client).
    // Re-validated at launch, because a stored path is data, not permission.
    pub roblox_target: Option<String>,
-   // Whether stopping PrismShade ends the game with it. Off by default: closing a
+   // Whether stopping Dazed ends the game with it. Off by default: closing a
    // panel is not a reason to close someone's game.
    pub close_roblox_with_app: bool,
    // Press Start and Roblox boots first - through the bootstrapper when one is
@@ -300,7 +300,7 @@ mod tests {
    use std::path::PathBuf;
 
    fn scratch(name: &str) -> PathBuf {
-      let folder = std::env::temp_dir().join(format!("prismshade-launcher-test-{name}-{}", std::process::id()));
+      let folder = std::env::temp_dir().join(format!("dazed-launcher-test-{name}-{}", std::process::id()));
 
       let _ = fs::remove_dir_all(&folder);
       fs::create_dir_all(&folder).unwrap();

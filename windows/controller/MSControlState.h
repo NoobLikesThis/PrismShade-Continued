@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 struct ProcessIdentity {
    std::uint32_t pid = 0;

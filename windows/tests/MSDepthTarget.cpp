@@ -5,7 +5,7 @@
 // live swapchain without touching the game and without an elevated shell: the
 // mapper spawns this itself, so it already holds the rights the map needs.
 //
-// usage: prismshade_depth_target.exe [seconds]   (default 120)
+// usage: dazed_depth_target.exe [seconds]   (default 120)
 // prints one line when the swapchain exists, one per ten seconds, and a full
 // first-chance report plus a minidump if it takes an access violation.
 
@@ -22,7 +22,7 @@
 
 #pragma comment(lib, "dbghelp.lib")
 
-static const wchar_t *kWindowClass = L"PrismShadeDepthTarget";
+static const wchar_t *kWindowClass = L"DazedDepthTarget";
 static constexpr unsigned kWidth = 640;
 static constexpr unsigned kHeight = 360;
 
@@ -33,7 +33,7 @@ static void write_dump(EXCEPTION_POINTERS *info)
    wchar_t directory[MAX_PATH]{};
    const DWORD got = GetEnvironmentVariableW(L"LOCALAPPDATA", directory, MAX_PATH);
    if (got == 0 || got >= MAX_PATH) return;
-   std::wstring path = std::wstring(directory) + L"\\PrismShadeDumps";
+   std::wstring path = std::wstring(directory) + L"\\DazedDumps";
    CreateDirectoryW(path.c_str(), nullptr);
    path += L"\\target-" + std::to_wstring(GetCurrentProcessId()) + L"-"
       + std::to_wstring(GetTickCount64()) + L".dmp";
@@ -178,7 +178,7 @@ int main(int argc, char **argv)
          static_cast<unsigned long>(GetLastError()));
       return 2;
    }
-   const HWND window = CreateWindowExW(0, kWindowClass, L"PrismShade depth target",
+   const HWND window = CreateWindowExW(0, kWindowClass, L"Dazed depth target",
       WS_OVERLAPPEDWINDOW, 0, 0, static_cast<int>(kWidth), static_cast<int>(kHeight),
       nullptr, nullptr, windowClass.hInstance, nullptr);
    if (window == nullptr) {
@@ -238,7 +238,7 @@ int main(int argc, char **argv)
    // producer never reads it - it is only how the bench says which object to
    // hook, the same slot an operator fills for the client from an offset dump.
    wchar_t sectionName[64]{};
-   swprintf_s(sectionName, L"Local\\PrismShadeBenchSwapchain-%lu",
+   swprintf_s(sectionName, L"Local\\DazedBenchSwapchain-%lu",
       static_cast<unsigned long>(GetCurrentProcessId()));
    HANDLE handoff = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
       0x1000, sectionName);

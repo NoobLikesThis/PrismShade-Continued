@@ -1,6 +1,6 @@
 """Mask the depth records the runtime leaves in the client's memory.
 
-The bridge page is the only place a mapped PrismShade image writes to in the
+The bridge page is the only place a mapped Dazed image writes to in the
 target.  Until now it stored a plain BridgeFrame -- frame number, capture time,
 vertex count, size -- which is a readable record of exactly what the capture
 does.  This patch gives the injector a per-session key, stores it in the page
@@ -170,7 +170,7 @@ patch(
             b"         std::uint64_t lastSequence = 0;",
             b"""         std::uint64_t bridgeKey = 0;
          ReadProcessMemory(reader.get(), reinterpret_cast<LPCVOID>(bridgeAddress
-               + prismshade::windows::BridgeKeyOffset), &bridgeKey, sizeof(bridgeKey), nullptr);
+               + dazed::windows::BridgeKeyOffset), &bridgeKey, sizeof(bridgeKey), nullptr);
          std::uint64_t lastSequence = 0;""",
         ),
         (

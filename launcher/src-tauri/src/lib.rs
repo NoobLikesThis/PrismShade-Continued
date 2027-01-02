@@ -50,7 +50,7 @@ fn show_offsets_popup() {
       .encode_utf16()
       .chain(std::iter::once(0))
       .collect();
-   let title: Vec<u16> = "PrismShade".encode_utf16().chain(std::iter::once(0)).collect();
+   let title: Vec<u16> = "Dazed".encode_utf16().chain(std::iter::once(0)).collect();
    unsafe {
       MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
    }
@@ -67,7 +67,7 @@ pub(crate) fn show_detection_popup() {
       .encode_utf16()
       .chain(std::iter::once(0))
       .collect();
-   let title: Vec<u16> = "PrismShade".encode_utf16().chain(std::iter::once(0)).collect();
+   let title: Vec<u16> = "Dazed".encode_utf16().chain(std::iter::once(0)).collect();
    unsafe {
       MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
    }
@@ -85,11 +85,11 @@ fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
 
 fn load_settings(app: &AppHandle) -> Result<Settings, String> {
    let mut settings = Settings::load(&settings_file(app)?);
-   if let Some(path) = std::env::var_os("PRISMSHADE_BUNDLED_KIT") {
+   if let Some(path) = std::env::var_os("DAZED_BUNDLED_KIT") {
       let directory = PathBuf::from(path);
       let status = kit::inspect(Some(&directory));
       if !(status.injector && status.overlay && status.engine && status.addon_file) {
-         return Err("The included PrismShade files are incomplete. Reopen the downloaded EXE to repair them.".into());
+         return Err("The included Dazed files are incomplete. Reopen the downloaded EXE to repair them.".into());
       }
       settings.kit_dir = Some(directory.to_string_lossy().into_owned());
    }
@@ -154,7 +154,7 @@ fn app_info() -> AppInfo {
       version: env!("CARGO_PKG_VERSION").to_string(),
       windows: cfg!(windows),
       kit_beside: beside,
-      bundled_kit: embedded.is_some() || std::env::var_os("PRISMSHADE_BUNDLED_KIT").is_some(),
+      bundled_kit: embedded.is_some() || std::env::var_os("DAZED_BUNDLED_KIT").is_some(),
    }
 }
 
@@ -442,7 +442,7 @@ async fn depth_diagnosis(app: AppHandle) -> Result<DepthDiagnosis, String> {
       log_dirs.push(kit.join("logs"));
    }
    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
-      let logs = PathBuf::from(local).join("PrismShade").join("Logs");
+      let logs = PathBuf::from(local).join("Dazed").join("Logs");
       if !log_dirs.contains(&logs) {
          log_dirs.push(logs);
       }
@@ -583,7 +583,7 @@ async fn begin_session(app: &AppHandle, join_place: Option<u64>) -> Result<bool,
    let settings = load_settings(app)?;
    write_session_file(&dir, &settings);
 
-   // Auto-boot: Roblox first, then PrismShade. The launch happens before anything
+   // Auto-boot: Roblox first, then Dazed. The launch happens before anything
    // of ours is started, so a machine with no Roblox reports why instead of
    // leaving a half session behind. A game launch opens only the place deep link
    // instead of booting the client bare and then racing it with a second process.
@@ -638,7 +638,7 @@ fn taskkill(arguments: &[&str]) {
    let _ = command.status();
 }
 
-// Ends any overlay and controller that is not this session's. Only PrismShade's
+// Ends any overlay and controller that is not this session's. Only Dazed's
 // own processes are killed: overlay and injector pids come from the marker-checked
 // process snapshot, because eurotrucks2.exe and injector.exe are shared names.
 fn end_foreign_session(overlay_name: &str) -> Running {
@@ -652,7 +652,7 @@ fn end_foreign_session(overlay_name: &str) -> Running {
       taskkill(&["/F", "/T", "/PID", &pid]);
    }
    // The one-shot depth host has its own image name.
-   taskkill(&["/F", "/IM", "prismshade-injector.exe"]);
+   taskkill(&["/F", "/IM", "dazed-injector.exe"]);
    std::thread::sleep(std::time::Duration::from_millis(700));
    processes::fresh(overlay_name)
 }
@@ -949,13 +949,13 @@ fn place_folder(dir: &Path, place: &str) -> Option<PathBuf> {
    match place {
       "kit" => Some(dir.to_path_buf()),
       "logs" => Some(dir.join("logs")),
-      "shaders" => Some(dir.join("prismshade-shaders")),
+      "shaders" => Some(dir.join("dazed-shaders")),
       "presets" => {
          let presets = dir.join("presets");
          if presets.is_dir() {
             Some(presets)
          } else {
-            let legacy = dir.join("prismshade-presets");
+            let legacy = dir.join("dazed-presets");
             if legacy.is_dir() {
                Some(legacy)
             } else {
@@ -979,7 +979,7 @@ fn open_place(app: AppHandle, place: String) -> Result<(), String> {
    control::reveal(&target)
 }
 
-// `PrismShade.exe --extract-kit <folder>`: write the payload out and stop. Used by
+// `Dazed.exe --extract-kit <folder>`: write the payload out and stop. Used by
 // the spoofed build's smoke test, and by anyone who wants the kit as files.
 pub fn extract_kit_argument(args: &[std::ffi::OsString]) -> Option<Result<(), String>> {
    let at = args
@@ -1191,7 +1191,7 @@ pub fn run() {
             depth::stop();
             // Closing the launcher closes the kit with it: the controller and the
             // overlay get the same close Stop sends, so nothing is left watching
-            // for Roblox after PrismShade is gone.
+            // for Roblox after Dazed is gone.
             let _ = control::stop_session();
             // Nothing of ours stays on disk once the app is closed.
             let _ = payload::discard();
@@ -1245,17 +1245,17 @@ mod tests {
 
    #[test]
    fn presets_place_uses_the_existing_folder_and_falls_back_to_the_kit_root() {
-      let folder = std::env::temp_dir().join(format!("prismshade-place-test-{}", std::process::id()));
+      let folder = std::env::temp_dir().join(format!("dazed-place-test-{}", std::process::id()));
       let _ = std::fs::remove_dir_all(&folder);
       std::fs::create_dir_all(&folder).unwrap();
 
       assert_eq!(place_folder(&folder, "presets"), Some(folder.clone()));
       assert_eq!(place_folder(&folder, "kit"), Some(folder.clone()));
       assert_eq!(place_folder(&folder, "logs"), Some(folder.join("logs")));
-      assert_eq!(place_folder(&folder, "shaders"), Some(folder.join("prismshade-shaders")));
+      assert_eq!(place_folder(&folder, "shaders"), Some(folder.join("dazed-shaders")));
       assert_eq!(place_folder(&folder, "nope"), None);
 
-      let legacy = folder.join("prismshade-presets");
+      let legacy = folder.join("dazed-presets");
       std::fs::create_dir_all(&legacy).unwrap();
       assert_eq!(place_folder(&folder, "presets"), Some(legacy));
 

@@ -1,6 +1,6 @@
 // Direct integration test for the proxy's present path: calls the same
 // proxy_effects_present entry the DXGI hook uses, against a real swap chain,
-// then reads the frame back before it is presented. No PrismShade is involved.
+// then reads the frame back before it is presented. No Dazed is involved.
 
 #include "MSProxyEffects.h"
 
@@ -45,7 +45,7 @@ bool create_device(ComPtr<ID3D11Device> &device, ComPtr<ID3D11DeviceContext> &co
 
 int main(int argc, char **argv) {
    if (argc < 2) {
-      std::printf("usage: prismshade_proxy_effects_test <PrismShade.addon>\n");
+      std::printf("usage: dazed_proxy_effects_test <Dazed.addon>\n");
       return 1;
    }
 
@@ -57,7 +57,7 @@ int main(int argc, char **argv) {
 
    std::filesystem::path directory = std::filesystem::path(executable).parent_path();
    std::filesystem::path addon = argv[1];
-   std::filesystem::path installed_addon = directory / "PrismShade.addon";
+   std::filesystem::path installed_addon = directory / "Dazed.addon";
 
    if (std::filesystem::exists(addon) && addon != installed_addon) {
       std::error_code code;
@@ -88,7 +88,7 @@ int main(int argc, char **argv) {
    }
 
    {
-      std::ofstream config(directory / "PrismShadeEngine.ini", std::ios::trunc);
+      std::ofstream config(directory / "DazedEngine.ini", std::ios::trunc);
       config << "[GENERAL]\n";
       config << "EffectSearchPaths=.\\test-shaders\\Shaders\\**\n";
       config << "TextureSearchPaths=.\\test-shaders\\Textures\\**\n";
@@ -108,10 +108,10 @@ int main(int argc, char **argv) {
    WNDCLASSW window_class = {};
    window_class.lpfnWndProc = test_window_proc;
    window_class.hInstance = instance;
-   window_class.lpszClassName = L"PrismShadeProxyEffectsTest";
+   window_class.lpszClassName = L"DazedProxyEffectsTest";
    RegisterClassW(&window_class);
 
-   HWND window = CreateWindowExW(0, window_class.lpszClassName, L"PrismShade proxy effects test",
+   HWND window = CreateWindowExW(0, window_class.lpszClassName, L"Dazed proxy effects test",
                                  WS_OVERLAPPEDWINDOW, 0, 0, 320, 180, nullptr, nullptr, instance, nullptr);
 
    if (window == nullptr) {
@@ -158,11 +158,11 @@ int main(int argc, char **argv) {
 
    // Isolate the engine from the installed profile's effect library: this test
    // only wants the one shader it just wrote beside the executable.
-   const std::filesystem::path isolated_profile = std::filesystem::temp_directory_path() / "prismshade-proxy-effects-profile";
+   const std::filesystem::path isolated_profile = std::filesystem::temp_directory_path() / "dazed-proxy-effects-profile";
    std::error_code isolatedError;
    std::filesystem::create_directories(isolated_profile, isolatedError);
    SetEnvironmentVariableW(L"LOCALAPPDATA", isolated_profile.c_str());
-   if (!prismshade::windows::proxy_effects_init(swapchain.Get(), device.Get(), context.Get())) {
+   if (!dazed::windows::proxy_effects_init(swapchain.Get(), device.Get(), context.Get())) {
       std::printf("FAIL proxy effects init\n");
       return 1;
    }
@@ -186,7 +186,7 @@ int main(int argc, char **argv) {
    const auto present_until_scaled = [&](unsigned long long frame, float &red, float &green, float &blue) {
       for (int attempt = 0; attempt < 100; ++attempt) {
          context->ClearRenderTargetView(view.Get(), clear);
-         prismshade::windows::proxy_effects_present(swapchain.Get(), device.Get(), context.Get(), nullptr, frame + attempt);
+         dazed::windows::proxy_effects_present(swapchain.Get(), device.Get(), context.Get(), nullptr, frame + attempt);
          context->CopyResource(staging.Get(), result.Get());
          D3D11_MAPPED_SUBRESOURCE mapped = {};
          if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
@@ -214,15 +214,15 @@ int main(int argc, char **argv) {
    if (ok) {
       // The overlay shuts the engine and addon down before replacing a renderer
       // (adapter change); a second init on the same device must work too.
-      prismshade::windows::proxy_effects_shutdown();
-      reinitialized = prismshade::windows::proxy_effects_init(swapchain.Get(), device.Get(), context.Get());
+      dazed::windows::proxy_effects_shutdown();
+      reinitialized = dazed::windows::proxy_effects_init(swapchain.Get(), device.Get(), context.Get());
       if (reinitialized) {
          ok = present_until_scaled(101, red, green, blue);
          std::printf("proxy effect pixel after reinit: %.3f %.3f %.3f\n", red, green, blue);
       }
    }
 
-   prismshade::windows::proxy_effects_shutdown();
+   dazed::windows::proxy_effects_shutdown();
    DestroyWindow(window);
    UnregisterClassW(window_class.lpszClassName, instance);
 

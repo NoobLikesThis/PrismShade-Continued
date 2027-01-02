@@ -6,9 +6,9 @@ fn main() {
    // Without this, cargo reuses the last script output when the key changes or is
    // removed: the launcher keeps the old key while the payload carries the new one,
    // and the kit silently stops opening.
-   println!("cargo:rerun-if-env-changed=PRISMSHADE_PAYLOAD_KEY");
-   if let Ok(key) = std::env::var("PRISMSHADE_PAYLOAD_KEY") {
-      println!("cargo:rustc-env=PRISMSHADE_PAYLOAD_KEY={key}");
+   println!("cargo:rerun-if-env-changed=DAZED_PAYLOAD_KEY");
+   if let Ok(key) = std::env::var("DAZED_PAYLOAD_KEY") {
+      println!("cargo:rustc-env=DAZED_PAYLOAD_KEY={key}");
    }
 
    // No UAC level here on purpose: elevation.rs re-launches through the shell's

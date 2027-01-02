@@ -27,7 +27,7 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
-PrismShadeMenuHost g_host;
+DazedMenuHost g_host;
 WNDPROC g_original_window_proc = nullptr;
 bool g_initialized = false;
 bool g_imgui_ready = false;
@@ -98,22 +98,22 @@ CachedMenuRtv *find_or_create_rtv(ID3D11Texture2D *backbuffer) {
    return &entry;
 }
 
-prismshade::menu::KeyChord overlay_chord() {
+dazed::menu::KeyChord overlay_chord() {
    char buffer[64] = {};
    std::size_t size = sizeof(buffer);
-   prismshade::menu::KeyChord chord;
-   if (prism::get_config_value(prism::compat::runtime(), "INPUT", "KeyOverlay", buffer, &size)
-       && prismshade::menu::parse_key_chord(std::string_view(buffer, size), chord) && chord.key != 0) {
+   dazed::menu::KeyChord chord;
+   if (dazed::get_config_value(dazed::compat::runtime(), "INPUT", "KeyOverlay", buffer, &size)
+       && dazed::menu::parse_key_chord(std::string_view(buffer, size), chord) && chord.key != 0) {
       return chord;
    }
    // The same fallback the menu shows on its Keybinds card.
-   return prismshade::menu::key_action_info(
-      static_cast<std::size_t>(prismshade::menu::KeyAction::overlay)).fallback;
+   return dazed::menu::key_action_info(
+      static_cast<std::size_t>(dazed::menu::KeyAction::overlay)).fallback;
 }
 
 // The key code alone is not the chord: a configured Ctrl+Shift+F8 must not
 // fire on a bare F8. Modifier state is read when the key arrives, the way
-// PrismShade's own shortcut matching reads it.
+// Dazed's own shortcut matching reads it.
 bool overlay_key_matches(UINT key) {
    if (g_hotkey_key == 0 || key != g_hotkey_key) {
       return false;
@@ -129,14 +129,14 @@ bool overlay_key_matches(UINT key) {
 }
 
 bool menu_open() {
-   return prismshade::menu::ui_open();
+   return dazed::menu::ui_open();
 }
 
 void toggle_menu() {
-   if (prism::compat::runtime() != nullptr) {
-      prismshade::menu::on_open_overlay(prism::compat::runtime(), true, prism::api::input_source::keyboard);
-      prism::log::message(prism::log::level::info,
-         menu_open() ? "PrismShade menu: hotkey opened the menu." : "PrismShade menu: hotkey closed the menu.");
+   if (dazed::compat::runtime() != nullptr) {
+      dazed::menu::on_open_overlay(dazed::compat::runtime(), true, dazed::api::input_source::keyboard);
+      dazed::log::message(dazed::log::level::info,
+         menu_open() ? "Dazed menu: hotkey opened the menu." : "Dazed menu: hotkey closed the menu.");
    }
 }
 
@@ -245,7 +245,7 @@ void load_fonts() {
       bold_cfg.OversampleV = 2;
       bold = io.Fonts->AddFontFromFileTTF(bold_path, 15.5f, &bold_cfg);
    }
-   prismshade::menu::shell_set_bold_font(bold != nullptr ? bold : base);
+   dazed::menu::shell_set_bold_font(bold != nullptr ? bold : base);
 
    const char *display_path = "C:\\Windows\\Fonts\\segoeuib.ttf";
    const char *display_src = std::filesystem::exists(display_path) ? display_path : bold_path;
@@ -256,12 +256,12 @@ void load_fonts() {
       disp_cfg.OversampleV = 2;
       display = io.Fonts->AddFontFromFileTTF(display_src, 24.0f, &disp_cfg);
    }
-   prismshade::menu::shell_set_display_font(display != nullptr ? display : (bold != nullptr ? bold : base));
+   dazed::menu::shell_set_display_font(display != nullptr ? display : (bold != nullptr ? bold : base));
 }
 
 }  // namespace
 
-namespace prismshade::menu {
+namespace dazed::menu {
 
 void set_host_overlay_hotkey(std::uint32_t chord) {
    std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
@@ -283,9 +283,9 @@ void set_host_overlay_hotkey(std::uint32_t chord) {
       return;
    }
    g_hotkey_registered = RegisterHotKey(window, kOverlayHotkeyId, modifiers, key) != FALSE;
-   prism::log::message(prism::log::level::info, g_hotkey_registered
-      ? "PrismShade menu: overlay key registered as a hotkey."
-      : "PrismShade menu: the overlay hotkey could not be registered.");
+   dazed::log::message(dazed::log::level::info, g_hotkey_registered
+      ? "Dazed menu: overlay key registered as a hotkey."
+      : "Dazed menu: the overlay hotkey could not be registered.");
 }
 
 // Another process may hold the chord briefly (a second launcher, a preview
@@ -302,21 +302,21 @@ void retry_hotkey_registration() {
    g_hotkey_retry_at = now;
    if (RegisterHotKey(g_hotkey_window, kOverlayHotkeyId, g_hotkey_modifiers, g_hotkey_key) != FALSE) {
       g_hotkey_registered = true;
-      prism::log::message(prism::log::level::info, "PrismShade menu: overlay key registered as a hotkey after retry.");
+      dazed::log::message(dazed::log::level::info, "Dazed menu: overlay key registered as a hotkey after retry.");
    }
 }
 
-}  // namespace prismshade::menu
+}  // namespace dazed::menu
 
-#if defined(_DEBUG) || defined(PRISMSHADE_MENU_STATE_FILE)
+#if defined(_DEBUG) || defined(DAZED_MENU_STATE_FILE)
 // A state file the harness can read while the overlay runs: shared for read, so
 // nothing has to hold a handle open and nothing has to guess. Debug builds, or
-// a release built with PRISMSHADE_MENU_STATE_FILE, write it; a shipped release
+// a release built with DAZED_MENU_STATE_FILE, write it; a shipped release
 // leaves no file and no per-frame disk writes behind.
 static void menu_state(const char *text) {
    wchar_t folder[MAX_PATH] = {};
    if (GetTempPathW(MAX_PATH, folder) == 0) return;
-   const std::wstring path = std::wstring(folder) + L"prismshade-menu-state.txt";
+   const std::wstring path = std::wstring(folder) + L"dazed-menu-state.txt";
    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
       CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
    if (file == INVALID_HANDLE_VALUE) return;
@@ -327,7 +327,7 @@ static void menu_state(const char *text) {
 #else
 static void menu_state(const char *) {}
 #endif
-extern "C" __declspec(dllexport) bool PrismShadeMenuInit(const PrismShadeMenuHost *host) {
+extern "C" __declspec(dllexport) bool DazedMenuInit(const DazedMenuHost *host) {
    if (host == nullptr || host->window == nullptr || host->device == nullptr || host->context == nullptr
        || host->runtime == nullptr) {
       return false;
@@ -339,9 +339,9 @@ extern "C" __declspec(dllexport) bool PrismShadeMenuInit(const PrismShadeMenuHos
                                                                             : std::filesystem::path();
    std::filesystem::path config_path = host->config_path != nullptr ? host->config_path : std::filesystem::path();
 
-   prism::compat::attach(g_host.window, g_host.device, g_host.context, g_host.runtime, config_path);
+   dazed::compat::attach(g_host.window, g_host.device, g_host.context, g_host.runtime, config_path);
 
-   prismshade::menu::initialize(addon_directory);
+   dazed::menu::initialize(addon_directory);
 
    IMGUI_CHECKVERSION();
    ImGui::CreateContext();
@@ -365,7 +365,7 @@ extern "C" __declspec(dllexport) bool PrismShadeMenuInit(const PrismShadeMenuHos
       }
 
       ImGui::DestroyContext();
-      prism::compat::detach();
+      dazed::compat::detach();
       return false;
    }
 
@@ -381,17 +381,17 @@ extern "C" __declspec(dllexport) bool PrismShadeMenuInit(const PrismShadeMenuHos
    // (key and modifiers) comes from the same INPUT/KeyOverlay config the menu reads,
    // and the menu keeps it in step when the chord or open mode changes.
    g_overlay_key_down = false;
-   const prismshade::menu::KeyChord chord = overlay_chord();
-   prismshade::menu::set_host_overlay_hotkey(prismshade::menu::overlay_input_chord(chord));
+   const dazed::menu::KeyChord chord = overlay_chord();
+   dazed::menu::set_host_overlay_hotkey(dazed::menu::overlay_input_chord(chord));
 
-   prismshade::menu::initialize_runtime(prism::compat::runtime());
+   dazed::menu::initialize_runtime(dazed::compat::runtime());
 
-   prism::log::message(prism::log::level::info, "PrismShade menu hosted by the PrismShade engine.");
+   dazed::log::message(dazed::log::level::info, "Dazed menu hosted by the Dazed engine.");
 
    return true;
 }
 
-extern "C" __declspec(dllexport) void PrismShadeMenuShutdown() {
+extern "C" __declspec(dllexport) void DazedMenuShutdown() {
    {
       std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
       if (!g_initialized) {
@@ -399,15 +399,15 @@ extern "C" __declspec(dllexport) void PrismShadeMenuShutdown() {
       }
    }
 
-   prismshade::menu::destroy_runtime(prism::compat::runtime());
-   prismshade::menu::shutdown();
+   dazed::menu::destroy_runtime(dazed::compat::runtime());
+   dazed::menu::shutdown();
 
    std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
    if (!g_initialized) {
       return;
    }
 
-   prismshade::menu::set_host_overlay_hotkey(0);
+   dazed::menu::set_host_overlay_hotkey(0);
    g_overlay_key_down = false;
    if (g_original_window_proc != nullptr && g_original_window_proc != &menu_window_proc
        && IsWindow(g_host.window)) {
@@ -426,10 +426,10 @@ extern "C" __declspec(dllexport) void PrismShadeMenuShutdown() {
    }
 
    g_initialized = false;
-   prism::compat::detach();
+   dazed::compat::detach();
 }
 
-extern "C" __declspec(dllexport) void PrismShadeMenuRender(ID3D11Texture2D *backbuffer) {
+extern "C" __declspec(dllexport) void DazedMenuRender(ID3D11Texture2D *backbuffer) {
    static int frames = 0;
    if (++frames % 60 == 1) {
       char text[96];
@@ -446,14 +446,14 @@ extern "C" __declspec(dllexport) void PrismShadeMenuRender(ID3D11Texture2D *back
       return;
    }
 
-   prismshade::menu::retry_hotkey_registration();
+   dazed::menu::retry_hotkey_registration();
 
    ImGui_ImplDX11_NewFrame();
    ImGui_ImplWin32_NewFrame();
    ImGui::GetIO().MouseDrawCursor = menu_open();
    ImGui::NewFrame();
 
-   prismshade::menu::draw_overlay(prism::compat::runtime());
+   dazed::menu::draw_overlay(dazed::compat::runtime());
 
    ImGui::Render();
 
@@ -503,22 +503,22 @@ extern "C" __declspec(dllexport) void PrismShadeMenuRender(ID3D11Texture2D *back
    }
 }
 
-extern "C" __declspec(dllexport) void PrismShadeMenuReleaseTargets() {
+extern "C" __declspec(dllexport) void DazedMenuReleaseTargets() {
    std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
    clear_rtv_cache();
 }
 
-extern "C" __declspec(dllexport) bool PrismShadeMenuHasContent() {
+extern "C" __declspec(dllexport) bool DazedMenuHasContent() {
    return g_last_draw_has_content.load(std::memory_order_acquire);
 }
 
-extern "C" __declspec(dllexport) bool PrismShadeMenuOpen() {
+extern "C" __declspec(dllexport) bool DazedMenuOpen() {
    std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
 
    return menu_open();
 }
 
-extern "C" __declspec(dllexport) void PrismShadeMenuToggle() {
+extern "C" __declspec(dllexport) void DazedMenuToggle() {
    std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
 
    toggle_menu();

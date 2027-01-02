@@ -10,7 +10,7 @@
 
 namespace {
 
-using MenuInitFn = bool (*)(const PrismShadeMenuHost *);
+using MenuInitFn = bool (*)(const DazedMenuHost *);
 using MenuRenderFn = void (*)(ID3D11Texture2D *);
 using MenuShutdownFn = void (*)();
 
@@ -51,7 +51,7 @@ std::filesystem::path game_directory() {
 
 std::filesystem::path pick_config(const std::filesystem::path &directory) {
    std::error_code code;
-   std::filesystem::path beside = directory / "PrismShadeEngine.ini";
+   std::filesystem::path beside = directory / "DazedEngine.ini";
 
    if (std::filesystem::exists(beside, code)) {
       return beside;
@@ -60,7 +60,7 @@ std::filesystem::path pick_config(const std::filesystem::path &directory) {
    wchar_t local[MAX_PATH] = {};
 
    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) != 0) {
-      std::filesystem::path fallback = std::filesystem::path(local) / "PrismShade" / "PrismShadeEngine.ini";
+      std::filesystem::path fallback = std::filesystem::path(local) / "Dazed" / "DazedEngine.ini";
 
       if (std::filesystem::exists(fallback, code)) {
          return fallback;
@@ -71,7 +71,7 @@ std::filesystem::path pick_config(const std::filesystem::path &directory) {
 }
 
 bool load_addon(const std::filesystem::path &directory) {
-   std::filesystem::path path = directory / "PrismShade.addon";
+   std::filesystem::path path = directory / "Dazed.addon";
    std::error_code code;
 
    if (!std::filesystem::exists(path, code)) {
@@ -84,10 +84,10 @@ bool load_addon(const std::filesystem::path &directory) {
       return false;
    }
 
-   host().menu_init = reinterpret_cast<MenuInitFn>(GetProcAddress(host().addon, "PrismShadeMenuInit"));
-   host().menu_render = reinterpret_cast<MenuRenderFn>(GetProcAddress(host().addon, "PrismShadeMenuRender"));
+   host().menu_init = reinterpret_cast<MenuInitFn>(GetProcAddress(host().addon, "DazedMenuInit"));
+   host().menu_render = reinterpret_cast<MenuRenderFn>(GetProcAddress(host().addon, "DazedMenuRender"));
    host().menu_shutdown = reinterpret_cast<MenuShutdownFn>(
-      GetProcAddress(host().addon, "PrismShadeMenuShutdown"));
+      GetProcAddress(host().addon, "DazedMenuShutdown"));
 
    if (host().menu_init != nullptr && host().menu_render != nullptr && host().menu_shutdown != nullptr) {
       return true;
@@ -122,9 +122,9 @@ void start(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext 
    if (!host().runtime->load_settings_ini(config, &errors)
        || host().runtime->settings().effect_search_paths.empty()) {
       MSEffectRuntimeSettings settings;
-      settings.effect_search_paths.push_back(directory / "prismshade-shaders" / "Shaders");
-      settings.texture_search_paths.push_back(directory / "prismshade-shaders" / "Textures");
-      settings.preset_path = directory / "PrismClientPreset.ini";
+      settings.effect_search_paths.push_back(directory / "dazed-shaders" / "Shaders");
+      settings.texture_search_paths.push_back(directory / "dazed-shaders" / "Textures");
+      settings.preset_path = directory / "DazedClientPreset.ini";
       host().runtime->set_settings(settings);
    }
 
@@ -141,7 +141,7 @@ void start(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext 
    }
 
    if (load_addon(directory)) {
-      PrismShadeMenuHost menu_host;
+      DazedMenuHost menu_host;
       menu_host.window = window;
       menu_host.device = device;
       menu_host.context = context;
@@ -160,7 +160,7 @@ void start(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext 
 
    wchar_t folder[MAX_PATH] = {};
    if (GetTempPathW(MAX_PATH, folder) != 0) {
-      std::wstring path = std::wstring(folder) + L"prismshade-runtime-effects.txt";
+      std::wstring path = std::wstring(folder) + L"dazed-runtime-effects.txt";
       FILE *file = nullptr;
       _wfopen_s(&file, path.c_str(), L"a");
       if (file != nullptr) {
@@ -173,7 +173,7 @@ void start(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext 
 
 }  // namespace
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 void runtime_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context,
                              ID3D11Texture2D *color, ID3D11Texture2D *depth, std::uint64_t frame) {
@@ -243,4 +243,4 @@ void runtime_effects_stop() {
    host().failed = false;
 }
 
-}  // namespace prismshade::windows
+}  // namespace dazed::windows

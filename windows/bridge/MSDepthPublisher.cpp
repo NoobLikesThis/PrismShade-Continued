@@ -8,7 +8,7 @@
 #include <process.h>
 #include <exception>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 static Handle stop;
 static Handle updated;
@@ -260,7 +260,7 @@ static unsigned int __stdcall worker_entry(void *)
       catch (...) { if (log.file()) std::fputs("ERROR depth publisher unknown exception\n", log.file()); }
       if (log.file()) std::fprintf(log.file(), "STOP depth publisher requested=%u\n",
          WaitForSingleObject(stop.get(), 0) == WAIT_OBJECT_0 ? 1U : 0U);
-   } catch (...) { OutputDebugStringW(L"PrismShade depth publisher diagnostics failed\n"); }
+   } catch (...) { OutputDebugStringW(L"Dazed depth publisher diagnostics failed\n"); }
    return 0;
 }
 
@@ -271,7 +271,7 @@ bool publisher_start()
    // it would otherwise put a thread, a named pipe and a log file inside the
    // game for no gain.
    if (bridgeBase != 0) return false;
-#if defined(PRISMSHADE_ALLOW_PIPE_PUBLISHER)
+#if defined(DAZED_ALLOW_PIPE_PUBLISHER)
    stop.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
    updated.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
    if (!stop || !updated) return false;
@@ -311,7 +311,7 @@ void publish_depth(const DepthHeader &header, std::vector<float> &pixels)
 
 }
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 void publisher_diag_value(unsigned index, unsigned long long value)
 {

@@ -3,7 +3,7 @@
 // Serves the depth pipe the overlay already consumes, from a process that never
 // enters the target.
 //
-// The overlay opens \\.\pipe\PrismShadeDepth-<target pid> as a client and only
+// The overlay opens \\.\pipe\DazedDepth-<target pid> as a client and only
 // validates the header's process field, so the server can be anyone holding the
 // target's pid.  That is what lets injection be dropped entirely: this class is
 // the injector replacement for depth, and window capture remains the colour
@@ -25,7 +25,7 @@
 #include <thread>
 #include <vector>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 class ExternalDepthServer {
 public:

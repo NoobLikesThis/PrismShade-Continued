@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <memory>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 namespace {
 
 // A pending I/O keeps writing into its OVERLAPPED and signalling its event even

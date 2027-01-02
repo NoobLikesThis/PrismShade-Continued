@@ -22,14 +22,14 @@
 #include <memory>
 #include <string>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 class RayTracingRenderer;
 class NeuralRenderer;
 
 // Slice 1 of the D3D11 -> D3D12 presenter bridge. The overlay keeps rendering on
 // its D3D11 device into shared ring textures (a scene colour target and a
-// separate transparent UI target for the PrismShade menu); a companion D3D12
+// separate transparent UI target for the Dazed menu); a companion D3D12
 // device on the same adapter presents them through a flip-model swapchain with
 // a passthrough composite. No frame-generation SDK is loaded here yet; the
 // same ring and fences are what a backend will consume later.
@@ -163,7 +163,7 @@ public:
    // mid-frame CPU wait and zero intermediate D3D11 copies.
    bool finish_standalone_dlaa_and_raytracing(const PresentParams &params,
       bool *dlaaRanOut = nullptr, bool *rtRanOut = nullptr);
-   // Native D3D12 Neural Rendering (Turbo DLSS 5 NGX Feature 18 + AAA PrismNeural PBR).
+   // Native D3D12 Neural Rendering (Turbo DLSS 5 NGX Feature 18 + AAA DazedNeural PBR).
    bool neural_supported() const;
    bool neural_dlss5_available() const;
    bool neural_dlss5_active() const;
@@ -306,4 +306,4 @@ private:
    std::string error_;
 };
 
-}  // namespace prismshade::windows
+}  // namespace dazed::windows

@@ -1,4 +1,4 @@
-// Special-uniform control: PrismShade's frametime source is the last frame's
+// Special-uniform control: Dazed's frametime source is the last frame's
 // duration in milliseconds, not seconds. At 60 fps the value is 16.67, so the
 // red channel lands near 0.52; a seconds value would read as zero.
 

@@ -1,18 +1,18 @@
 @echo off
 setlocal
-title PrismShade - OM trampoline only (no debug register)
+title Dazed - OM trampoline only (no debug register)
 cd /d "%~dp0"
 
 set "REL=%~dp0out\launcher\target\release"
-set "FLAG=%REL%\prismshade-om-buildonly.flag"
+set "FLAG=%REL%\dazed-om-buildonly.flag"
 
 echo.
 echo   Closing old clients and depth hosts...
 taskkill /F /IM overlay.exe                     >nul 2>&1
-taskkill /F /IM prismshade-injector.exe         >nul 2>&1
+taskkill /F /IM dazed-injector.exe         >nul 2>&1
 taskkill /F /IM injector.exe                    >nul 2>&1
 taskkill /F /IM RobloxPlayerBeta.exe            >nul 2>&1
-taskkill /F /IM prismshade-windows-launcher.exe >nul 2>&1
+taskkill /F /IM dazed-windows-launcher.exe >nul 2>&1
 ping -n 3 127.0.0.1 >nul
 
 if not exist "%REL%" (
@@ -22,7 +22,7 @@ if not exist "%REL%" (
 )
 
 rem Clear every other switch so this run tests exactly one thing.
-for %%F in (prismshade-no-thunks.flag prismshade-no-sample.flag prismshade-no-clone.flag prismshade-direct-thunk.flag prismshade-no-flip.flag prismshade-inline-om.flag prismshade-no-inline.flag prismshade-om-buildonly.flag) do (
+for %%F in (dazed-no-thunks.flag dazed-no-sample.flag dazed-no-clone.flag dazed-direct-thunk.flag dazed-no-flip.flag dazed-inline-om.flag dazed-no-inline.flag dazed-om-buildonly.flag) do (
     if exist "%REL%\%%F" del "%REL%\%%F" >nul 2>&1
 )
 
@@ -33,7 +33,7 @@ echo 1> "%FLAG%"
 echo   Switch written: %FLAG%
 echo.
 
-set "EXE=%REL%\prismshade-windows-launcher.exe"
+set "EXE=%REL%\dazed-windows-launcher.exe"
 if not exist "%EXE%" (
     echo   Launcher not found: %EXE%
     pause

@@ -4,7 +4,7 @@
 #include "MSDesktopCapture.h"
 #include "MSWindowCapture.h"
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // The capture source the overlay runs on. It owns both mechanisms and starts
 // the first that the policy and this Windows allow (ADR 0040): window capture

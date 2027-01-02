@@ -27,14 +27,14 @@ if new_mask in s:
 
 # 2. restore the legacy delivery tail.
 start = s.index('   // Local validation: the export table')
-end = s.index('#ifndef PRISMSHADE_CONTROLLER')
+end = s.index('#ifndef DAZED_CONTROLLER')
 tail = crjoin([
     '   // Local loading resolves the exported entry RVA; DllMain performs no capture work.',
     '   std::puts("LOAD stage=local-export-validation begin");',
     '   HMODULE local = LoadLibraryExW(path.c_str(), nullptr,',
     '      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);',
     '   if (!local) return failure("LoadLibraryExW (local DLL validation)");',
-    '   const auto entry = GetProcAddress(local, start ? "prism_runtime_start" : "prism_runtime_stop");',
+    '   const auto entry = GetProcAddress(local, start ? "dazed_runtime_start" : "dazed_runtime_stop");',
     '   if (!entry) {',
     '      FreeLibrary(local);',
     '      return failure("runtime export lookup");',

@@ -1,4 +1,4 @@
-// PrismShade-LogView: opens a .plog written by this build and shows the text.
+// Dazed-LogView: opens a .plog written by this build and shows the text.
 //
 // The key is compiled in, one per build, so the viewer that ships beside an
 // installer reads exactly the logs that installer's controller wrote. A .plog
@@ -35,11 +35,11 @@ std::wstring open_dialog(HWND owner)
    OPENFILENAMEW ofn{};
    ofn.lStructSize = sizeof(ofn);
    ofn.hwndOwner = owner;
-   ofn.lpstrFilter = L"PrismShade logs (*.plog)\0*.plog\0All files (*.*)\0*.*\0";
+   ofn.lpstrFilter = L"Dazed logs (*.plog)\0*.plog\0All files (*.*)\0*.*\0";
    ofn.lpstrFile = file;
    ofn.nMaxFile = MAX_PATH;
    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-   ofn.lpstrTitle = L"Open a PrismShade log";
+   ofn.lpstrTitle = L"Open a Dazed log";
    return GetOpenFileNameW(&ofn) ? std::wstring(file) : std::wstring();
 }
 
@@ -64,9 +64,9 @@ void load(HWND window)
    if (path.empty()) return;
 
    std::string text;
-   if (!prismshade::logging::decrypt_file(path, text)) {
+   if (!dazed::logging::decrypt_file(path, text)) {
       MessageBoxW(window, L"This log was not written by this build, or the file is damaged.",
-         L"PrismShade LogView", MB_OK | MB_ICONWARNING);
+         L"Dazed LogView", MB_OK | MB_ICONWARNING);
       return;
    }
    gPlain = std::move(text);
@@ -81,7 +81,7 @@ void save(HWND window)
    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
       FILE_ATTRIBUTE_NORMAL, nullptr);
    if (file == INVALID_HANDLE_VALUE) {
-      MessageBoxW(window, L"Could not open the file for writing.", L"PrismShade LogView", MB_OK | MB_ICONWARNING);
+      MessageBoxW(window, L"Could not open the file for writing.", L"Dazed LogView", MB_OK | MB_ICONWARNING);
       return;
    }
    const char *data = gPlain.data();
@@ -99,7 +99,7 @@ void save(HWND window)
    }
    CloseHandle(file);
    if (!wrote) {
-      MessageBoxW(window, L"The log was not fully saved.", L"PrismShade LogView", MB_OK | MB_ICONWARNING);
+      MessageBoxW(window, L"The log was not fully saved.", L"Dazed LogView", MB_OK | MB_ICONWARNING);
    }
 }
 
@@ -142,8 +142,8 @@ LRESULT CALLBACK proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
 {
-   if (!prismshade::logging::available()) {
-      MessageBoxW(nullptr, L"This viewer was built without a log key.", L"PrismShade LogView",
+   if (!dazed::logging::available()) {
+      MessageBoxW(nullptr, L"This viewer was built without a log key.", L"Dazed LogView",
          MB_OK | MB_ICONERROR);
       return 1;
    }
@@ -154,7 +154,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    LPWSTR *command = CommandLineToArgvW(GetCommandLineW(), &arguments);
    if (command != nullptr && arguments >= 4 && _wcsicmp(command[1], L"--decrypt") == 0) {
       std::string text;
-      const bool ok = prismshade::logging::decrypt_file(command[2], text);
+      const bool ok = dazed::logging::decrypt_file(command[2], text);
       if (ok) {
          std::ofstream out(command[3], std::ios::binary | std::ios::trunc);
          if (out) out.write(text.data(), static_cast<std::streamsize>(text.size()));
@@ -171,12 +171,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    WNDCLASSW windowClass{};
    windowClass.lpfnWndProc = proc;
    windowClass.hInstance = instance;
-   windowClass.lpszClassName = L"PrismShadeLogView";
+   windowClass.lpszClassName = L"DazedLogView";
    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
    windowClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
    RegisterClassW(&windowClass);
 
-   HWND window = CreateWindowExW(0, L"PrismShadeLogView", L"PrismShade LogView",
+   HWND window = CreateWindowExW(0, L"DazedLogView", L"Dazed LogView",
       WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 820, 560,
       nullptr, nullptr, instance, nullptr);
    if (window == nullptr) return 1;

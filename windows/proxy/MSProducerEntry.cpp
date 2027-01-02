@@ -32,7 +32,7 @@
 // Defined in MSProxyDepth.cpp: validates the attach handoff's pointer against
 // the optional pid and creation time, and accepts a file that carries only the
 // pointer.
-namespace prismshade::windows {
+namespace dazed::windows {
 bool proxy_handoff_pointer(const char *text, std::uintptr_t &pointer);
 }
 
@@ -88,7 +88,7 @@ void trace_line(const char *text, unsigned value = 0)
    wchar_t folder[MAX_PATH]{};
    if (GetTempPathW(MAX_PATH, folder) == 0) return;
    wchar_t path[MAX_PATH]{};
-   _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsprismshade-producer-%lu.txt", folder,
+   _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsdazed-producer-%lu.txt", folder,
       static_cast<unsigned long>(GetCurrentProcessId()));
    HANDLE file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
       nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -123,7 +123,7 @@ using OMUavFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
 void capture_from_context();
 bool flag_present(const wchar_t *name);
 struct ManualMapArgTag;
-using MapArg = prismshade::windows::ManualMapArg;
+using MapArg = dazed::windows::ManualMapArg;
 bool publish_present_relay(MapArg *arg);
 bool publish_om_uav_relay(MapArg *arg);
 void STDMETHODCALLTYPE ps_om_set_uav(ID3D11DeviceContext *, UINT,
@@ -191,7 +191,7 @@ void attach_lite(IDXGISwapChain *swap)
    gSwapWidth = shape.BufferDesc.Width;
    gSwapHeight = shape.BufferDesc.Height;
    // Every capture is checked against this size; a cascade is not the scene.
-   prismshade::windows::proxy_depth_expect(shape.BufferDesc.Width, shape.BufferDesc.Height);
+   dazed::windows::proxy_depth_expect(shape.BufferDesc.Width, shape.BufferDesc.Height);
    // The scene walk first: it names the device the game actually renders with,
    // where GetDevice only names whatever the swapchain was created on.
    if (!resolve_scene_device()) {
@@ -233,7 +233,7 @@ void capture_from_view(ID3D11DepthStencilView *depth)
       // it.  Only a texture array is refused now.
       const bool shape = desc.Width >= 64 && desc.Height >= 64 && desc.ArraySize == 1;
       if (shape) {
-         const bool copied = prismshade::windows::proxy_depth_capture(gDevice, gContext,
+         const bool copied = dazed::windows::proxy_depth_capture(gDevice, gContext,
             texture, ++gFrame);
          // The scene target is persistent: hold it at the first take and let the
          // pump carry the publishing from here.
@@ -264,9 +264,9 @@ void capture_from_view(ID3D11DepthStencilView *depth)
             wchar_t folder[MAX_PATH]{};
             if (GetTempPathW(MAX_PATH, folder) != 0) {
                wchar_t path[MAX_PATH]{};
-               _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsprismshade-depth-%lu.raw",
+               _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsdazed-depth-%lu.raw",
                   folder, static_cast<unsigned long>(GetCurrentProcessId()));
-               if (prismshade::windows::proxy_depth_snapshot(gContext, texture, path))
+               if (dazed::windows::proxy_depth_snapshot(gContext, texture, path))
                   trace_line("snapshot", 1);
             }
          }
@@ -340,7 +340,7 @@ void STDMETHODCALLTYPE ps_om_set(ID3D11DeviceContext *context, UINT count,
    // Copy-off switch for the bisect: the relay still lands and the client still
    // presents, so a death with the switch set is the jump and a death without it
    // is the copy.
-   if (flag_present(L"prismshade-present-nocap.flag")) return;
+   if (flag_present(L"dazed-present-nocap.flag")) return;
    static DWORD lastCopy = 0;
    const DWORD now = GetTickCount();
    if (depth != nullptr && (lastCopy == 0 || now - lastCopy >= 16)) {
@@ -363,14 +363,14 @@ HRESULT STDMETHODCALLTYPE ps_present(IDXGISwapChain *swap, UINT sync, UINT flags
    if (call % 300 == 0) trace_line("ps-heartbeat", static_cast<unsigned>(call));
    // Bare switch: forward only.  GetDevice/GetImmediateContext run inside Present
    // in every run so far, and this separates the jump from those two calls.
-   if (!flag_present(L"prismshade-present-bare.flag")) {
+   if (!flag_present(L"dazed-present-bare.flag")) {
       if (gContext == nullptr) attach_lite(swap);
       if (call < 4) trace_line("ps-context", gContext != nullptr ? 1U : 0U);
    }
    // The OM entry is published once the context exists: its address lives in the
    // context's own table, so this is the first point where it can be read.
    if (!gOMRelayPublished && gContext != nullptr && gArgument != nullptr
-       && !flag_present(L"prismshade-no-om-relay.flag")) {
+       && !flag_present(L"dazed-no-om-relay.flag")) {
       gOMRelayPublished = true;
       if (publish_om_relay(static_cast<MapArg *>(gArgument))) trace_line("om-relay-live");
    }
@@ -399,7 +399,7 @@ void STDMETHODCALLTYPE ps_om_set_uav(ID3D11DeviceContext *context, UINT count,
          trace_line("om-uav-trampoline-fault");
       }
    }
-   if (flag_present(L"prismshade-present-nocap.flag")) return;
+   if (flag_present(L"dazed-present-nocap.flag")) return;
    static DWORD lastCopy = 0;
    const DWORD now = GetTickCount();
    if (depth != nullptr && (lastCopy == 0 || now - lastCopy >= 16)) {
@@ -423,8 +423,8 @@ bool publish_relay(MapArg *arg, void *entryAddress, void *detour, std::size_t re
        || entryAddress == nullptr || detour == nullptr)
       return false;
    auto *base = reinterpret_cast<unsigned char *>(static_cast<std::uintptr_t>(arg->bridgeBase));
-   auto *record = reinterpret_cast<prismshade::windows::BridgeRelayImage *>(base + recordAt);
-   auto *steps = reinterpret_cast<prismshade::windows::BridgeRelayStep *>(base + stepsAt);
+   auto *record = reinterpret_cast<dazed::windows::BridgeRelayImage *>(base + recordAt);
+   auto *steps = reinterpret_cast<dazed::windows::BridgeRelayStep *>(base + stepsAt);
    auto *entry = static_cast<const unsigned char *>(entryAddress);
 
    // A second attach to the same client would steal our own jump instead of the
@@ -452,7 +452,7 @@ bool publish_relay(MapArg *arg, void *entryAddress, void *detour, std::size_t re
       const unsigned length = hde64_disasm(entry + done, &decoded);
       if (length == 0 || (decoded.flags & F_ERROR) != 0) { ok = false; break; }
       if (decoded.opcode == 0xE8 || (decoded.opcode & 0xFD) == 0xE9) { ok = false; break; }
-      if (count >= prismshade::windows::BridgeRelaySteps || done + length > 30) { ok = false; break; }
+      if (count >= dazed::windows::BridgeRelaySteps || done + length > 30) { ok = false; break; }
       steps[count].offset = static_cast<std::uint32_t>(done);
       steps[count].length = static_cast<std::uint8_t>(length);
       steps[count].immediateBytes = static_cast<std::uint8_t>((decoded.flags & 0x3C) >> 2);
@@ -513,8 +513,8 @@ __declspec(noinline) void ps_publish_tick()
    // Bisect switches, read per tick: idle keeps the executors alive and copies
    // nothing, slow drops the tick to 10 Hz.  Both separate a foreign thread being
    // scheduled from the copy work itself.
-   const bool idle = flag_present(L"prismshade-pump-idle.flag");
-   const DWORD period = flag_present(L"prismshade-pump-slow.flag") ? 100U : 16U;
+   const bool idle = flag_present(L"dazed-pump-idle.flag");
+   const DWORD period = flag_present(L"dazed-pump-slow.flag") ? 100U : 16U;
    const LONG now = static_cast<LONG>(GetTickCount());
    const LONG last = gPumpGate;
    if (last != 0 && now - last < static_cast<LONG>(period)) return;
@@ -527,7 +527,7 @@ __declspec(noinline) void ps_publish_tick()
    __try {
       const LONG64 frame = InterlockedIncrement64(
          reinterpret_cast<volatile LONG64 *>(&gFrame));
-      if (prismshade::windows::proxy_depth_capture(gDevice, gContext, gCachedDepth,
+      if (dazed::windows::proxy_depth_capture(gDevice, gContext, gCachedDepth,
              static_cast<std::uint64_t>(frame)))
          InterlockedIncrement(&gPumpCopies);
    } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -657,11 +657,11 @@ void start_pump()
    // the client ends the session 7-14 s after sustained execution out of this
    // image starts - the persistent loop and the short timer callback both.  The
    // shipped route stays the one measured window; this is armed by name.
-   if (!flag_present(L"prismshade-pump.flag")) return;
+   if (!flag_present(L"dazed-pump.flag")) return;
    if (InterlockedCompareExchange(&gPumpStarted, 1, 0) != 0) return;
    // The cave executor is a shape of its own: arming the timer as well would make
    // a death unattributable.
-   if (flag_present(L"prismshade-pump-cave.flag")) {
+   if (flag_present(L"dazed-pump-cave.flag")) {
       trace_line("pump-executor", 3);
       start_cave_executor();
       return;
@@ -674,7 +674,7 @@ void start_pump()
    // The persistent loop keeps a frame of this image on a pool thread for the whole
    // session; a short timer callback unwinds to pool code between ticks.  Only the
    // timer is armed unless the loop is asked for by name.
-   if (flag_present(L"prismshade-pump-loop.flag")) {
+   if (flag_present(L"dazed-pump-loop.flag")) {
       const BOOL queued = QueueUserWorkItem(ps_pump_loop, nullptr, 0) != FALSE;
       trace_line("pump-work-armed", queued ? 1U : 0U);
    } else {
@@ -699,7 +699,7 @@ DWORD WINAPI ps_clear_watchdog(void *)
          trace_line("watch-stalled", enters);
          trace_line("watch-stage", static_cast<unsigned>(gClearStage));
          trace_line("watch-capture", static_cast<unsigned>(
-            prismshade::windows::gCaptureStage));
+            dazed::windows::gCaptureStage));
       }
       lastEnters = enters;
    }
@@ -719,7 +719,7 @@ void STDMETHODCALLTYPE ps_clear_depth(ID3D11DeviceContext *context, ID3D11DepthS
    // Silent mode: forward and nothing else.  No trace, no copy, no watchdog - the
    // only thing left in the session is the jump in d3d11's code page, so a death
    // here is the patch itself and not the work inside it.
-   if (flag_present(L"prismshade-silent.flag")) {
+   if (flag_present(L"dazed-silent.flag")) {
       if (gRealClear != nullptr) {
          __try { gRealClear(context, view, clearFlags, depthValue, stencil); }
          __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -749,7 +749,7 @@ void STDMETHODCALLTYPE ps_clear_depth(ID3D11DeviceContext *context, ID3D11DepthS
    }
    // Copy first, clear second.  After the clear the view is the cleared surface -
    // every pixel 1.0 - so a copy taken afterwards can only ever be a blank frame.
-   if (!flag_present(L"prismshade-present-nocap.flag") && view != nullptr) {
+   if (!flag_present(L"dazed-present-nocap.flag") && view != nullptr) {
       static DWORD lastCopy = 0;
       const DWORD now = GetTickCount();
       // 16 ms so a per-frame entry can publish at the display rate; the
@@ -839,7 +839,7 @@ LONG CALLBACK ps_clear_break(EXCEPTION_POINTERS *info)
          ++enters;
          if (enters < 4) trace_line("bp-enter", enters);
          if (enters % 300 == 0) trace_line("bp-heartbeat", enters);
-         if (!flag_present(L"prismshade-present-nocap.flag") && enters % 4 == 0)
+         if (!flag_present(L"dazed-present-nocap.flag") && enters % 4 == 0)
             capture_from_view(view);
       }
    } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -926,8 +926,8 @@ void WINAPI ps_guard_install(void *, unsigned char)
    if (arg == nullptr || arg->bridgeBase == 0) return;
    auto *bridgeBase = reinterpret_cast<unsigned char *>(
       static_cast<std::uintptr_t>(arg->bridgeBase));
-   auto *preset = reinterpret_cast<prismshade::windows::BridgeRelayImage *>(
-      bridgeBase + prismshade::windows::BridgeClearOffset);
+   auto *preset = reinterpret_cast<dazed::windows::BridgeRelayImage *>(
+      bridgeBase + dazed::windows::BridgeClearOffset);
    const std::uintptr_t entry = static_cast<std::uintptr_t>(preset->entry);
    if (entry == 0) { trace_line("guard-entry-missing"); return; }
    if (AddVectoredExceptionHandler(1, ps_clear_break) == nullptr) {
@@ -958,9 +958,9 @@ void WINAPI ps_guard_install(void *, unsigned char)
 // what ended the sessions that tried to arm immediately.
 bool install_clear_break_late(MapArg *arg)
 {
-   auto *preset = reinterpret_cast<prismshade::windows::BridgeRelayImage *>(
+   auto *preset = reinterpret_cast<dazed::windows::BridgeRelayImage *>(
       reinterpret_cast<unsigned char *>(static_cast<std::uintptr_t>(arg->bridgeBase))
-      + prismshade::windows::BridgeClearOffset);
+      + dazed::windows::BridgeClearOffset);
    const std::uintptr_t entry = static_cast<std::uintptr_t>(preset->entry);
    if (entry == 0) { trace_line("bp-entry-missing"); return false; }
    if (AddVectoredExceptionHandler(1, ps_clear_break) == nullptr) {
@@ -985,8 +985,8 @@ bool install_clear_break(MapArg *arg)
 {
    auto *bridgeBase = reinterpret_cast<unsigned char *>(
       static_cast<std::uintptr_t>(arg->bridgeBase));
-   auto *preset = reinterpret_cast<prismshade::windows::BridgeRelayImage *>(
-      bridgeBase + prismshade::windows::BridgeClearOffset);
+   auto *preset = reinterpret_cast<dazed::windows::BridgeRelayImage *>(
+      bridgeBase + dazed::windows::BridgeClearOffset);
    const std::uintptr_t entry = static_cast<std::uintptr_t>(preset->entry);
    if (entry == 0) { trace_line("bp-entry-missing"); return false; }
    if (AddVectoredExceptionHandler(1, ps_clear_break) == nullptr) {
@@ -1082,7 +1082,7 @@ void STDMETHODCALLTYPE ps_probe_set_shader(ID3D11DeviceContext *context,
       wchar_t folder[MAX_PATH]{};
       wchar_t path[MAX_PATH]{};
       if (GetTempPathW(MAX_PATH, folder) != 0
-         && _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsprismshade-probe-%lu.txt", folder,
+         && _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsdazed-probe-%lu.txt", folder,
             static_cast<unsigned long>(GetCurrentProcessId())) > 0) {
          HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1207,12 +1207,12 @@ bool publish_clear_relay(MapArg *arg)
 {
    auto *bridgeBase = reinterpret_cast<unsigned char *>(
       static_cast<std::uintptr_t>(arg->bridgeBase));
-   auto *preset = reinterpret_cast<prismshade::windows::BridgeRelayImage *>(
-      bridgeBase + prismshade::windows::BridgeClearOffset);
+   auto *preset = reinterpret_cast<dazed::windows::BridgeRelayImage *>(
+      bridgeBase + dazed::windows::BridgeClearOffset);
    void *entry = reinterpret_cast<void *>(static_cast<std::uintptr_t>(preset->entry));
    if (entry == nullptr) { trace_line("clear-entry-missing"); return false; }
    const bool ok = publish_relay(arg, entry, reinterpret_cast<void *>(&ps_clear_depth),
-      prismshade::windows::BridgeClearOffset, prismshade::windows::BridgeClearStepsOffset,
+      dazed::windows::BridgeClearOffset, dazed::windows::BridgeClearStepsOffset,
       // 64-byte slots: the host refuses anything else, and 0xE0 is only 32-aligned.
       0x100, "clear-relay", "clear-relay-refused");
    if (ok) gRealClear = reinterpret_cast<ClearFn>(
@@ -1224,8 +1224,8 @@ bool publish_present_relay(MapArg *arg)
 {
    const bool ok = publish_relay(arg, reinterpret_cast<void *>(
          static_cast<std::uintptr_t>(arg != nullptr ? arg->hookTargets[0] : 0)),
-      reinterpret_cast<void *>(&ps_present), prismshade::windows::BridgeRelayOffset,
-      prismshade::windows::BridgeRelayStepsOffset, 0, "present-relay", "present-relay-refused");
+      reinterpret_cast<void *>(&ps_present), dazed::windows::BridgeRelayOffset,
+      dazed::windows::BridgeRelayStepsOffset, 0, "present-relay", "present-relay-refused");
    if (ok) gRealPresent = reinterpret_cast<PresentFn>(
       static_cast<std::uintptr_t>(arg->trampolineBase));
    return ok;
@@ -1242,12 +1242,12 @@ bool publish_om_relay(MapArg *arg)
    // written before the stub dispatches, so it is already there.
    auto *bridgeBase = reinterpret_cast<unsigned char *>(
       static_cast<std::uintptr_t>(arg->bridgeBase));
-   auto *preset = reinterpret_cast<prismshade::windows::BridgeRelayImage *>(
-      bridgeBase + prismshade::windows::BridgeRelay2Offset);
+   auto *preset = reinterpret_cast<dazed::windows::BridgeRelayImage *>(
+      bridgeBase + dazed::windows::BridgeRelay2Offset);
    void *entry = reinterpret_cast<void *>(static_cast<std::uintptr_t>(preset->entry));
    if (entry == nullptr) { trace_line("om-entry-missing"); return false; }
    const bool ok = publish_relay(arg, entry, reinterpret_cast<void *>(&ps_om_set),
-      prismshade::windows::BridgeRelay2Offset, prismshade::windows::BridgeRelay2StepsOffset,
+      dazed::windows::BridgeRelay2Offset, dazed::windows::BridgeRelay2StepsOffset,
       0x80, "om-relay", "om-relay-refused");
    if (ok) gRealOMSet = reinterpret_cast<OMSetFn>(
       static_cast<std::uintptr_t>(arg->trampolineBase + 0x80));
@@ -1274,7 +1274,7 @@ void STDMETHODCALLTYPE ps_set_shader(ID3D11DeviceContext *context, ID3D11PixelSh
    if (gHit != nullptr) SetEvent(gHit);
    // Forward-only mode separates "the clone is in use" from "the copy did
    // something the client hates".
-   if (!flag_present(L"prismshade-thunk-forward.flag")) capture_from_context();
+   if (!flag_present(L"dazed-thunk-forward.flag")) capture_from_context();
    if (gOriginalPSSetShader != nullptr) gOriginalPSSetShader(context, shader, instances, count);
 }
 
@@ -1317,7 +1317,7 @@ void capture_from_context()
             gLastCopy = now;
             static unsigned copyTraces = 0;
             if (copyTraces < 3) { ++copyTraces; trace_line("ps-copy"); }
-            const bool copied = prismshade::windows::proxy_depth_capture(gDevice, gContext,
+            const bool copied = dazed::windows::proxy_depth_capture(gDevice, gContext,
                texture, ++gFrame);
             static unsigned reported = 0;
             if (copied && reported++ < 3) trace_line("capture", reported);
@@ -1469,7 +1469,7 @@ void write_flip_file()
    wchar_t folder[MAX_PATH]{};
    if (GetTempPathW(MAX_PATH, folder) == 0) return;
    wchar_t path[MAX_PATH]{};
-   _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsprismshade-flip-%lu.txt", folder,
+   _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsdazed-flip-%lu.txt", folder,
       static_cast<unsigned long>(GetCurrentProcessId()));
    HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
       FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1510,7 +1510,7 @@ bool attach(IDXGISwapChain *swap)
    // Named for the host: it waits on this instead of reading a trace file, so a
    // hit is visible even if the session ends in the same frame.
    wchar_t hitName[64]{};
-   _snwprintf_s(hitName, _TRUNCATE, L"Local\\PrismShadeHit-%lu",
+   _snwprintf_s(hitName, _TRUNCATE, L"Local\\DazedHit-%lu",
       static_cast<unsigned long>(GetCurrentProcessId()));
    gHit = CreateEventW(nullptr, TRUE, FALSE, hitName);
    if (!clone_vtable()) return false;
@@ -1522,7 +1522,7 @@ bool attach(IDXGISwapChain *swap)
    // session, and so does a thread started from this image (it never runs); the
    // one shape left is the object being repointed from outside, a couple of
    // seconds after the clone is in place.
-   if (flag_present(L"prismshade-probe-protect.flag")) {
+   if (flag_present(L"dazed-probe-protect.flag")) {
       // Nothing written, nothing redirected: one page of a loaded module is made
       // writable and executable and put back.  If this alone ends the session,
       // the client watches protection changes; if it survives, the watch is on
@@ -1540,7 +1540,7 @@ bool attach(IDXGISwapChain *swap)
       } else {
          trace_line("probe-failed", GetLastError());
       }
-   } else if (flag_present(L"prismshade-patch-table.flag")) {
+   } else if (flag_present(L"dazed-patch-table.flag")) {
       // No object write at all: the slot is replaced inside the original table
       // itself.  Every flip of an object ended the session here, so this asks
       // whether the table's own page is watched the same way.
@@ -1555,7 +1555,7 @@ bool attach(IDXGISwapChain *swap)
          VirtualProtect(&table[kSetShaderSlot], sizeof(void *), tableOld, &ignored);
          trace_line("table-patched");
       }
-   } else if (flag_present(L"prismshade-flip-inline.flag")) {
+   } else if (flag_present(L"dazed-flip-inline.flag")) {
       // Same 8-byte write, from inside the process.  The host-side write and the
       // write that changes nothing both ended the session; this is the shape the
       // working version uses, with the full 160-entry clone.
@@ -1573,7 +1573,7 @@ unsigned long long read_handoff()
    wchar_t folder[MAX_PATH]{};
    if (GetTempPathW(MAX_PATH, folder) == 0) return 0;
    wchar_t path[MAX_PATH]{};
-   _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsprismshade-attach-%lu.txt", folder,
+   _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsdazed-attach-%lu.txt", folder,
       static_cast<unsigned long>(GetCurrentProcessId()));
    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1588,7 +1588,7 @@ unsigned long long read_handoff()
    if (!ok || read == 0) return 0;
    text[read] = 0;
    std::uintptr_t pointer = 0;
-   if (!prismshade::windows::proxy_handoff_pointer(text, pointer)) return 0;
+   if (!dazed::windows::proxy_handoff_pointer(text, pointer)) return 0;
    return static_cast<unsigned long long>(pointer);
 }
 
@@ -1615,7 +1615,7 @@ extern "C" int __stdcall ProducerStartup(void *argument)
    gArgument = argument;
    // Feeder mode: publish the Present relay and stop.  No clone, no flip, no
    // write anywhere in the client - the host owns the trampoline and the jump.
-   if (flag_present(L"prismshade-present-feed.flag")) {
+   if (flag_present(L"dazed-present-feed.flag")) {
       auto *arg = static_cast<MapArg *>(argument);
       // Never fall through to the clone/flip in feeder mode: an argument this
       // image cannot read must leave the client untouched, not kill it.
@@ -1643,7 +1643,7 @@ extern "C" int __stdcall ProducerStartup(void *argument)
          wchar_t folder[MAX_PATH]{};
          if (GetTempPathW(MAX_PATH, folder) != 0) {
             wchar_t file[MAX_PATH]{};
-            _snwprintf_s(file, MAX_PATH, _TRUNCATE, L"%lsprismshade-maparg-%lu.txt", folder,
+            _snwprintf_s(file, MAX_PATH, _TRUNCATE, L"%lsdazed-maparg-%lu.txt", folder,
                static_cast<unsigned long>(GetCurrentProcessId()));
             HANDLE in = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1670,31 +1670,31 @@ extern "C" int __stdcall ProducerStartup(void *argument)
          // the fewer code pages touched the longer the session lasts.
          // Isolation switch: map and seed the records but touch no code page.
          // A session that dies with this on says the patch is not the cause.
-         if (flag_present(L"prismshade-canary.flag"))
+         if (flag_present(L"dazed-canary.flag"))
             patch_canary();
-         if (!flag_present(L"prismshade-map-only.flag")) {
+         if (!flag_present(L"dazed-map-only.flag")) {
             // Code patch by default: the vtable swap gets the client killed within
             // twenty seconds, the code page lasts about two minutes, and mapping
             // with no patch at all survives as long as the session does.
             // Object vtable first: it writes one heap pointer and no module memory.
             // The code patch is kept behind a flag because it ends the session at
             // about two minutes, measured, with the hook doing nothing at all.
-            if (flag_present(L"prismshade-code-patch.flag"))
+            if (flag_present(L"dazed-code-patch.flag"))
                publish_clear_relay(static_cast<MapArg *>(argument));
-            else if (flag_present(L"prismshade-break-late.flag"))
+            else if (flag_present(L"dazed-break-late.flag"))
                install_clear_break_late(static_cast<MapArg *>(argument));
-            else if (flag_present(L"prismshade-break.flag"))
+            else if (flag_present(L"dazed-break.flag"))
                install_clear_break(static_cast<MapArg *>(argument));
-            else if (flag_present(L"prismshade-vptr.flag"))
+            else if (flag_present(L"dazed-vptr.flag"))
                install_vptr_object(static_cast<MapArg *>(argument));
-            else if (flag_present(L"prismshade-rehunt.flag")) {
+            else if (flag_present(L"dazed-rehunt.flag")) {
                // The host patches the context objects itself, after the renderer has
                // created them.  All this side does is name its detour and the real
                // entry in the bridge record, and remember the entry to forward to.
-               auto *preset = reinterpret_cast<prismshade::windows::BridgeRelayImage *>(
+               auto *preset = reinterpret_cast<dazed::windows::BridgeRelayImage *>(
                   reinterpret_cast<unsigned char *>(
                      static_cast<std::uintptr_t>(static_cast<MapArg *>(argument)->bridgeBase))
-                  + prismshade::windows::BridgeClearOffset);
+                  + dazed::windows::BridgeClearOffset);
                const std::uint64_t entry = preset->entry;
                preset->detour = reinterpret_cast<std::uint64_t>(&ps_clear_depth);
                preset->entry = entry;
@@ -1718,9 +1718,9 @@ extern "C" int __stdcall ProducerStartup(void *argument)
                }
                trace_line("rehunt-ready", static_cast<unsigned>(entry & 0xFFFF));
             }
-            else if (flag_present(L"prismshade-probe.flag"))
+            else if (flag_present(L"dazed-probe.flag"))
                install_probe(static_cast<MapArg *>(argument));
-            else if (flag_present(L"prismshade-vtable-slot.flag"))
+            else if (flag_present(L"dazed-vtable-slot.flag"))
                install_vtable_slot(static_cast<MapArg *>(argument));
             else {
                // Hardware breakpoint, armed after the client has settled: no byte
@@ -1733,7 +1733,7 @@ extern "C" int __stdcall ProducerStartup(void *argument)
                // PAGE_GUARD on the clear page wedges the client: the page holds hot
                // neighbours, every execution traps, and re-arming it turns the
                // renderer into an exception storm.  Off unless asked for by name.
-               if (flag_present(L"prismshade-guard.flag"))
+               if (flag_present(L"dazed-guard.flag"))
                   ps_guard_install(nullptr, 0);
                else
                   trace_line("hook-off", 1);
@@ -1741,7 +1741,7 @@ extern "C" int __stdcall ProducerStartup(void *argument)
          }
          else
             trace_line("map-only", 1);
-         if (flag_present(L"prismshade-om-relay.flag"))
+         if (flag_present(L"dazed-om-relay.flag"))
             publish_om_relay(static_cast<MapArg *>(argument));
       }
       return 0;

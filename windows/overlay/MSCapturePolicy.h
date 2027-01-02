@@ -6,7 +6,7 @@
 // Which capture mechanism the overlay tries, in what order, and where the
 // game's client area sits inside a desktop frame. Pure logic, so the tests run
 // without Windows.
-namespace prismshade::windows {
+namespace dazed::windows {
 
 enum class CaptureMode { Automatic, Window, Desktop };
 
@@ -43,7 +43,7 @@ inline bool desktop_capture_available(unsigned long build)
    return build >= kDesktopCaptureMinimumBuild;
 }
 
-// The value of PRISMSHADE_CAPTURE. Anything but the two named backends leaves
+// The value of DAZED_CAPTURE. Anything but the two named backends leaves
 // the choice to the overlay.
 inline CaptureMode capture_mode(std::wstring_view value)
 {

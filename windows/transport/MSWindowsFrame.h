@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 constexpr std::size_t PacketSize = 128;
 using Packet = std::array<std::uint8_t, PacketSize>;

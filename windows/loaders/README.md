@@ -10,8 +10,8 @@
 > from the on-disk ntdll, not hard-coded. The standard-LoadLibrary description below is the
 > older explicit-load route, still used by the synthetic controls and `--hook-capture`.
 
-`prismshade-injector.exe {start|stop} <x64 PID> <absolute DLL path>` uses normal Windows
-DLL loading and explicit `prism_runtime_start` / `prism_runtime_stop` exports. It validates
+`dazed-injector.exe {start|stop} <x64 PID> <absolute DLL path>` uses normal Windows
+DLL loading and explicit `dazed_runtime_start` / `dazed_runtime_stop` exports. It validates
 target architecture and DLL exports, locates the remote Windows loader module independently
 of local ASLR addresses, and verifies the exact DLL path in the target module list.
 On Windows 11 the process-machine query distinguishes an emulated AMD64 process from
@@ -40,7 +40,7 @@ and [TESTING.md](../TESTING.md).
 
 `injector.exe` keeps a live console and tray menu and prepares capture for visible
 Roblox sessions. It does not register login startup: the controller calls
-`startup(false)` and removes a legacy `PrismShadeWindows` Run entry. The controller
+`startup(false)` and removes a legacy `DazedWindows` Run entry. The controller
 launches the overlay automatically once on the current path; the older manual
 open-and-reopen workflow is kept for the explicit-load routes. Both filename variants
 have the same lifecycle. Closing/reopening the renderer preserves capture readiness.

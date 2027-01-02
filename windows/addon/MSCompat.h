@@ -1,7 +1,7 @@
 #pragma once
 
-// The small part of PrismShade's add-on API the PrismShade menu uses, backed by
-// the Direct3D 11 engine instead of PrismShade. The menu sources are unchanged:
+// The small part of Dazed's add-on API the Dazed menu uses, backed by
+// the Direct3D 11 engine instead of Dazed. The menu sources are unchanged:
 // they include this header through MSMenuImGui.h, and every call lands on the
 // engine, the ImGui host or the configuration file.
 
@@ -22,11 +22,11 @@
 
 #include <d3d11.h>
 
-#define PRISM_HOST_API_VERSION 20
+#define DAZED_HOST_API_VERSION 20
 
 class MSEffectRuntime;
 
-namespace prism {
+namespace dazed {
 
 namespace api {
 
@@ -215,10 +215,10 @@ public:
 enum class addon_event {
    init_effect_runtime,
    destroy_effect_runtime,
-   prism_overlay,
-   prism_begin_effects,
+   dazed_overlay,
+   dazed_begin_effects,
    advanced_open_overlay,
-   prism_set_effects_state,
+   dazed_set_effects_state,
 };
 
 namespace log {
@@ -266,4 +266,4 @@ std::uint32_t overlay_key();
 
 }  // namespace compat
 
-}  // namespace prism
+}  // namespace dazed

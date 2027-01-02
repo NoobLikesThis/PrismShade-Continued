@@ -18,7 +18,7 @@
 // Camera-only vectors handle static geometry and camera turns (including the
 // skybox via a pure rotational ray). Moving characters/objects need the
 // backend's optical flow until per-object engine motion vectors exist.
-namespace prismshade::windows {
+namespace dazed::windows {
 
 constexpr float kMotionVectorSkyDepth = 1.0e-6f;
 // Reset thresholds for CameraHistory. Roblox units are studs; a teleport or cut
@@ -129,4 +129,4 @@ private:
    MotionVectorDiagnostics diagnostics_{};
 };
 
-}  // namespace prismshade::windows
+}  // namespace dazed::windows

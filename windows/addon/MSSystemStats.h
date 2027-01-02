@@ -7,7 +7,7 @@
 // memory use, for the whole system, the game and the overlay. A thread of
 // its own samples once a second, and only while the page asks for it, since
 // reading the graphics engines' counters can take several milliseconds.
-namespace prismshade::menu {
+namespace dazed::menu {
 
 // A value below zero is one that could not be read.
 struct SystemSnapshot {

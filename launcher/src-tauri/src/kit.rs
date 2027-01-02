@@ -8,10 +8,10 @@ use serde::Serialize;
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase")]
 pub enum AddonState {
-   // PrismShade has not run the kit's overlay yet, so there is no log to read.
+   // Dazed has not run the kit's overlay yet, so there is no log to read.
    Unknown,
    Loaded,
-   // The regular PrismShade build is installed; add-ons are skipped.
+   // The regular Dazed build is installed; add-ons are skipped.
    LimitedBuild,
    NotLoaded,
 }
@@ -43,19 +43,19 @@ pub fn overlay_name(dir: &Path) -> Option<&'static str> {
    }
 }
 
-// What PrismShade's own log says about the kit's add-on, from the text of PrismShade.log.
+// What Dazed's own log says about the kit's add-on, from the text of Dazed.log.
 pub fn addon_state(log: &str) -> AddonState {
    let mut state = AddonState::NotLoaded;
 
    for line in log.lines() {
-      let names_addon = line.contains("PrismShade.addon");
+      let names_addon = line.contains("Dazed.addon");
 
-      if line.contains("PrismShade menu registered") {
+      if line.contains("Dazed menu registered") {
          state = AddonState::Loaded;
       } else if names_addon && line.contains("limited add-on functionality") {
          state = AddonState::LimitedBuild;
       } else if names_addon && (line.contains("Loading add-on") || line.contains("Failed to load add-on")) {
-         // PrismShade logs this before LoadLibraryEx and AddonInit. The menu's
+         // Dazed logs this before LoadLibraryEx and AddonInit. The menu's
          // own completion marker is the evidence that initialization worked.
          state = AddonState::NotLoaded;
       }
@@ -71,7 +71,7 @@ struct LogCache {
    addon: AddonState,
 }
 
-// The inspect timer runs every four seconds; PrismShade.log's add-on lines are written
+// The inspect timer runs every four seconds; Dazed.log's add-on lines are written
 // at start-up, so an unchanged (size, mtime) reuses the last answer instead of
 // re-reading the tail.
 fn addon_for_log(cache: &mut Option<LogCache>, log: &Path) -> AddonState {
@@ -110,9 +110,9 @@ pub fn inspect(dir: Option<&Path>) -> KitStatus {
 
    let overlay = overlay_name(dir);
    let engine = dir.join("dxgi.dll").is_file() || dir.join("d3d11.dll").is_file();
-   // The tail, not the file: PrismShade.log grows for the life of an install and this
+   // The tail, not the file: Dazed.log grows for the life of an install and this
    // runs on a four-second timer. The lines this reads are written at start-up.
-   let log = dir.join("PrismShade.log");
+   let log = dir.join("Dazed.log");
    let addon = {
       let mut cache = LOG_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
       addon_for_log(&mut cache, &log)
@@ -125,7 +125,7 @@ pub fn inspect(dir: Option<&Path>) -> KitStatus {
       nvidia: overlay == Some(NVIDIA_OVERLAY),
       injector: dir.join("injector.exe").is_file(),
       overlay: overlay.is_some(),
-      addon_file: dir.join("PrismShade.addon").is_file(),
+      addon_file: dir.join("Dazed.addon").is_file(),
       engine,
       addon,
       logs_dir: logs.is_dir().then_some(logs),
@@ -146,7 +146,7 @@ mod tests {
    use super::*;
 
    fn scratch(name: &str) -> PathBuf {
-      let folder = std::env::temp_dir().join(format!("prismshade-kit-test-{name}-{}", std::process::id()));
+      let folder = std::env::temp_dir().join(format!("dazed-kit-test-{name}-{}", std::process::id()));
 
       let _ = fs::remove_dir_all(&folder);
       fs::create_dir_all(&folder).unwrap();
@@ -167,7 +167,7 @@ mod tests {
    fn a_full_kit_is_recognised() {
       let folder = scratch("full");
 
-      for name in ["injector.exe", "overlay.exe", "PrismShade.addon", "dxgi.dll"] {
+      for name in ["injector.exe", "overlay.exe", "Dazed.addon", "dxgi.dll"] {
          fs::write(folder.join(name), b"x").unwrap();
       }
 
@@ -197,21 +197,21 @@ mod tests {
    fn engine_log_lines_decide_the_addon_state() {
       assert_eq!(addon_state(""), AddonState::NotLoaded);
       assert_eq!(
-         addon_state("Loading add-on from 'C:\\kit\\PrismShade.addon' ...\nPrismShade menu registered"),
+         addon_state("Loading add-on from 'C:\\kit\\Dazed.addon' ...\nDazed menu registered"),
          AddonState::Loaded
       );
       assert_eq!(
-         addon_state("Skipped loading add-on 'C:\\kit\\PrismShade.addon' because of limited add-on functionality"),
+         addon_state("Skipped loading add-on 'C:\\kit\\Dazed.addon' because of limited add-on functionality"),
          AddonState::LimitedBuild
       );
       assert_eq!(addon_state("Loading add-on from 'C:\\other\\Thing.addon'"), AddonState::NotLoaded);
-      assert_eq!(addon_state("Loading add-on from 'C:\\kit\\PrismShade.addon' ..."), AddonState::NotLoaded);
+      assert_eq!(addon_state("Loading add-on from 'C:\\kit\\Dazed.addon' ..."), AddonState::NotLoaded);
       assert_eq!(
-         addon_state("Loading add-on from 'C:\\kit\\PrismShade.addon' ...\nFailed to load add-on from 'C:\\kit\\PrismShade.addon' with error code 126!"),
+         addon_state("Loading add-on from 'C:\\kit\\Dazed.addon' ...\nFailed to load add-on from 'C:\\kit\\Dazed.addon' with error code 126!"),
          AddonState::NotLoaded
       );
       assert_eq!(
-         addon_state("PrismShade menu registered\nLoading add-on from 'C:\\kit\\PrismShade.addon' ..."),
+         addon_state("Dazed menu registered\nLoading add-on from 'C:\\kit\\Dazed.addon' ..."),
          AddonState::NotLoaded
       );
    }
@@ -230,8 +230,8 @@ mod tests {
    #[test]
    fn an_unchanged_engine_log_uses_the_cached_addon_state() {
       let folder = scratch("log-cache");
-      let log = folder.join("PrismShade.log");
-      fs::write(&log, "PrismShade menu registered\n").unwrap();
+      let log = folder.join("Dazed.log");
+      fs::write(&log, "Dazed menu registered\n").unwrap();
 
       let mut cache = None;
       assert_eq!(addon_for_log(&mut cache, &log), AddonState::Loaded);
@@ -247,7 +247,7 @@ mod tests {
       assert_eq!(addon_for_log(&mut cache, &log), AddonState::LimitedBuild);
 
       // A changed log is re-read and replaces the cache.
-      fs::write(&log, "Loading add-on from 'C:\\kit\\PrismShade.addon' ...\n").unwrap();
+      fs::write(&log, "Loading add-on from 'C:\\kit\\Dazed.addon' ...\n").unwrap();
       assert_eq!(addon_for_log(&mut cache, &log), AddonState::NotLoaded);
       assert_eq!(addon_for_log(&mut cache, &folder.join("missing.log")), AddonState::Unknown);
       let _ = fs::remove_dir_all(&folder);

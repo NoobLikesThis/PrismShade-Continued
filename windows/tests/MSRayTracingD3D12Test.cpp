@@ -23,11 +23,11 @@
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
-using prismshade::windows::RayTracingFrameParams;
-using prismshade::windows::RayTracingRenderer;
-using prismshade::windows::build_camera_state;
-using prismshade::windows::CameraInput;
-using prismshade::windows::CameraState;
+using dazed::windows::RayTracingFrameParams;
+using dazed::windows::RayTracingRenderer;
+using dazed::windows::build_camera_state;
+using dazed::windows::CameraInput;
+using dazed::windows::CameraState;
 
 namespace {
 

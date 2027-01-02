@@ -15,7 +15,7 @@
 
 #pragma comment(lib, "bcrypt.lib")
 
-namespace prismshade::logging {
+namespace dazed::logging {
 namespace {
 
 constexpr unsigned char kMagic[4] = {'P', 'S', 'L', '2'};
@@ -27,8 +27,8 @@ constexpr std::size_t kSealChunkBytes = 8 * 1024 * 1024;
 
 // The key compiled into both the controller and the viewer of one build. A build
 // without it leaves logs readable.
-#ifdef PRISMSHADE_LOG_KEY_HEX
-constexpr char kKeyHex[] = PRISMSHADE_LOG_KEY_HEX;
+#ifdef DAZED_LOG_KEY_HEX
+constexpr char kKeyHex[] = DAZED_LOG_KEY_HEX;
 #else
 constexpr char kKeyHex[] = "";
 #endif
@@ -354,4 +354,4 @@ unsigned LogSealer::seal(const std::filesystem::path &folder, bool truncate)
    return sealedFiles;
 }
 
-} // namespace prismshade::logging
+} // namespace dazed::logging

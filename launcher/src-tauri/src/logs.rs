@@ -143,7 +143,7 @@ mod tests {
          ("STATUS Rendering target=1 renderer=2 code=0", Stage::Rendering),
          ("STATUS Hidden: game inactive or minimized target=1", Stage::Hidden),
          ("STATUS Bypass: depth unavailable or stale target=1", Stage::Hidden),
-         ("STATUS Failed: PrismShade engine DLL missing.", Stage::Failed),
+         ("STATUS Failed: Dazed engine DLL missing.", Stage::Failed),
          ("STATUS Focus the intended Roblox window, then open the overlay.", Stage::NeedsFocus),
          ("STATUS Stopping capture and overlays", Stage::Stopping),
       ];
@@ -161,7 +161,7 @@ mod tests {
 
    #[test]
    fn the_tail_starts_at_a_whole_line() {
-      let folder = std::env::temp_dir().join(format!("prismshade-log-test-{}", std::process::id()));
+      let folder = std::env::temp_dir().join(format!("dazed-log-test-{}", std::process::id()));
 
       fs::create_dir_all(&folder).unwrap();
 
@@ -177,7 +177,7 @@ mod tests {
 
    #[test]
    fn newest_ignores_sealed_plog_companions() {
-      let folder = std::env::temp_dir().join(format!("prismshade-plog-test-{}", std::process::id()));
+      let folder = std::env::temp_dir().join(format!("dazed-plog-test-{}", std::process::id()));
       let _ = fs::remove_dir_all(&folder);
       fs::create_dir_all(&folder).unwrap();
 

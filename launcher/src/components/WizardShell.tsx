@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef } from "react";
 
 import { Logo } from "./Logo";
-import { PrismArt } from "./PrismArt";
+import { DazedArt } from "./DazedArt";
 
 interface WizardShellProps {
    steps: readonly string[];
@@ -73,7 +73,7 @@ export function WizardShell({ steps, step, contentKey, label, overlay = false, w
          <aside className="wizard__side">
             <div className="wizard__brand">
                <Logo size={54} />
-               <p className="wizard__name">PrismShade</p>
+               <p className="wizard__name">Dazed</p>
                <p className="wizard__product">Windows · First-run setup</p>
             </div>
             <ol className="steps" aria-label="Progress">
@@ -104,7 +104,7 @@ export function WizardShell({ steps, step, contentKey, label, overlay = false, w
          </aside>
          <section className={wide ? "wizard__main wizard__main--welcome" : "wizard__main"}>
             <div className="wizard__art" aria-hidden="true">
-               <PrismArt />
+               <DazedArt />
             </div>
             <nav className="wizard__stepper" aria-label="Setup progress">
                <ol className="hsteps">

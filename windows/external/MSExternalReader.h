@@ -23,7 +23,7 @@
 #endif
 #include <windows.h>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 class ExternalReader {
 public:

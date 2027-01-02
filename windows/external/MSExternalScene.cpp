@@ -4,7 +4,7 @@
 #include <cmath>
 #include <cstring>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 namespace {
 
 // windows/generated/offsets.h for client build version-4ea8e85481e34f46.

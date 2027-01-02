@@ -228,7 +228,7 @@ export function Settings({ settings, kit, account, accountBusy, accountError, fo
             ) : (
                <Row
                   title="Link your Roblox account"
-                  text="Opens Roblox’s sign-in page in a separate private window. PrismShade keeps only your public Roblox name and avatar and drops the sign-in cookie after the lookup. Your password never touches PrismShade."
+                  text="Opens Roblox’s sign-in page in a separate private window. Dazed keeps only your public Roblox name and avatar and drops the sign-in cookie after the lookup. Your password never touches Dazed."
                >
                   <button type="button" className="button" disabled={accountBusy} onClick={() => void onSignIn()}>
                      {accountBusy ? <span className="spinner" aria-hidden="true" /> : null}
@@ -243,7 +243,7 @@ export function Settings({ settings, kit, account, accountBusy, accountError, fo
             ) : null}
          </Section>
 
-         <Section title="PrismShade kit">
+         <Section title="Dazed kit">
             {/* A self-contained build carries its kit inside itself; offering to
                 point it somewhere else is offering to break what it shipped as. */}
             {bundled ? (
@@ -272,21 +272,21 @@ export function Settings({ settings, kit, account, accountBusy, accountError, fo
                   Logs
                </button>
             </Row>
-            <Row title="Close Roblox with PrismShade" text="Off by default: stopping PrismShade leaves the game running. On, the game closes when PrismShade does — the way a console launcher behaves.">
+            <Row title="Close Roblox with Dazed" text="Off by default: stopping Dazed leaves the game running. On, the game closes when Dazed does — the way a console launcher behaves.">
                <Toggle
-                  label="Close Roblox with PrismShade"
+                  label="Close Roblox with Dazed"
                   checked={settings.closeRobloxWithApp}
                   onChange={(closeRobloxWithApp) => update({ closeRobloxWithApp })}
                />
             </Row>
-            <Row title="Start with the launcher" text="Start the PrismShade watcher when this app opens. Off by default: pressing Start is what puts the controller in the tray.">
+            <Row title="Start with the launcher" text="Start the Dazed watcher when this app opens. Off by default: pressing Start is what puts the controller in the tray.">
                <Toggle
                   label="Start with the launcher"
                   checked={settings.startWatcherWithApp}
                   onChange={(startWatcherWithApp) => update({ startWatcherWithApp })}
                />
             </Row>
-            <Row title="Boot Roblox with Start" text="Start boots Roblox first, through the bootstrapper it finds (Bloxstrap, Fishstrap, Froststrap, Voidstrap) so the version and settings you actually use come up, then brings PrismShade in behind it.">
+            <Row title="Boot Roblox with Start" text="Start boots Roblox first, through the bootstrapper it finds (Bloxstrap, Fishstrap, Froststrap, Voidstrap) so the version and settings you actually use come up, then brings Dazed in behind it.">
                <Toggle
                   label="Boot Roblox with Start"
                   checked={settings.autoLaunchRoblox}
@@ -410,7 +410,7 @@ export function Settings({ settings, kit, account, accountBusy, accountError, fo
             <div className="about-row">
                <Logo size={46} />
                <div className="about-row__text">
-                  <p className="about-row__name">PrismShade for Windows</p>
+                  <p className="about-row__name">Dazed for Windows</p>
                   <p className="about-row__meta">{info === null ? "Version" : `Version ${info.version}`}</p>
                </div>
             </div>

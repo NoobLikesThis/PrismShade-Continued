@@ -5,7 +5,7 @@
 
 #include <dwmapi.h>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 struct WindowSearch {
    DWORD pid;
@@ -156,7 +156,7 @@ bool configure_overlay_window(HWND window)
    // attributes do not compose cleanly); nothing to configure there.
    if ((GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED) == 0) return true;
    // Opaque, with no frame extended into the client area: each draw covers the
-   // whole game frame, and the effects PrismShade runs over it do not keep the
+   // whole game frame, and the effects Dazed runs over it do not keep the
    // alpha channel at one (a pass returning three components leaves it
    // undefined). A window whose per-pixel alpha DWM honored would mix the
    // live game, a frame ahead, under the shaded frame as a ghost.

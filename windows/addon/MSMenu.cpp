@@ -37,19 +37,19 @@
 
 namespace fs = std::filesystem;
 
-using prism::api::effect_runtime;
-using prism::api::effect_technique;
-using prism::api::effect_uniform_variable;
-using prism::api::input_source;
+using dazed::api::effect_runtime;
+using dazed::api::effect_technique;
+using dazed::api::effect_uniform_variable;
+using dazed::api::input_source;
 
-namespace prismshade::menu {
+namespace dazed::menu {
 
 namespace {
 
 struct MenuGrainTexture {
-   prism::api::device *device = nullptr;
-   prism::api::resource texture{};
-   prism::api::resource_view view{};
+   dazed::api::device *device = nullptr;
+   dazed::api::resource texture{};
+   dazed::api::resource_view view{};
 };
 std::unordered_map<effect_runtime *, MenuGrainTexture> grain_textures;
 
@@ -71,26 +71,26 @@ constexpr float kContentPaddingFonts = 1.6f;
 constexpr float kWindowMinimumWidth = 360.0f;
 constexpr double kPresetSaveDelaySeconds = 1.0;
 constexpr std::size_t kMaxComponents = 16;
-constexpr const char *kPrefsFileName = "PrismShade.ini";
-constexpr const char *kDepthVariable = "PRISMSHADE_DEPTH";
-constexpr const char *kBuild = PRISMSHADE_BUILD_ID;
-constexpr const wchar_t *kWebsite = L"https://github.com/prism-shader/Windows-prism-shade";
+constexpr const char *kPrefsFileName = "Dazed.ini";
+constexpr const char *kDepthVariable = "DAZED_DEPTH";
+constexpr const char *kBuild = DAZED_BUILD_ID;
+constexpr const wchar_t *kWebsite = L"https://github.com/sucaline/dazed";
 constexpr double kNoticeSeconds = 8.0;
 // The drag-and-drop payload of an effect row: its technique handle.
-constexpr const char *kEffectPayload = "PRISMSHADE_EFFECT";
+constexpr const char *kEffectPayload = "DAZED_EFFECT";
 constexpr float kDragOutlineThickness = 1.5f;
 // A dragged row this close to the effect card's top or bottom scrolls the
 // list at this speed.
 constexpr float kDragScrollEdgeRows = 1.5f;
 constexpr float kDragScrollFontsPerSecond = 30.0f;
-// The folder beside PrismShade's base path that extra copies of effect files
+// The folder beside Dazed's base path that extra copies of effect files
 // move to, outside every effect search path.
 constexpr const char *kDuplicateFolderName = "Duplicate effects";
 // The duplicated effects the Home notice names before summing up the rest.
 constexpr std::size_t kNamedDoubledEffects = 3;
 constexpr int kKeySyncFrames = 60;
 constexpr std::size_t kPathBufferSize = 1024;
-constexpr const wchar_t *kLauncherClass = L"PrismShadeLauncher";
+constexpr const wchar_t *kLauncherClass = L"DazedLauncher";
 constexpr UINT_PTR kLauncherTimer = 1;
 constexpr UINT kLauncherTimerMilliseconds = 100;
 constexpr LONG kLauncherDragThreshold = 4;
@@ -171,7 +171,7 @@ struct RemovedEffect {
    bool was_enabled = false;
 };
 
-// The effect file names PrismShade loads from more than one place, found on a
+// The effect file names Dazed loads from more than one place, found on a
 // worker thread when a page first needs them and again after a move, a
 // put-back or a reload. The worker fills the `scanned_*` fields and sets
 // `finished`; the drawing thread applies them to the visible fields.
@@ -214,10 +214,10 @@ struct PresetImport {
    Notice notice;
 };
 
-// The Keybinds card. PrismShade reads its keys when it starts and acts on those
+// The Keybinds card. Dazed reads its keys when it starts and acts on those
 // for the whole run, so a key changed here is handled by the menu itself
-// until the next start, while PrismShadeEngine.ini carries it from then on. `loaded`
-// is what PrismShade acts on this run, `wanted` what the card chose.
+// until the next start, while DazedEngine.ini carries it from then on. `loaded`
+// is what Dazed acts on this run, `wanted` what the card chose.
 struct Keybinds {
    bool synced = false;
    KeyChord loaded[kKeyActionCount] = {};
@@ -228,7 +228,7 @@ struct Keybinds {
    int drawn_frame = 0;
    int sync_countdown = 0;
    // Set around the menu's own overlay and effects requests, so the guards
-   // against PrismShade's old keys let them through.
+   // against Dazed's old keys let them through.
    bool acting = false;
    // The overlay's window when the add-on draws over the game, and the
    // message that drives its input switch; both unset in the setup preview.
@@ -243,7 +243,7 @@ struct Keybinds {
    Notice notice;
 };
 
-// The PrismShade button over the game. ImGui draws it on the overlay, which
+// The Dazed button over the game. ImGui draws it on the overlay, which
 // lets every click through to the game, so an almost invisible window of the
 // same size sits on top of it to take the clicks. That window's procedure
 // runs on the overlay's own thread, as this add-on's frames do.
@@ -272,7 +272,7 @@ struct FrameStats {
    // overlay is presenting.
    RateMeter shown;
    std::uint64_t presented = 0;
-   const prismshade::windows::OverlayFrameCounters *counters = nullptr;
+   const dazed::windows::OverlayFrameCounters *counters = nullptr;
    bool counters_asked = false;
    double refresh = 0.0;
    int refresh_countdown = 0;
@@ -280,9 +280,9 @@ struct FrameStats {
    bool pacing_sent = false;
    std::uint32_t sent_framegen = 0;
    bool framegen_sent = false;
-   prismshade::windows::OverlayWeatherSettings sent_weather{};
+   dazed::windows::OverlayWeatherSettings sent_weather{};
    bool weather_sent = false;
-   prismshade::windows::OverlayNeuralSettings sent_neural{};
+   dazed::windows::OverlayNeuralSettings sent_neural{};
    bool neural_sent = false;
 };
 
@@ -369,12 +369,12 @@ struct MenuState {
    DepthSource depth = DepthSource::unknown;
    // The simple window is showing.
    bool simple_open = false;
-   // PrismShade's own window is showing, as far as its open events and this
+   // Dazed's own window is showing, as far as its open events and this
    // add-on's own requests say.
    bool advanced_open = false;
 };
 
-// What one frame of the window reads from PrismShade, shared by the rail's
+// What one frame of the window reads from Dazed, shared by the rail's
 // status chip and the Home page.
 struct FrameData {
    std::vector<TechniqueView> techniques;
@@ -423,7 +423,7 @@ bool uniform_flag(effect_runtime *runtime, effect_uniform_variable variable, con
 std::string overlay_key_label(effect_runtime *runtime)
 {
    std::string stored = read_host_string([&](char *buffer, std::size_t *size) {
-      return prism::get_config_value(runtime, "INPUT", "KeyOverlay", buffer, size);
+      return dazed::get_config_value(runtime, "INPUT", "KeyOverlay", buffer, size);
    });
    KeyChord chord;
 
@@ -474,7 +474,7 @@ std::vector<TechniqueView> read_techniques(effect_runtime *runtime)
    // The engine answers each indexed technique in one call. The compatibility
    // layer resolves a handle by walking the whole library instead, so reading
    // the list through it was quadratic and made every menu refresh expensive.
-   if (MSEffectRuntime *engine = prism::compat::engine_runtime(); engine != nullptr) {
+   if (MSEffectRuntime *engine = dazed::compat::engine_runtime(); engine != nullptr) {
       std::vector<MSEffectAnnotationView> annotations;
       const std::size_t count = engine->technique_count();
       techniques.reserve(count);
@@ -543,14 +543,14 @@ std::vector<TechniqueView> read_techniques(effect_runtime *runtime)
    return techniques;
 }
 
-BaseType base_type_from(prism::api::format format)
+BaseType base_type_from(dazed::api::format format)
 {
    switch (format) {
-      case prism::api::format::r32_typeless:
+      case dazed::api::format::r32_typeless:
          return BaseType::boolean;
-      case prism::api::format::r32_sint:
+      case dazed::api::format::r32_sint:
          return BaseType::signed_integer;
-      case prism::api::format::r32_uint:
+      case dazed::api::format::r32_uint:
          return BaseType::unsigned_integer;
       default:
          return BaseType::floating;
@@ -665,7 +665,7 @@ std::vector<UniformView> read_uniforms(effect_runtime *runtime, const std::strin
    // One locked pass over the engine's uniforms for this effect; the
    // compatibility callbacks look every annotation up by scanning the whole
    // library, which stalled the drawer while its sliders refreshed.
-   if (MSEffectRuntime *engine = prism::compat::engine_runtime(); engine != nullptr) {
+   if (MSEffectRuntime *engine = dazed::compat::engine_runtime(); engine != nullptr) {
       for (MSEffectUniformEntry &entry : engine->uniforms_for_effect(effect_name)) {
          UniformView uniform;
          uniform.handle = effect_uniform_variable(entry.view.handle);
@@ -703,7 +703,7 @@ std::vector<UniformView> read_uniforms(effect_runtime *runtime, const std::strin
          return *size > 0;
       });
 
-      prism::api::format base_type = prism::api::format::unknown;
+      dazed::api::format base_type = dazed::api::format::unknown;
       inner->get_uniform_variable_type(variable, &base_type, &view.rows, &view.columns, &view.array_length);
       view.type = base_type_from(base_type);
       view.annotations = read_annotations(inner, variable, view.type);
@@ -764,7 +764,7 @@ UniformValue read_value(effect_runtime *runtime, const UniformView &uniform)
    UniformValue value;
    std::size_t components = component_count(uniform);
 
-   if (MSEffectRuntime *engine = prism::compat::engine_runtime(); engine != nullptr) {
+   if (MSEffectRuntime *engine = dazed::compat::engine_runtime(); engine != nullptr) {
       std::uint32_t raw[kMaxComponents] = {};
       engine->get_uniform_bytes(uniform.handle.handle, raw, components * sizeof(std::uint32_t));
 
@@ -805,7 +805,7 @@ void write_value(effect_runtime *runtime, const UniformView &uniform, const Unif
 {
    std::size_t components = component_count(uniform);
 
-   if (MSEffectRuntime *engine = prism::compat::engine_runtime(); engine != nullptr) {
+   if (MSEffectRuntime *engine = dazed::compat::engine_runtime(); engine != nullptr) {
       std::uint32_t raw[kMaxComponents] = {};
 
       if (uniform.type == BaseType::floating) {
@@ -927,7 +927,7 @@ bool create_new_preset(effect_runtime *runtime, std::string raw_name)
    }
 
    // Save active FX state first, copy it into the new preset file, then embed
-   // all PrismShade performance/RT/weather/rendering settings.
+   // all Dazed performance/RT/weather/rendering settings.
    if (!current.empty() && fs::is_regular_file(current, error)) {
       runtime->save_current_preset();
       fs::copy_file(current, target, fs::copy_options::overwrite_existing, error);
@@ -1155,7 +1155,7 @@ bool draw_uniform(effect_runtime *runtime, const UniformView &uniform)
 }
 
 // The body of one effect section: categories and every visible uniform, as
-// PrismShade's variable editor draws them.
+// Dazed's variable editor draws them.
 void draw_effect_uniforms(effect_runtime *runtime, const std::vector<UniformView> &uniforms)
 {
    bool category_closed = false;
@@ -1285,7 +1285,7 @@ std::string strip_export_suffix(std::string stem)
       break;
    }
    trim_tail(stem);
-   return stem.empty() ? std::string("PrismShadePreset") : stem;
+   return stem.empty() ? std::string("DazedPreset") : stem;
 }
 
 // Copies the current preset into the person's Downloads folder. A modal save
@@ -1356,7 +1356,7 @@ PickResult pick_preset_files(HWND owner)
 
    if (SUCCEEDED(picked.result)) {
       const COMDLG_FILTERSPEC filters[] = {
-         {L"PrismShade presets (*.ini, *.txt)", L"*.ini;*.txt"},
+         {L"Dazed presets (*.ini, *.txt)", L"*.ini;*.txt"},
          {L"All files (*.*)", L"*.*"},
       };
       FILEOPENDIALOGOPTIONS options = 0;
@@ -1411,7 +1411,7 @@ PickResult pick_preset_files(HWND owner)
 }
 
 // The picker thread holds a reference to this module and drops it as it
-// exits, so PrismShade unloading the add-on while the picker is open cannot
+// exits, so Dazed unloading the add-on while the picker is open cannot
 // unmap the code the thread is running.
 DWORD WINAPI preset_picker_thread(LPVOID parameter)
 {
@@ -1427,9 +1427,9 @@ DWORD WINAPI preset_picker_thread(LPVOID parameter)
    FreeLibraryAndExitThread(module, 0);
 }
 
-void log_import(prism::log::level level, const std::string &line)
+void log_import(dazed::log::level level, const std::string &line)
 {
-   prism::log::message(level, ("Preset import: " + line).c_str());
+   dazed::log::message(level, ("Preset import: " + line).c_str());
 }
 
 void show_notice(Notice &notice, const std::string &text, bool is_problem)
@@ -1451,7 +1451,7 @@ void sync_pass_order_flag(const Prefs &prefs)
 {
    wchar_t folder[MAX_PATH]{};
    if (GetTempPathW(MAX_PATH, folder) == 0) return;
-   const std::wstring path = std::wstring(folder) + L"prismshade-pass-order.flag";
+   const std::wstring path = std::wstring(folder) + L"dazed-pass-order.flag";
 
    if (prefs.pass_order_log) {
       HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -1496,7 +1496,7 @@ void start_preset_import(effect_runtime *runtime)
 
    if (!referenced) {
       set_import_notice("Windows could not open the file picker.", true);
-      log_import(prism::log::level::error, "GetModuleHandleExW failed with error " + std::to_string(GetLastError()) + ".");
+      log_import(dazed::log::level::error, "GetModuleHandleExW failed with error " + std::to_string(GetLastError()) + ".");
       return;
    }
 
@@ -1513,12 +1513,12 @@ void start_preset_import(effect_runtime *runtime)
       picker.picking = false;
       FreeLibrary(module);
       set_import_notice("Windows could not open the file picker.", true);
-      log_import(prism::log::level::error, "CreateThread failed with error " + std::to_string(GetLastError()) + ".");
+      log_import(dazed::log::level::error, "CreateThread failed with error " + std::to_string(GetLastError()) + ".");
       return;
    }
 
    CloseHandle(thread);
-   log_import(prism::log::level::info, "opened the file picker.");
+   log_import(dazed::log::level::info, "opened the file picker.");
 }
 
 std::string refusal(PresetCheck check, const fs::path &file)
@@ -1527,16 +1527,16 @@ std::string refusal(PresetCheck check, const fs::path &file)
 
    switch (check) {
       case PresetCheck::too_large:
-         return name + " is too large to be a PrismShade preset.";
+         return name + " is too large to be a Dazed preset.";
       case PresetCheck::not_a_preset:
-         return name + " is not a PrismShade preset: it has no Techniques line and no effect sections.";
+         return name + " is not a Dazed preset: it has no Techniques line and no effect sections.";
       default:
          return "Could not read " + name + ".";
    }
 }
 
 // The same picker with effect filters. Effects and their shared headers go into the
-// folder PrismShade already scans, and the chain is reloaded so the file appears in the
+// folder Dazed already scans, and the chain is reloaded so the file appears in the
 // list without a restart.
 PickResult pick_effect_files(HWND owner)
 {
@@ -1547,7 +1547,7 @@ PickResult pick_effect_files(HWND owner)
 
    if (SUCCEEDED(picked.result)) {
       const COMDLG_FILTERSPEC filters[] = {
-         {L"PrismShade effects (*.fx, *.fxh)", L"*.fx;*.fxh"},
+         {L"Dazed effects (*.fx, *.fxh)", L"*.fx;*.fxh"},
          {L"Effect shaders (*.fx)", L"*.fx"},
          {L"Shared headers (*.fxh)", L"*.fxh"},
       };
@@ -1609,12 +1609,12 @@ void import_effects(effect_runtime *runtime, const std::vector<fs::path> &files)
 {
    MenuState &menu = state();
    // Outside the kit on purpose: an update replaces the kit, and nobody should lose
-   // their own effects to a version bump. The controller puts this folder on PrismShade's
+   // their own effects to a version bump. The controller puts this folder on Dazed's
    // search path when it writes the config.
    wchar_t profile[32768]{};
-   fs::path folder = menu.addon_directory / "prismshade-shaders" / "Shaders";
+   fs::path folder = menu.addon_directory / "dazed-shaders" / "Shaders";
    if (GetEnvironmentVariableW(L"LOCALAPPDATA", profile, 32768) > 0) {
-      folder = fs::path(profile) / "PrismShade" / "user-effects";
+      folder = fs::path(profile) / "Dazed" / "user-effects";
    }
    std::error_code created;
    fs::create_directories(folder, created);
@@ -1673,7 +1673,7 @@ void import_effects(effect_runtime *runtime, const std::vector<fs::path> &files)
    state().effect_import_notice = notice;
    state().effect_import_notice_at = ImGui::GetTime();
 
-   prism::log::message(prism::log::level::info, ("Effect import: " + notice).c_str());
+   dazed::log::message(dazed::log::level::info, ("Effect import: " + notice).c_str());
 }
 
 DWORD WINAPI effect_picker_thread(LPVOID parameter)
@@ -1768,7 +1768,7 @@ void import_presets(effect_runtime *runtime, const std::vector<fs::path> &files)
 
       if (check != PresetCheck::ok) {
          problem = refusal(check, source);
-         log_import(prism::log::level::warning, problem);
+         log_import(dazed::log::level::warning, problem);
          continue;
       }
 
@@ -1776,7 +1776,7 @@ void import_presets(effect_runtime *runtime, const std::vector<fs::path> &files)
 
       if (target.path.empty()) {
          problem = "Every name for '" + source.filename().u8string() + "' is taken in the presets folder.";
-         log_import(prism::log::level::warning, problem);
+         log_import(dazed::log::level::warning, problem);
          continue;
       }
 
@@ -1788,13 +1788,13 @@ void import_presets(effect_runtime *runtime, const std::vector<fs::path> &files)
 
          if (error) {
             problem = "Could not copy '" + source.filename().u8string() + "' into the presets folder: " + error.message();
-            log_import(prism::log::level::warning, problem);
+            log_import(dazed::log::level::warning, problem);
             continue;
          }
       }
 
       std::string how = target.already_present ? "' is already in the presets folder as '" : "' copied to '";
-      log_import(prism::log::level::info, "'" + source.u8string() + how + target.path.u8string() + "'.");
+      log_import(dazed::log::level::info, "'" + source.u8string() + how + target.path.u8string() + "'.");
       imported.push_back(target.path);
    }
 
@@ -1810,7 +1810,7 @@ void import_presets(effect_runtime *runtime, const std::vector<fs::path> &files)
    invalidate_preset_path();
    menu.preset_dirty = false;
    apply_preset_settings(imported.front());
-   log_import(prism::log::level::info, "loaded '" + imported.front().u8string() + "'.");
+   log_import(dazed::log::level::info, "loaded '" + imported.front().u8string() + "'.");
 
    std::string loaded = imported.front().stem().u8string();
    bool single = imported.size() == 1;
@@ -1853,9 +1853,9 @@ void finish_preset_import(effect_runtime *runtime)
       std::snprintf(code, sizeof(code), "0x%08lX", static_cast<unsigned long>(picker.result));
       std::string problem = std::string("Windows could not show the file picker (") + code + ").";
       set_import_notice(problem, true);
-      log_import(prism::log::level::error, problem);
+      log_import(dazed::log::level::error, problem);
    } else if (cancelled) {
-      log_import(prism::log::level::info, "the file picker was closed without a choice.");
+      log_import(dazed::log::level::info, "the file picker was closed without a choice.");
    }
 
    std::vector<fs::path> chosen = std::move(picker.chosen);
@@ -1960,7 +1960,7 @@ void preset_menu_popup(effect_runtime *runtime, float menu_width)
       invalidate_frame();
    }
 
-   ImGui::SetItemTooltip("Load the preset and every effect again, including effects added since PrismShade started.");
+   ImGui::SetItemTooltip("Load the preset and every effect again, including effects added since Dazed started.");
 
    bool effect_notice = !state().effect_import_notice.empty()
       && ImGui::GetTime() - state().effect_import_notice_at < kNoticeSeconds;
@@ -1978,7 +1978,7 @@ void preset_menu_popup(effect_runtime *runtime, float menu_width)
    }
 }
 
-// Formats raw preset filenames cleanly for display (`PrismShadePreset` -> `PrismShade Preset`).
+// Formats raw preset filenames cleanly for display (`DazedPreset` -> `Dazed Preset`).
 std::string pretty_preset_name(const std::string &raw)
 {
    if (raw.empty()) return "Default Preset";
@@ -2003,9 +2003,9 @@ std::string pretty_preset_name(const std::string &raw)
       }
       out.push_back(ch);
    }
-   // Keep the PrismShade brand name intact (`PrismShadePreset` -> `PrismShade Preset`).
-   for (std::size_t pos = 0; (pos = out.find("Prism Shade", pos)) != std::string::npos; ) {
-      out.replace(pos, 11, "PrismShade");
+   // Keep the Dazed brand name intact (`DazedPreset` -> `Dazed Preset`).
+   for (std::size_t pos = 0; (pos = out.find("Dazed", pos)) != std::string::npos; ) {
+      out.replace(pos, 11, "Dazed");
       pos += 10;
    }
    return out;
@@ -2035,7 +2035,7 @@ bool is_depth_effect(const TechniqueView &t)
 }
 
 // Cozy Material 3 Expressive preset row: `<` `>` circular tonal buttons,
-// rounded preset picker pill (`PrismShade Preset ⌄`), and `+` tools button.
+// rounded preset picker pill (`Dazed Preset ⌄`), and `+` tools button.
 void preset_row(effect_runtime *runtime, const FrameData &, bool)
 {
    MenuState &menu = state();
@@ -2150,7 +2150,7 @@ void preset_row(effect_runtime *runtime, const FrameData &, bool)
    (void)origin;
 }
 
-// Places `moved` where `target` is in PrismShade's render order, which the
+// Places `moved` where `target` is in Dazed's render order, which the
 // preset saves as its technique sorting.
 void move_effect(effect_runtime *runtime, const FrameData &frame, std::uint64_t moved, std::uint64_t target)
 {
@@ -2385,7 +2385,7 @@ void draw_effect_settings_drawer(effect_runtime *runtime, const TechniqueView &t
    shell_settings_end();
 }
 
-// `has_twin` when PrismShade loaded the same file name from another folder too,
+// `has_twin` when Dazed loaded the same file name from another folder too,
 // so another row carries the same file and technique name.
 bool effect_row(effect_runtime *runtime, const FrameData &frame, const TechniqueView &technique, bool has_twin,
                 bool listed, bool show_settings, std::unordered_set<std::string> &effects_drawn,
@@ -2446,7 +2446,7 @@ bool effect_row(effect_runtime *runtime, const FrameData &frame, const Technique
       ImGui::TextDisabled("%s", technique.effect_name.c_str());
 
       if (has_twin) {
-         ImGui::TextDisabled("PrismShade loads this file from two folders; Keep one copy of each fixes that.");
+         ImGui::TextDisabled("Dazed loads this file from two folders; Keep one copy of each fixes that.");
       }
 
       ImGui::TextDisabled("Drag to move it, right-click for more.");
@@ -2524,8 +2524,8 @@ void effect_list(effect_runtime *runtime, const FrameData &frame, bool master_de
          ImGui::PushStyleColor(ImGuiCol_Text, palette().text_disabled);
          ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(font * 8.0f, ImGui::GetContentRegionAvail().x - font * 1.5f));
          ImGui::TextUnformatted(skip_loading_disabled_effects(runtime)
-            ? "Effects appear here as soon as PrismShade finishes compiling. If this preset has no active effects yet, click 'Browse all installed' above."
-            : "PrismShade is compiling your shader library in the background. Effects will appear here automatically.");
+            ? "Effects appear here as soon as Dazed finishes compiling. If this preset has no active effects yet, click 'Browse all installed' above."
+            : "Dazed is compiling your shader library in the background. Effects will appear here automatically.");
          ImGui::PopTextWrapPos();
          ImGui::PopStyleColor();
       } else {
@@ -2683,7 +2683,7 @@ void search_row(effect_runtime *, const FrameData &)
 bool performance_mode(effect_runtime *runtime)
 {
    bool enabled = false;
-   prism::get_config_value(runtime, "GENERAL", "PerformanceMode", enabled);
+   dazed::get_config_value(runtime, "GENERAL", "PerformanceMode", enabled);
 
    return enabled;
 }
@@ -2692,11 +2692,11 @@ bool skip_loading_disabled_effects(effect_runtime *runtime)
 {
    bool skipped = false;
 
-   if (prism::get_config_value(runtime, "GENERAL", "SkipLoadingDisabledEffects", skipped)) {
+   if (dazed::get_config_value(runtime, "GENERAL", "SkipLoadingDisabledEffects", skipped)) {
       return skipped;
    }
 
-   prism::get_config_value(nullptr, "GENERAL", "SkipLoadingDisabledEffects", skipped);
+   dazed::get_config_value(nullptr, "GENERAL", "SkipLoadingDisabledEffects", skipped);
 
    return skipped;
 }
@@ -2711,31 +2711,31 @@ void save_before_reload(effect_runtime *runtime)
    }
 }
 
-// Switches PrismShade from loading only the preset's effects to loading every
+// Switches Dazed from loading only the preset's effects to loading every
 // installed effect, then reloads so the All effects view lists the library.
-// The write goes through the runtime so PrismShade reloads its configuration
+// The write goes through the runtime so Dazed reloads its configuration
 // and picks up the new skip flag before the queued effect reload runs.
 void load_installed_effect_library(effect_runtime *runtime)
 {
    save_before_reload(runtime);
-   prism::set_config_value(runtime, "GENERAL", "SkipLoadingDisabledEffects", "0");
+   dazed::set_config_value(runtime, "GENERAL", "SkipLoadingDisabledEffects", "0");
    runtime->reload_effect_next_frame(nullptr);
    invalidate_frame();
-   prism::log::message(prism::log::level::info,
+   dazed::log::message(dazed::log::level::info,
       "Loading every installed effect: SkipLoadingDisabledEffects=0; reloading effects.");
 }
 
 void restore_fast_startup(effect_runtime *runtime)
 {
    save_before_reload(runtime);
-   prism::set_config_value(runtime, "GENERAL", "SkipLoadingDisabledEffects", "1");
+   dazed::set_config_value(runtime, "GENERAL", "SkipLoadingDisabledEffects", "1");
    runtime->reload_effect_next_frame(nullptr);
    invalidate_frame();
-   prism::log::message(prism::log::level::info,
+   dazed::log::message(dazed::log::level::info,
       "Restoring fast startup: SkipLoadingDisabledEffects=1; reloading preset effects only.");
 }
 
-// PrismShade reads its whole configuration again when an add-on writes to it
+// Dazed reads its whole configuration again when an add-on writes to it
 // through the runtime, as its own Reload button does, so the new mode holds
 // for the reload asked for here. Performance mode compiles the values the
 // preset file holds into the effects.
@@ -2772,10 +2772,10 @@ void set_performance_mode(effect_runtime *runtime, bool enabled)
    menu.performance_mode_active = enabled;
    menu.frame_stats.framegen_sent = false;
    menu.frame_stats.neural_sent = false;
-   prism::set_config_value(runtime, "GENERAL", "PerformanceMode", enabled);
+   dazed::set_config_value(runtime, "GENERAL", "PerformanceMode", enabled);
    runtime->reload_effect_next_frame(nullptr);
    invalidate_frame();
-   prism::log::message(prism::log::level::info,
+   dazed::log::message(dazed::log::level::info,
                          enabled ? "Performance mode on (half-res + 2x FG + 50% upscale, RT off); reloading effects."
                                  : "Performance mode off (restored full-res settings); reloading effects.");
 }
@@ -2843,7 +2843,7 @@ void apply_duplicate_scan(DuplicateScan &scan)
 
    std::string line = "Duplicate effects: " + std::to_string(scan.duplicates.size()) + " file names load more than once, " +
                       std::to_string(scan.set_aside_count) + " copies set aside.";
-   prism::log::message(prism::log::level::info, line.c_str());
+   dazed::log::message(dazed::log::level::info, line.c_str());
 }
 
 // Finishes a scan that the worker completed; called on the drawing thread.
@@ -2862,7 +2862,7 @@ void poll_duplicate_scan()
    apply_duplicate_scan(scan);
 }
 
-// Finds the effect file names PrismShade loads more than once, on a worker
+// Finds the effect file names Dazed loads more than once, on a worker
 // thread on the first frame that needs them and again after anything that
 // moves files. While the scan runs, the UI shows the scan in progress.
 void scan_duplicates(effect_runtime *runtime)
@@ -2876,11 +2876,11 @@ void scan_duplicates(effect_runtime *runtime)
 
    scan.stale = false;
    scan.base = fs::u8path(read_host_string([](char *buffer, std::size_t *size) {
-      prism::get_host_base_path(buffer, size);
+      dazed::get_host_base_path(buffer, size);
       return *size > 0;
    }));
    std::string listed = read_host_string([&](char *buffer, std::size_t *size) {
-      return prism::get_config_value(runtime, "GENERAL", "EffectSearchPaths", buffer, size);
+      return dazed::get_config_value(runtime, "GENERAL", "EffectSearchPaths", buffer, size);
    });
 
    scan.folders = search_folders(listed, scan.base);
@@ -2930,7 +2930,7 @@ void keep_one_copy(effect_runtime *runtime)
    bool store_searched = searched(scan.store / "probe.fx", scan.folders);
 
    if (store_searched) {
-      show_notice(scan.notice, "The Duplicate effects folder is inside a folder PrismShade searches for effects, so nothing was "
+      show_notice(scan.notice, "The Duplicate effects folder is inside a folder Dazed searches for effects, so nothing was "
                                "moved.", true);
       return;
    }
@@ -2944,7 +2944,7 @@ void keep_one_copy(effect_runtime *runtime)
    }
 
    show_notice(scan.notice, text, moves.failed > 0);
-   prism::log::message(moves.failed > 0 ? prism::log::level::warning : prism::log::level::info,
+   dazed::log::message(moves.failed > 0 ? dazed::log::level::warning : dazed::log::level::info,
                          ("Duplicate effects: " + text).c_str());
    scan.stale = true;
    runtime->reload_effect_next_frame(nullptr);
@@ -2973,7 +2973,7 @@ void put_duplicates_back(effect_runtime *runtime)
    }
 
    show_notice(scan.notice, text, moves.failed > 0);
-   prism::log::message(moves.failed > 0 ? prism::log::level::warning : prism::log::level::info,
+   dazed::log::message(moves.failed > 0 ? dazed::log::level::warning : dazed::log::level::info,
                          ("Duplicate effects: " + text).c_str());
    scan.stale = true;
    runtime->reload_effect_next_frame(nullptr);
@@ -2986,10 +2986,10 @@ std::string keep_one_copy_tooltip()
 
    return "Keeps the newest copy of each file, the one in its pack's folder when the copies are as new, and moves the other " +
           std::to_string(scan.extra_count) + " to " + scan.store.u8string() +
-          ", where PrismShade does not look. The effects reload afterwards; Settings > Folders puts the copies back.";
+          ", where Dazed does not look. The effects reload afterwards; Settings > Folders puts the copies back.";
 }
 
-// The overlay process sets this before PrismShade starts, so it is read once at
+// The overlay process sets this before Dazed starts, so it is read once at
 // initialization rather than every frame.
 std::string environment_value(const char *name)
 {
@@ -3005,7 +3005,7 @@ void post_record_message(bool recording)
    Keybinds &keys = state().keybinds;
 
    if (keys.input_message != 0 && keys.game_window != nullptr) {
-      PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayRecord, recording ? 1 : 0);
+      PostMessageW(keys.game_window, keys.input_message, dazed::windows::OverlayRecord, recording ? 1 : 0);
    }
 }
 
@@ -3031,7 +3031,7 @@ bool managed_profile_root(const fs::path &addon_directory, fs::path &profile_roo
    if (length == 0 || length >= std::size(local_appdata)) {
       return false;
    }
-   const fs::path root = fs::path(local_appdata) / L"PrismShade";
+   const fs::path root = fs::path(local_appdata) / L"Dazed";
    if (!same_normalized_path(addon_directory, root / L"kit")) {
       return false;
    }
@@ -3160,7 +3160,7 @@ void master_rows(effect_runtime *runtime)
       }
       ImGui::SetItemTooltip(menu.recording
          ? "Recording raw video & depth. Effects, Steady, Real distances, and Follow game camera are paused until you stop."
-         : "Record raw video & depth to Videos\\PrismShade Captures for offline post-processing.");
+         : "Record raw video & depth to Videos\\Dazed Captures for offline post-processing.");
 
       ImGui::SetCursorScreenPos(ImVec2(row_origin.x, row_origin.y + row_h + 3.0f * dp));
    }
@@ -3589,7 +3589,7 @@ void open_url(const wchar_t *url)
 KeyChord config_chord(effect_runtime *runtime, const KeyActionInfo &info)
 {
    std::string stored = read_host_string([&](char *buffer, std::size_t *size) {
-      return prism::get_config_value(runtime, "INPUT", info.name, buffer, size);
+      return dazed::get_config_value(runtime, "INPUT", info.name, buffer, size);
    });
    KeyChord chord;
 
@@ -3603,7 +3603,7 @@ KeyChord config_chord(effect_runtime *runtime, const KeyActionInfo &info)
 
 void write_config_chord(effect_runtime *runtime, const KeyActionInfo &info, const KeyChord &chord)
 {
-   prism::set_config_value(runtime, "INPUT", info.name, key_chord_value(chord).c_str());
+   dazed::set_config_value(runtime, "INPUT", info.name, key_chord_value(chord).c_str());
 }
 
 // Over the game the overlay draws in a tool window of its own class (layered
@@ -3614,16 +3614,16 @@ bool is_game_overlay(HWND window)
 {
    wchar_t name[64]{};
    bool named = window != nullptr && GetClassNameW(window, name, 64) != 0;
-   bool is_overlay = named && std::wcscmp(name, prismshade::windows::RendererWindowClass) == 0;
+   bool is_overlay = named && std::wcscmp(name, dazed::windows::RendererWindowClass) == 0;
    LONG_PTR ex_style = is_overlay ? GetWindowLongPtrW(window, GWL_EXSTYLE) : 0;
    bool is_game = is_overlay && ((ex_style & (WS_EX_TOOLWINDOW | WS_EX_LAYERED)) != 0);
 
    return is_game;
 }
 
-void log_keys(prism::log::level level, const std::string &line)
+void log_keys(dazed::log::level level, const std::string &line)
 {
-   prism::log::message(level, ("Keybinds: " + line).c_str());
+   dazed::log::message(level, ("Keybinds: " + line).c_str());
 }
 
 std::size_t key_index(KeyAction action)
@@ -3638,7 +3638,7 @@ bool changed_this_run(const Keybinds &keys, KeyAction action)
    return !same_chord(keys.loaded[index], keys.wanted[index]);
 }
 
-// PrismShade's modifier rule: a shortcut fires only with exactly its modifiers
+// Dazed's modifier rule: a shortcut fires only with exactly its modifiers
 // held.
 bool chord_pressed(effect_runtime *runtime, const KeyChord &chord)
 {
@@ -3653,9 +3653,9 @@ bool chord_pressed(effect_runtime *runtime, const KeyChord &chord)
    return ctrl == chord.ctrl && shift == chord.shift && alt == chord.alt;
 }
 
-// The first frame reads what PrismShade loaded and applies the shortcuts saved
-// in PrismShade.ini; later syncs put a choice back when PrismShade's own save
-// overwrote it, and take up a key changed on PrismShade's Settings page.
+// The first frame reads what Dazed loaded and applies the shortcuts saved
+// in Dazed.ini; later syncs put a choice back when Dazed's own save
+// overwrote it, and take up a key changed on Dazed's Settings page.
 void sync_keybinds(effect_runtime *runtime)
 {
    MenuState &menu = state();
@@ -3673,7 +3673,7 @@ void sync_keybinds(effect_runtime *runtime)
 
       if (is_game_overlay(window)) {
          keys.game_window = window;
-         keys.input_message = RegisterWindowMessageW(prismshade::windows::OverlayMessage);
+         keys.input_message = RegisterWindowMessageW(dazed::windows::OverlayMessage);
       }
 
       for (std::size_t index = 0; index < kKeyActionCount; index++) {
@@ -3683,8 +3683,8 @@ void sync_keybinds(effect_runtime *runtime)
 
          if (!same_chord(keys.loaded[index], keys.wanted[index])) {
             write_config_chord(runtime, info, keys.wanted[index]);
-            log_keys(prism::log::level::info, std::string(info.name) + " is " + key_chord_label(keys.wanted[index])
-               + "; the menu handles it until PrismShade next starts.");
+            log_keys(dazed::log::level::info, std::string(info.name) + " is " + key_chord_label(keys.wanted[index])
+               + "; the menu handles it until Dazed next starts.");
          }
       }
 
@@ -3702,7 +3702,7 @@ void sync_keybinds(effect_runtime *runtime)
          keys.loaded[index] = config;
          keys.wanted[index] = config;
          menu.prefs.key_chosen[index] = false;
-         log_keys(prism::log::level::info, std::string(info.name) + " was changed on PrismShade's Settings page to "
+         log_keys(dazed::log::level::info, std::string(info.name) + " was changed on Dazed's Settings page to "
             + key_chord_label(config) + ".");
       }
    }
@@ -3729,7 +3729,7 @@ void update_input_chord()
       return;
    }
 
-   PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayInputChord, static_cast<LPARAM>(chord));
+   PostMessageW(keys.game_window, keys.input_message, dazed::windows::OverlayInputChord, static_cast<LPARAM>(chord));
    // The addon host owns the global overlay hotkey; move it with the chord so
    // a changed key or Button mode leaves no stale chord registered.
    set_host_overlay_hotkey(chord);
@@ -3738,8 +3738,8 @@ void update_input_chord()
 
    if (keys.capturing < 0) {
       std::string line = key_opens ? "over the game, " + key_chord_label(overlay) + " opens the overlay ready for clicks."
-                                   : "over the game, the PrismShade button opens the overlay.";
-      log_keys(prism::log::level::info, line);
+                                   : "over the game, the Dazed button opens the overlay.";
+      log_keys(dazed::log::level::info, line);
    }
 }
 
@@ -3748,7 +3748,7 @@ void request_input(bool on)
    const Keybinds &keys = state().keybinds;
 
    if (keys.game_window != nullptr && keys.input_message != 0) {
-      WPARAM request = on ? prismshade::windows::OverlayInputOn : prismshade::windows::OverlayInputOff;
+      WPARAM request = on ? dazed::windows::OverlayInputOn : dazed::windows::OverlayInputOff;
       PostMessageW(keys.game_window, keys.input_message, request, 0);
    }
 }
@@ -3760,8 +3760,8 @@ bool view_open()
    return menu.simple_open || menu.advanced_open;
 }
 
-// The chosen view: the simple window, or PrismShade's own window as the
-// advanced view. PrismShade's window reports its state back through
+// The chosen view: the simple window, or Dazed's own window as the
+// advanced view. Dazed's window reports its state back through
 // on_open_overlay.
 void open_view(effect_runtime *runtime)
 {
@@ -3792,7 +3792,7 @@ void close_view(effect_runtime *runtime)
 
 // Over the game the overlay key and the button switch the overlay's input,
 // and the view follows: input on opens it, input off closes it. A view closed
-// from inside it, with Escape, the logo or PrismShade's key, turns input off, so
+// from inside it, with Escape, the logo or Dazed's key, turns input off, so
 // one key or one click is all it ever takes.
 void couple_view_and_input(effect_runtime *runtime)
 {
@@ -3848,7 +3848,7 @@ void toggle_window(effect_runtime *runtime)
 
    menu.keybinds.acting = true;
 
-   // PrismShade's window reports its own state back through on_open_overlay.
+   // Dazed's window reports its own state back through on_open_overlay.
    if (menu.prefs.simple_view) {
       menu.simple_open = !menu.simple_open;
    } else {
@@ -3891,7 +3891,7 @@ void run_shortcut(effect_runtime *runtime, KeyAction action)
    }
 }
 
-// PrismShade acts on the keys it loaded; a key changed this run is the menu's
+// Dazed acts on the keys it loaded; a key changed this run is the menu's
 // to act on.
 void run_changed_shortcuts(effect_runtime *runtime)
 {
@@ -3912,7 +3912,7 @@ void run_changed_shortcuts(effect_runtime *runtime)
    }
 }
 
-// Whether PrismShade's overlay or effects request comes from a key that no
+// Whether Dazed's overlay or effects request comes from a key that no
 // longer does that, or arrives while the card waits for new keys.
 bool old_key_pressed(effect_runtime *runtime, KeyAction action)
 {
@@ -3955,7 +3955,7 @@ void apply_shortcut(effect_runtime *runtime, std::size_t index, const KeyChord &
    write_config_chord(runtime, info, chord);
 
    show_notice(keys.notice, std::string(info.label) + ": " + label + ".", false);
-   log_keys(prism::log::level::info, std::string(info.name) + " set to " + label + ".");
+   log_keys(dazed::log::level::info, std::string(info.name) + " set to " + label + ".");
 }
 
 // Reads the next keys while a shortcut waits for them. Escape cancels,
@@ -4006,7 +4006,7 @@ void capture_shortcut(effect_runtime *runtime)
    }
 }
 
-// The keys PrismShade keeps answering until it next starts, for the shortcuts
+// The keys Dazed keeps answering until it next starts, for the shortcuts
 // whose old key nothing can stop.
 std::string old_keys_still_live(const Keybinds &keys)
 {
@@ -4056,7 +4056,7 @@ void open_mode_row()
    int mode = static_cast<int>(prefs.open_mode);
    const char *hint = prefs.open_mode == OpenMode::keybind
       ? "Over the game, the Open overlay shortcut below opens and closes the menu."
-      : "Over the game, click the floating PrismShade button to open the overlay, or drag it to move it.";
+      : "Over the game, click the floating Dazed button to open the overlay, or drag it to move it.";
 
    if (shell_choice_row("##open_mode", "Open the overlay with", kOpenModes, kOpenModeCount, &mode, hint)) {
       prefs.open_mode = static_cast<OpenMode>(mode);
@@ -4091,7 +4091,7 @@ void keybinds_card(effect_runtime *runtime)
       std::string still_live = old_keys_still_live(keys);
 
       if (!still_live.empty()) {
-         draw_notice_text(("Until the overlay restarts, PrismShade also answers the old keys of " + still_live + ".").c_str(), true);
+         draw_notice_text(("Until the overlay restarts, Dazed also answers the old keys of " + still_live + ".").c_str(), true);
       }
 
       draw_notice(keys.notice);
@@ -4209,10 +4209,10 @@ HWND create_launcher(HWND owner)
    }
 
    DWORD extended = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
-   HWND window = CreateWindowExW(extended, kLauncherClass, L"PrismShade", WS_POPUP, 0, 0, 1, 1, owner, nullptr, module, nullptr);
+   HWND window = CreateWindowExW(extended, kLauncherClass, L"Dazed", WS_POPUP, 0, 0, 1, 1, owner, nullptr, module, nullptr);
 
    if (window == nullptr) {
-      log_keys(prism::log::level::error, "the PrismShade button could not be created, error " + std::to_string(GetLastError()) + ".");
+      log_keys(dazed::log::level::error, "the Dazed button could not be created, error " + std::to_string(GetLastError()) + ".");
       return nullptr;
    }
 
@@ -4333,7 +4333,7 @@ void change_presets_folder(effect_runtime *runtime, const std::string &text)
    if (is_preset_file) {
       switch_to_preset(runtime, target);
       show_notice(notice, "Loaded " + target.stem().u8string() + ".", false);
-      log_import(prism::log::level::info, "loaded '" + target.u8string() + "' typed into the Presets box.");
+      log_import(dazed::log::level::info, "loaded '" + target.u8string() + "' typed into the Presets box.");
       return;
    }
 
@@ -4348,7 +4348,7 @@ void change_presets_folder(effect_runtime *runtime, const std::string &text)
       return;
    }
 
-   FolderSwitch choice = preset_for_folder(target, current.empty() ? fs::path("PrismShadePreset.ini") : current);
+   FolderSwitch choice = preset_for_folder(target, current.empty() ? fs::path("DazedPreset.ini") : current);
 
    if (choice.copy_current) {
       bool has_current = !current.empty() && fs::is_regular_file(current, error);
@@ -4374,7 +4374,7 @@ void change_presets_folder(effect_runtime *runtime, const std::string &text)
                                              : "Presets now come from that folder; loaded " + name + ".";
 
    show_notice(notice, summary, false);
-   log_import(prism::log::level::info, "presets folder is now '" + target.u8string() + "'; loaded '" + choice.preset.u8string() + "'.");
+   log_import(dazed::log::level::info, "presets folder is now '" + target.u8string() + "'; loaded '" + choice.preset.u8string() + "'.");
 }
 
 void fill_path(char *buffer, std::size_t size, const fs::path &path)
@@ -4464,7 +4464,7 @@ void folders_card(effect_runtime *runtime)
 
       ShellPathRow local = shell_path_row("##local_files", local_label, button_width, menu.local_files_text,
                                           sizeof(menu.local_files_text), true,
-                                          "The kit folder: overlay.exe, PrismShadeEngine.dll, this add-on and logs. It is "
+                                          "The kit folder: overlay.exe, DazedEngine.dll, this add-on and logs. It is "
                                           "wherever the kit was unpacked.");
 
       if (local.open) {
@@ -4518,7 +4518,7 @@ void draw_settings(effect_runtime *runtime)
    folders_card(runtime);
    shell_card_end();
 
-   // Keybinds are PrismShade's and the overlay's, not this window's, so they
+   // Keybinds are Dazed's and the overlay's, not this window's, so they
    // survive the reset.
    {
       const char *reset_label = MS_ICON_UNDO " Reset window settings";
@@ -4586,9 +4586,9 @@ void track_frames(effect_runtime *runtime)
 
    if (asks_for_counters) {
       stats.counters_asked = true;
-      LRESULT address = SendMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayCounters, 0);
-      const auto *counters = reinterpret_cast<const prismshade::windows::OverlayFrameCounters *>(address);
-      bool usable = counters != nullptr && counters->size >= sizeof(prismshade::windows::OverlayFrameCounters);
+      LRESULT address = SendMessageW(keys.game_window, keys.input_message, dazed::windows::OverlayCounters, 0);
+      const auto *counters = reinterpret_cast<const dazed::windows::OverlayFrameCounters *>(address);
+      bool usable = counters != nullptr && counters->size >= sizeof(dazed::windows::OverlayFrameCounters);
       stats.counters = usable ? counters : nullptr;
    }
 
@@ -4615,12 +4615,12 @@ void update_frame_pacing()
       return;
    }
 
-   std::uint32_t mode = prismshade::windows::OverlayPacingDisplay;
+   std::uint32_t mode = dazed::windows::OverlayPacingDisplay;
 
    if (menu.prefs.frame_limit == FrameLimit::match_game) {
-      mode = prismshade::windows::OverlayPacingMatchGame;
+      mode = dazed::windows::OverlayPacingMatchGame;
    } else if (menu.prefs.frame_limit == FrameLimit::custom) {
-      mode = prismshade::windows::OverlayPacingLimited;
+      mode = dazed::windows::OverlayPacingLimited;
    }
 
    std::uint32_t rate = static_cast<std::uint32_t>(std::clamp(menu.prefs.frame_rate_limit, kMinFrameRateLimit, kMaxFrameRateLimit));
@@ -4630,7 +4630,7 @@ void update_frame_pacing()
       return;
    }
 
-   PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayFramePacing, static_cast<LPARAM>(pacing));
+   PostMessageW(keys.game_window, keys.input_message, dazed::windows::OverlayFramePacing, static_cast<LPARAM>(pacing));
    stats.sent_pacing = pacing;
    stats.pacing_sent = true;
 }
@@ -4663,7 +4663,7 @@ void update_framegen_config()
       return;
    }
 
-   PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayFrameGenConfig, static_cast<LPARAM>(packed));
+   PostMessageW(keys.game_window, keys.input_message, dazed::windows::OverlayFrameGenConfig, static_cast<LPARAM>(packed));
    stats.sent_framegen = packed;
    stats.framegen_sent = true;
 }
@@ -4678,7 +4678,7 @@ void update_weather_config()
       return;
    }
 
-   prismshade::windows::OverlayWeatherSettings cfg{};
+   dazed::windows::OverlayWeatherSettings cfg{};
    cfg.size = sizeof(cfg);
    cfg.enabled = menu.prefs.weather_enabled ? 1u : 0u;
    cfg.weather_preset = static_cast<std::uint32_t>(std::clamp(menu.prefs.weather_preset, 0, 8));
@@ -4703,7 +4703,7 @@ void update_weather_config()
       return;
    }
 
-   SendMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayWeatherConfig,
+   SendMessageW(keys.game_window, keys.input_message, dazed::windows::OverlayWeatherConfig,
                 reinterpret_cast<LPARAM>(&cfg));
    stats.sent_weather = cfg;
    stats.weather_sent = true;
@@ -4719,7 +4719,7 @@ void update_neural_config()
       return;
    }
 
-   prismshade::windows::OverlayNeuralSettings cfg{};
+   dazed::windows::OverlayNeuralSettings cfg{};
    cfg.size = sizeof(cfg);
    cfg.enabled = (menu.prefs.neural_enabled && !menu.performance_mode_active) ? 1u : 0u;
    cfg.backend_mode = static_cast<std::uint32_t>(std::clamp(menu.prefs.neural_backend, 0, 2));
@@ -4747,7 +4747,7 @@ void update_neural_config()
       return;
    }
 
-   SendMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayNeuralConfig,
+   SendMessageW(keys.game_window, keys.input_message, dazed::windows::OverlayNeuralConfig,
                 reinterpret_cast<LPARAM>(&cfg));
    stats.sent_neural = cfg;
    stats.neural_sent = true;
@@ -4990,7 +4990,7 @@ void frame_gen_card()
    const bool requested = counters != nullptr && counters->framegen_requested != 0u;
    const char *backend_label = backend == 1u ? "NVIDIA DLSS Frame Generation"
       : backend == 2u ? "AMD FSR 3.1 Frame Generation"
-      : requested ? "Not active (requested backend unavailable — check PrismShade logs)"
+      : requested ? "Not active (requested backend unavailable — check Dazed logs)"
       : "Not active (enable Frame generation in launcher Settings)";
 
    shell_card_begin("##framegen_card");
@@ -5170,7 +5170,7 @@ void advanced_debug_card()
          sync_pass_order_flag(prefs);
       }
       draw_notice_text(
-         "Writes %TEMP%\\prismshade-pass-order-<pid>.log while enabled. Used to diagnose the scene/UI boundary; leave off during normal play.",
+         "Writes %TEMP%\\dazed-pass-order-<pid>.log while enabled. Used to diagnose the scene/UI boundary; leave off during normal play.",
          false);
    }
    shell_card_end();
@@ -5183,7 +5183,7 @@ fs::path weather_skyboxes_folder()
    wchar_t local_app[MAX_PATH]{};
    DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
    fs::path root = (len > 0 && len < MAX_PATH) ? fs::path(local_app) : fs::temp_directory_path();
-   return root / L"PrismShade" / L"Skyboxes";
+   return root / L"Dazed" / L"Skyboxes";
 }
 
 void apply_weather_preset_defaults(Prefs &prefs, int preset)
@@ -5655,7 +5655,7 @@ void draw_about()
 
       const float title_size = font * 1.6f;
       const float caption = font * 0.85f;
-      const float title_w = shell_bold_font()->CalcTextSizeA(title_size, FLT_MAX, 0.0f, "PrismShade").x;
+      const float title_w = shell_bold_font()->CalcTextSizeA(title_size, FLT_MAX, 0.0f, "Dazed").x;
       const float cap_w = ImGui::GetFont()->CalcTextSizeA(caption, FLT_MAX, 0.0f, "In-game overlay").x;
       const float block_w = mark + font * 0.8f + std::max(title_w, cap_w);
       const float start_x = origin.x + std::max(0.0f, (width - block_w) * 0.5f);
@@ -5666,15 +5666,15 @@ void draw_about()
       const float total = title_size + font * 0.12f + caption;
       const float top = origin.y + (mark - total) * 0.5f;
       draw->PushClipRect(ImVec2(text_x, origin.y), ImVec2(origin.x + width, origin.y + mark), true);
-      draw->AddText(shell_bold_font(), title_size, ImVec2(text_x, top), ImGui::GetColorU32(surface.text), "PrismShade");
+      draw->AddText(shell_bold_font(), title_size, ImVec2(text_x, top), ImGui::GetColorU32(surface.text), "Dazed");
       draw->AddText(ImGui::GetFont(), caption, ImVec2(text_x, top + title_size + font * 0.12f),
                     ImGui::GetColorU32(surface.text_secondary), "In-game overlay");
       draw->PopClipRect();
       ImGui::Dummy(ImVec2(width, mark + font * 0.45f));
 
       char build_line[128]{};
-      std::snprintf(build_line, sizeof(build_line), "Build %s. PrismShade engine, API %u.", kBuild,
-                    static_cast<unsigned>(PRISM_HOST_API_VERSION));
+      std::snprintf(build_line, sizeof(build_line), "Build %s. Dazed engine, API %u.", kBuild,
+                    static_cast<unsigned>(DAZED_HOST_API_VERSION));
       draw_page_description(build_line);
    }
    shell_card_end();
@@ -5682,16 +5682,16 @@ void draw_about()
    shell_card_begin("##about_body");
    ImGui::PushTextWrapPos();
    ImGui::TextUnformatted("Manage your shader chain, tweak effect parameters in real time, and switch presets "
-                          "directly inside the PrismShade engine.");
+                          "directly inside the Dazed engine.");
    ImGui::Spacing();
-   ImGui::TextUnformatted("Built on the PrismShade D3D11 engine, Dear ImGui by Omar Cornut (MIT) and MinHook "
+   ImGui::TextUnformatted("Built on the Dazed D3D11 engine, Dear ImGui by Omar Cornut (MIT) and MinHook "
                           "by Tsuda Kageyu (BSD-2-Clause). Their licenses are beside the kit.");
    ImGui::PopTextWrapPos();
    shell_card_end();
 
    shell_card_begin("##about_credits");
    {
-      const char *gh_label = MS_ICON_FOLDER " Windows-prism-shade on GitHub";
+      const char *gh_label = MS_ICON_FOLDER " Dazed on GitHub";
       const float avail_w = ImGui::GetContentRegionAvail().x;
       const float btn_w = ImGui::CalcTextSize(gh_label).x + ImGui::GetStyle().FramePadding.x * 2.0f + 16.0f * (font / 16.0f);
       if (avail_w > btn_w) {
@@ -5711,7 +5711,7 @@ void draw_about()
    ImGui::Dummy(ImVec2(0.0f, 14.0f * (font / 16.0f)));
 }
 
-// Native D3D12 Neural Rendering page: built-in AAA PrismNeural PBR (all GPUs,
+// Native D3D12 Neural Rendering page: built-in AAA DazedNeural PBR (all GPUs,
 // zero external DLLs, ~0.8 ms at 1080p) plus Turbo Native DLSS 5 (NGX Feature 18)
 // when an official NVIDIA-signed nvngx_dlssnr.dll is installed.
 void draw_dlss5()
@@ -5724,7 +5724,7 @@ void draw_dlss5()
    const float dp = font / 16.0f;
    bool changed = false;
 
-   const bool has_counters = counters != nullptr && counters->size >= sizeof(prismshade::windows::OverlayFrameCounters);
+   const bool has_counters = counters != nullptr && counters->size >= sizeof(dazed::windows::OverlayFrameCounters);
    const bool available = has_counters && counters->neural_available != 0u;
    const bool active = has_counters && counters->neural_active != 0u;
    const bool dlss5_avail = has_counters && counters->neural_dlss5_available != 0u;
@@ -5739,7 +5739,7 @@ void draw_dlss5()
 
    char status_line[192]{};
    if (active) {
-      const char *engine_name = dlss5_active ? "Native DLSS 5 (NGX)" : "PrismNeural PBR";
+      const char *engine_name = dlss5_active ? "Native DLSS 5 (NGX)" : "DazedNeural PBR";
       if (work_w > 0u && work_h > 0u) {
          _snprintf_s(status_line, sizeof(status_line), _TRUNCATE,
             "Active · %s · %ux%u working buffer", engine_name, work_w, work_h);
@@ -5752,10 +5752,10 @@ void draw_dlss5()
    } else if (available) {
       if (dlss5_avail) {
          _snprintf_s(status_line, sizeof(status_line), _TRUNCATE,
-            "Ready · Native DLSS 5 (NGX) + PrismNeural PBR available");
+            "Ready · Native DLSS 5 (NGX) + DazedNeural PBR available");
       } else {
          _snprintf_s(status_line, sizeof(status_line), _TRUNCATE,
-            "Ready · Built-in PrismNeural PBR (all GPUs, ~0.8 ms at 1080p)");
+            "Ready · Built-in DazedNeural PBR (all GPUs, ~0.8 ms at 1080p)");
       }
    } else if (live_note != nullptr) {
       _snprintf_s(status_line, sizeof(status_line), _TRUNCATE, "%s", live_note);
@@ -5785,7 +5785,7 @@ void draw_dlss5()
    ImGui::Dummy(ImVec2(0.0f, 4.0f * dp));
    shell_section("Engine");
    {
-      static const char *const kBackends[3] = {"Auto", "DLSS 5 NGX", "PrismNeural"};
+      static const char *const kBackends[3] = {"Auto", "DLSS 5 NGX", "DazedNeural"};
       const float avail_w = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
       const float gap = 8.0f * dp;
       const float pill_w = std::max(44.0f * dp, (avail_w - gap * 2.0f) / 3.0f);
@@ -6008,7 +6008,7 @@ void draw_dlss5()
       char hw_note[192]{};
       _snprintf_s(hw_note, sizeof(hw_note), _TRUNCATE, "GPU: %s · Native DLSS 5 NGX: %s",
                   system.gpu_name.empty() ? "Unknown" : system.gpu_name.c_str(),
-                  dlss5_avail ? "Signed runtime active" : "Using built-in PrismNeural PBR");
+                  dlss5_avail ? "Signed runtime active" : "Using built-in DazedNeural PBR");
       draw_notice_text(hw_note, false);
    }
    shell_card_end();
@@ -6040,7 +6040,7 @@ void show_advanced_view(effect_runtime *runtime)
    bool opened = runtime->open_overlay(true, input_source::keyboard);
 
    if (!opened) {
-      // The advanced window lives in PrismShade. Without it the simple view
+      // The advanced window lives in Dazed. Without it the simple view
       // stays open, so the overlay never takes input with nothing drawn.
       menu.prefs.simple_view = true;
       menu.simple_open = true;
@@ -6081,12 +6081,12 @@ constexpr PageEntry kBasePages[] = {
    {Page::weather, "Weather", "Weather",
     "Custom skyboxes, volumetric sun bloom, snow, rain, and atmospheric fog."},
    {Page::dlss5, "DLSS 5", "Neural / DLSS 5",
-    "Built-in PrismNeural PBR relighting and native DLSS 5 acceleration."},
+    "Built-in DazedNeural PBR relighting and native DLSS 5 acceleration."},
    {Page::performance, "Performance", "Performance",
     "Live frame rates, frame generation, ray tracing, and system load."},
    {Page::settings, "Settings", "Settings",
     "Choose your theme, accent color, shortcuts, and folder locations."},
-   {Page::about, "About", "About", "Version, credits, and the folders PrismShade uses."},
+   {Page::about, "About", "About", "Version, credits, and the folders Dazed uses."},
 };
 
 std::vector<PageEntry> page_entries()
@@ -6138,7 +6138,7 @@ std::string depth_caption()
    return "No scene depth";
 }
 
-// The status and the way to PrismShade's own window, at the foot of the pane or
+// The status and the way to Dazed's own window, at the foot of the pane or
 // under the content in a narrow window.
 void draw_status_foot(effect_runtime *runtime, const FrameData &frame)
 {
@@ -6224,7 +6224,7 @@ void tell_host_menu_is_open()
    if (postedAt != 0 && now - postedAt < 250) return;
    postedAt = now;
 
-   PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayMenu, 0);
+   PostMessageW(keys.game_window, keys.input_message, dazed::windows::OverlayMenu, 0);
 }
 
 void draw_page(effect_runtime *runtime, const FrameData &frame){
@@ -6440,7 +6440,7 @@ FrameData read_frame(effect_runtime *runtime)
    }
 
    // The frame refresh queries the path itself and refreshes the short-lived
-   // cache, so per-frame drawers never call into PrismShade for it.
+   // cache, so per-frame drawers never call into Dazed for it.
    const ULONGLONG now = GetTickCount64();
    std::string preset = query_current_preset_path(runtime);
    menu.cached_preset_path = preset;
@@ -6461,7 +6461,7 @@ FrameData read_frame(effect_runtime *runtime)
    return frame;
 }
 
-// The floating window keeps its own geometry, independent of PrismShade docking.
+// The floating window keeps its own geometry, independent of Dazed docking.
 namespace {
 // Launcher session settings (`snow=0|1` and `theme=0..3`) read once per second
 // from Session.ini beside this module so live Launcher changes sync cleanly.
@@ -6687,7 +6687,7 @@ void draw_simple_window(effect_runtime *runtime)
       | ImGuiWindowFlags_NoDocking;
 
    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-   bool open = ImGui::Begin("PrismShade###prismshade_simple", nullptr, window_flags);
+   bool open = ImGui::Begin("Dazed###dazed_simple", nullptr, window_flags);
    ImGui::PopStyleVar();
 
    if (open) {
@@ -6744,7 +6744,7 @@ void draw_simple_window(effect_runtime *runtime)
             labels.push_back(entry.page == Page::home ? "Home" : entry.label);
          }
 
-         ShellBarAction action = shell_header_bar("PrismShade", labels.data(), static_cast<int>(labels.size()),
+         ShellBarAction action = shell_header_bar("Dazed", labels.data(), static_cast<int>(labels.size()),
                                                   page_index(menu.page), status, tip, true);
          if (action.selected_tab >= 0 && action.selected_tab < static_cast<int>(pages.size())) {
             menu.page = pages[static_cast<std::size_t>(action.selected_tab)].page;
@@ -6798,21 +6798,21 @@ void initialize_runtime(effect_runtime *runtime)
 {
    if (grain_textures.find(runtime) != grain_textures.end()) return;
    auto *device = runtime->get_device();
-   if (device->get_api() != prism::api::device_api::d3d11) return;
+   if (device->get_api() != dazed::api::device_api::d3d11) return;
    auto pixels = make_menu_grain();
-   prism::api::resource_desc descriptor(kMenuGrainSize, kMenuGrainSize, 1, 1,
-      prism::api::format::r8g8b8a8_unorm, 1, prism::api::memory_heap::default_, prism::api::resource_usage::shader_resource);
-   prism::api::subresource_data initial{pixels.data(), kMenuGrainSize * 4, kMenuGrainSize * kMenuGrainSize * 4};
+   dazed::api::resource_desc descriptor(kMenuGrainSize, kMenuGrainSize, 1, 1,
+      dazed::api::format::r8g8b8a8_unorm, 1, dazed::api::memory_heap::default_, dazed::api::resource_usage::shader_resource);
+   dazed::api::subresource_data initial{pixels.data(), kMenuGrainSize * 4, kMenuGrainSize * kMenuGrainSize * 4};
    MenuGrainTexture grain;
    grain.device = device;
-   bool created = device->create_resource(descriptor, &initial, prism::api::resource_usage::shader_resource, &grain.texture);
+   bool created = device->create_resource(descriptor, &initial, dazed::api::resource_usage::shader_resource, &grain.texture);
    if (created) {
-      created = device->create_resource_view(grain.texture, prism::api::resource_usage::shader_resource,
-         prism::api::resource_view_desc(prism::api::format::r8g8b8a8_unorm), &grain.view);
+      created = device->create_resource_view(grain.texture, dazed::api::resource_usage::shader_resource,
+         dazed::api::resource_view_desc(dazed::api::format::r8g8b8a8_unorm), &grain.view);
    }
    if (!created) {
       release_grain(grain);
-      prism::log::message(prism::log::level::warning, "Menu grain unavailable; drawing without texture grain.");
+      dazed::log::message(dazed::log::level::warning, "Menu grain unavailable; drawing without texture grain.");
       return;
    }
    grain_textures.emplace(runtime, grain);
@@ -6842,8 +6842,8 @@ void initialize(const fs::path &addon_directory)
    fs::path profile_root;
    bool loaded_existing = false;
    if (managed_profile_root(addon_directory, profile_root)) {
-      // Packaged kits extract to %LOCALAPPDATA%\PrismShade\kit and discard that
-      // folder on exit and rebuild. Keep PrismShade.ini at the profile root so
+      // Packaged kits extract to %LOCALAPPDATA%\Dazed\kit and discard that
+      // folder on exit and rebuild. Keep Dazed.ini at the profile root so
       // DLSS/FSR, FrameGen, Ray Tracing, and UI preferences always survive.
       menu.prefs_file = profile_root / kPrefsFileName;
       menu.kit_prefs_mirror = addon_directory / kPrefsFileName;
@@ -6866,7 +6866,7 @@ void initialize(const fs::path &addon_directory)
          menu.prefs.tone = static_cast<Tone>(launcher_theme);
       }
    }
-   // Every launch starts with PrismShade; the legacy editor remains an explicit action.
+   // Every launch starts with Dazed; the legacy editor remains an explicit action.
    menu.prefs.simple_view = true;
    menu.written_prefs = menu.prefs;
    // A flag left behind by a previous session must not keep recording.
@@ -6941,7 +6941,7 @@ void shutdown()
    menu.frame_dirty = true;
 }
 
-// The overlay renders above the window size when it supersamples; PrismShade draws
+// The overlay renders above the window size when it supersamples; Dazed draws
 // the interface in swap-chain pixels, so its menu would come out smaller by that
 // ratio. The overlay publishes the ratio and this brings the menu back to the
 // size the person expects.
@@ -6957,7 +6957,7 @@ bool interface_scale(float &scale)
    }
    checkedAt = now;
    char text[32]{};
-   if (GetEnvironmentVariableA("PRISMSHADE_UI_SCALE", text, sizeof(text)) == 0) {
+   if (GetEnvironmentVariableA("DAZED_UI_SCALE", text, sizeof(text)) == 0) {
       found = false;
       return false;
    }
@@ -7015,7 +7015,7 @@ void draw_overlay(effect_runtime *runtime)
    const bool ui_visible = menu.simple_open || shows_launcher || shows_badge;
 
    // Frame-rate history and the depth status message only feed a visible
-   // PrismShade window or the FPS badge; skip them while everything is closed.
+   // Dazed window or the FPS badge; skip them while everything is closed.
    static bool was_visible = false;
 
    if (ui_visible) {
@@ -7028,7 +7028,7 @@ void draw_overlay(effect_runtime *runtime)
       was_visible = true;
       track_frames(runtime);
       if (keys.game_window != nullptr && keys.input_message != 0) {
-         LRESULT depth = SendMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayDepth, 0);
+         LRESULT depth = SendMessageW(keys.game_window, keys.input_message, dazed::windows::OverlayDepth, 0);
          bool known = depth >= 0 && depth <= static_cast<LRESULT>(DepthSource::target_missing);
          if (known && depth != 0) menu.depth = static_cast<DepthSource>(depth);
       }
@@ -7079,7 +7079,7 @@ void draw_overlay(effect_runtime *runtime)
    }
 
    {
-      MSEffectRuntime *engine = prism::compat::engine_runtime();
+      MSEffectRuntime *engine = dazed::compat::engine_runtime();
       if (engine != nullptr && engine->compiling()) {
          ThemeScope theme(menu.prefs);
          ShellStyleScope shell(menu.prefs);
@@ -7095,7 +7095,7 @@ void draw_overlay(effect_runtime *runtime)
 void draw_switch_tab(effect_runtime *runtime)
 {
    ImGui::PushTextWrapPos();
-   ImGui::TextUnformatted("The simple view is PrismShade's own window: the preset, the effects it uses with their settings, "
+   ImGui::TextUnformatted("The simple view is Dazed's own window: the preset, the effects it uses with their settings, "
                           "and a list to add more. The other pages here are the advanced view.");
    ImGui::PopTextWrapPos();
    ImGui::Spacing();
@@ -7154,27 +7154,27 @@ bool on_set_effects_state(effect_runtime *runtime, bool)
    return old_key_pressed(runtime, KeyAction::effects);
 }
 
-}  // namespace prismshade::menu
+}  // namespace dazed::menu
 
-extern "C" __declspec(dllexport) bool PrismShadeMenuUnderUiEnabled()
+extern "C" __declspec(dllexport) bool DazedMenuUnderUiEnabled()
 {
-   return !prismshade::menu::state().prefs.over_ui;
+   return !dazed::menu::state().prefs.over_ui;
 }
 
-extern "C" __declspec(dllexport) bool PrismShadeMenuSteadyEffectsEnabled()
+extern "C" __declspec(dllexport) bool DazedMenuSteadyEffectsEnabled()
 {
-   const auto &menu = prismshade::menu::state();
-   return prismshade::menu::effective_effect_prefs(menu.prefs, menu.recording).steady_effects;
+   const auto &menu = dazed::menu::state();
+   return dazed::menu::effective_effect_prefs(menu.prefs, menu.recording).steady_effects;
 }
 
-extern "C" __declspec(dllexport) bool PrismShadeMenuRealDepthEnabled()
+extern "C" __declspec(dllexport) bool DazedMenuRealDepthEnabled()
 {
-   const auto &menu = prismshade::menu::state();
-   return prismshade::menu::effective_effect_prefs(menu.prefs, menu.recording).real_depth;
+   const auto &menu = dazed::menu::state();
+   return dazed::menu::effective_effect_prefs(menu.prefs, menu.recording).real_depth;
 }
 
-extern "C" __declspec(dllexport) bool PrismShadeMenuFollowGameCameraEnabled()
+extern "C" __declspec(dllexport) bool DazedMenuFollowGameCameraEnabled()
 {
-   const auto &menu = prismshade::menu::state();
-   return prismshade::menu::effective_effect_prefs(menu.prefs, menu.recording).follow_game_camera;
+   const auto &menu = dazed::menu::state();
+   return dazed::menu::effective_effect_prefs(menu.prefs, menu.recording).follow_game_camera;
 }

@@ -7,7 +7,7 @@
 
 #pragma comment(lib, "d3dcompiler.lib")
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 namespace {
 
@@ -560,4 +560,4 @@ bool OfflineInterpolator::interpolate(float t, std::uint8_t *outBgraPixels)
    return true;
 }
 
-} // namespace prismshade::windows
+} // namespace dazed::windows

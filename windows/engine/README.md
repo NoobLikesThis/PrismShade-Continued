@@ -1,11 +1,11 @@
-# PrismShade Direct3D 11 effect engine
+# Dazed Direct3D 11 effect engine
 
-The Windows engine that replaces the PrismShade runtime with our own. It compiles
-PrismShade FX files, keeps PrismShade's reflection and preset values, builds them into
+The Windows engine that replaces the Dazed runtime with our own. It compiles
+Dazed FX files, keeps Dazed's reflection and preset values, builds them into
 Direct3D 11 resources, and runs the enabled techniques on the frame the host
 supplies. The injector, the overlay and the launcher are out of scope here. The engine
-is a static library (`prismfx`) plus its test hosts; it is linked into the
-`PrismShadeDxgiProxy` target, staged as `PrismShadeEngine.dll`, and hosted by the
+is a static library (`dazedfx`) plus its test hosts; it is linked into the
+`DazedDxgiProxy` target, staged as `DazedEngine.dll`, and hosted by the
 overlay through `windows/proxy/MSProxyEffects.cpp`. The older direct-client
 `client\` payload is retained for tests/reference only.
 
@@ -13,9 +13,9 @@ overlay through `windows/proxy/MSProxyEffects.cpp`. The older direct-client
 
 ```text
 .fx
-  -> prismfx preprocessor (includes, macros, BUFFER_*/RESHADE_* constants)
-  -> prismfx parser and reflection module (uniforms, textures, samplers, passes)
-  -> PrismShade's own DXBC code generator (HLSL + D3DCompile, shader model 5.0)
+  -> dazedfx preprocessor (includes, macros, BUFFER_*/RESHADE_* constants)
+  -> dazedfx parser and reflection module (uniforms, textures, samplers, passes)
+  -> Dazed's own DXBC code generator (HLSL + D3DCompile, shader model 5.0)
   -> one DXBC blob per entry point
   -> device resources: textures, samplers, constant buffers, blend/stencil state
   -> presets: enabled techniques, technique order, uniform values
@@ -25,24 +25,24 @@ overlay through `windows/proxy/MSProxyEffects.cpp`. The older direct-client
 | Check | Result |
 |---|---|
 | `sample.fx` compile: include, uniforms, render target, two passes | passes |
-| `PrismDepthFeed.fx` compile and run | passes |
-| PrismShade standard shaders in `refs/sandbox2` | 25 of 25 compile |
+| `DazedDepthFeed.fx` compile and run | passes |
+| Dazed standard shaders in `refs/sandbox2` | 25 of 25 compile |
 | Ansel effect corpus, 241 files | 237 compile |
 | Offscreen runtime: colour copy -> render target -> present | passes |
 | Offscreen runtime: preset uniform changes the result | passes |
 | Offscreen runtime: PPM texture from the search path | passes |
 | Offscreen runtime: game depth as the DEPTH semantic | passes |
 | Alignment probes: typeless colour + direct R32 depth, copy path, chained techniques, alternating post-FX targets, stencil per technique, sRGB views, format macros, shared textures | passes |
-| Offscreen runtime: client `PrismShadeEngine.ini` and preset | passes |
+| Offscreen runtime: client `DazedEngine.ini` and preset | passes |
 | Offscreen runtime: preset save and reload | passes |
 | Offscreen runtime: effects disabled draws nothing | passes |
 | Offscreen runtime: game viewport and render target restored | passes |
-| Offscreen menu: PrismShade.addon draws without PrismShade | passes |
-| Offscreen menu: client `PrismDepthFeed.fx` listed and drawn | passes |
+| Offscreen menu: Dazed.addon draws without Dazed | passes |
+| Offscreen menu: client `DazedDepthFeed.fx` listed and drawn | passes |
 | DXGI proxy: starts engine + addon, presents and opens the menu | passes |
 | DXGI proxy effects: preset scales the presented frame | passes |
 
-The four corpus failures are limits PrismShade on Windows shares, not porting
+The four corpus failures are limits Dazed on Windows shares, not porting
 gaps: a self-sampled render target (`X3020`), an out-of-range texel offset
 (`X4566`), a genuinely ambiguous overload, and an effect whose include chain
 does not provide `AspectRatio`.
@@ -58,38 +58,38 @@ ctest --test-dir out/engine-build -C Release --output-on-failure
 Compile any effect by hand:
 
 ```powershell
-out/engine-build/Release/prismfx-compile.exe path\to\effect.fx --out out\fx
+out/engine-build/Release/dazedfx-compile.exe path\to\effect.fx --out out\fx
 ```
 
 The offscreen host takes an effects folder and an optional shipped-effects
 folder:
 
 ```powershell
-out/engine-build/Release/prismfx-runtime-test.exe windows\engine\tests\effects client\prismshade-shaders\Shaders
+out/engine-build/Release/dazedfx-runtime-test.exe windows\engine\tests\effects client\dazed-shaders\Shaders
 ```
 
 ## Host API
 
 Current integration (see
 [`docs/ARCHITECTURE-2026-12-19-new-engine.md`](../../docs/ARCHITECTURE-2026-12-19-new-engine.md)):
-the launcher maps the client stub (`graphics_cache.dll`, target `PrismShadeDepthStub`)
+the launcher maps the client stub (`graphics_cache.dll`, target `DazedDepthStub`)
 into Roblox; the stub publishes client colour and paired depth over the bridge page. The
-overlay imports that pair and loads the engine module from `PrismShadeEngine.dll` (or the
-kit's `dxgi.dll`, which exports the same `PrismShade*` entry points). Neither
-`PrismShadeEngine.dll` nor the addon is installed beside `RobloxPlayerBeta.exe` by the
+overlay imports that pair and loads the engine module from `DazedEngine.dll` (or the
+kit's `dxgi.dll`, which exports the same `Dazed*` entry points). Neither
+`DazedEngine.dll` nor the addon is installed beside `RobloxPlayerBeta.exe` by the
 current launcher. `windows/proxy/MSProxyEffects.cpp` creates the `MSEffectRuntime`, loads
-`PrismShadeEngine.ini` beside the overlay (fallback `%LOCALAPPDATA%\PrismShade\...`), adds
-`%LOCALAPPDATA%\PrismShade\user-effects\{Shaders,Textures}` when present, and loads
-`PrismShade.addon` from the same folder so it draws the menu into the same back buffer.
-The overlay calls `PrismShadeDrawFrame` (single pass, engine renders into the swapchain
-and draws the menu) or `PrismShadeDrawFrameTo` (manual post-FX frame-generation path:
+`DazedEngine.ini` beside the overlay (fallback `%LOCALAPPDATA%\Dazed\...`), adds
+`%LOCALAPPDATA%\Dazed\user-effects\{Shaders,Textures}` when present, and loads
+`Dazed.addon` from the same folder so it draws the menu into the same back buffer.
+The overlay calls `DazedDrawFrame` (single pass, engine renders into the swapchain
+and draws the menu) or `DazedDrawFrameTo` (manual post-FX frame-generation path:
 render into an overlay-owned processed target, no menu).
 
 ```cpp
 MSEffectRuntime runtime;
 runtime.initialize(device, context);
-runtime.load_settings_ini(L"%LOCALAPPDATA%\\PrismShade\\PrismShadeEngine.ini"); // optional
-runtime.load_preset(L"%LOCALAPPDATA%\\PrismShade\\presets\\default.ini"); // optional
+runtime.load_settings_ini(L"%LOCALAPPDATA%\\Dazed\\DazedEngine.ini"); // optional
+runtime.load_preset(L"%LOCALAPPDATA%\\Dazed\\presets\\default.ini"); // optional
 runtime.load_effects(width, height); // required before render for this width/height
 // once per presented frame, after the frame is drawn:
 runtime.render(color_texture, depth_texture, seconds_since_start, delta_seconds, frame_index);
@@ -100,7 +100,7 @@ are not loaded or the colour texture's size differs from the loaded size. The ho
 call `load_effects(width, height)` (the proxy does this on its compile worker; the menu's
 reload/preset/resize paths request a reload). `render` copies the presented texture once
 (and again after a pass writes the back buffer), so every pass samples the pre-effect
-image as PrismShade does. For `R32_TYPELESS`/`D32_FLOAT` depth the runtime binds an
+image as Dazed does. For `R32_TYPELESS`/`D32_FLOAT` depth the runtime binds an
 `R32_FLOAT` SRV directly on the supplied texture; other single-sample formats are copied
 to a typeless staging texture, and multisampled depth is not copied.
 
@@ -116,7 +116,7 @@ to a typeless staging texture, and multisampled depth is not copied.
 | `[GENERAL] PerformanceMode` | initialised uniforms become constants |
 | `[GENERAL] SkipLoadingDisabledEffects` | compile only effects named by the preset; load the rest on demand |
 
-Presets use PrismShade's format: `Techniques=Name@File.fx,...`,
+Presets use Dazed's format: `Techniques=Name@File.fx,...`,
 `TechniqueSorting=...`, and one section per effect with its uniform values.
 
 ## Layout
@@ -125,7 +125,7 @@ Presets use PrismShade's format: `Techniques=Name@File.fx,...`,
 |---|---|
 | `MSEffectCompiler.h/.cpp` | preprocess, parse, reflect, generate DXBC |
 | `MSEffectRuntime.h/.cpp` | device resources, uniforms, passes, presets, techniques |
-| `MSEffectIni.h/.cpp` | PrismShadeEngine.ini and preset reader/writer |
+| `MSEffectIni.h/.cpp` | DazedEngine.ini and preset reader/writer |
 | `MSSteady.h/.cpp` | Steady-effects frame cache and reprojection |
 | `MSImage.h/.cpp` | stb_image decode to RGBA8 for texture sources |
 | `tools/MSFxCompile.cpp` | host-free compiler and report tool |
@@ -134,7 +134,7 @@ Presets use PrismShade's format: `Techniques=Name@File.fx,...`,
 | `tests/MSSteadyTest.cpp` | steady-effects cache, resize and reprojection control |
 | `tests/effects/` | test effects, include and PPM texture |
 | `tests/alignment/` | effects used by the alignment probes |
-| `../../third_party/reshadefx/` | vendored PrismShade FX front end plus the DXBC generator |
+| `../../third_party/reshadefx/` | vendored Dazed FX front end plus the DXBC generator |
 | `../../third_party/stb/` | vendored image decoder |
 
 ## Pass execution
@@ -148,7 +148,7 @@ Presets use PrismShade's format: `Techniques=Name@File.fx,...`,
   storage textures as UAVs at their declared level.
 - `GenerateMips` runs after a pass that renders to a texture with a full mip
   chain and asks for it.
-- Samplers are built from PrismShade's filter, address, LOD bias and LOD clamp
+- Samplers are built from Dazed's filter, address, LOD bias and LOD clamp
   values; textures bind at the `entry_point_binding` registers the DXBC uses.
 - The colour copy and the depth copy are single-sample textures, so effects see
   stable data even when the game's target is multisampled (colour is resolved;
@@ -193,7 +193,7 @@ until the host supplies input.
 ## Values carried over from the macOS engine
 
 - `__RESHADE__` is 60800 and `__RENDERER__` is `0xb000` (Direct3D 11, feature
-  level 11_0), the value Windows PrismShade reports.
+  level 11_0), the value Windows Dazed reports.
 - `MS_FX_RENDERER_ID` overrides `__RENDERER__` for a launch.
 - `BUFFER_WIDTH`, `BUFFER_HEIGHT`, reciprocal macros, colour space, format and
   bit depth are defined before the effect is read.
@@ -207,28 +207,28 @@ until the host supplies input.
 
 ## Host integration and legacy client folder
 
-The current launcher ships the kit and runs the overlay; `PrismShadeEngine.dll`, the
-kit's `dxgi.dll`, `PrismShade.addon`, `PrismShadeEngine.ini` and the shaders stay in the
+The current launcher ships the kit and runs the overlay; `DazedEngine.dll`, the
+kit's `dxgi.dll`, `Dazed.addon`, `DazedEngine.ini` and the shaders stay in the
 kit beside `overlay.exe` (or `eurotrucks2.exe`). The launcher does **not** copy the
 older `client\` folder beside `RobloxPlayerBeta.exe`. On the current path the client
 receives only the mapped stub (`graphics_cache.dll`) that publishes colour and paired
 depth; the overlay hosts the engine and menu. `Home` (or the key in
-`PrismShadeEngine.ini`) opens the menu in the overlay.
+`DazedEngine.ini`) opens the menu in the overlay.
 
 `client\` is an older prebuilt direct-client folder kept for tests and reference
-(`client\dxgi.dll`, `client\PrismShade.addon`, `client\PrismShadeEngine.ini`,
-`client\PrismClientPreset.ini`, `client\prismshade-shaders\...`, `client\fonts\...`).
+(`client\dxgi.dll`, `client\Dazed.addon`, `client\DazedEngine.ini`,
+`client\DazedClientPreset.ini`, `client\dazed-shaders\...`, `client\fonts\...`).
 Copying it beside `RobloxPlayerBeta.exe` describes the earlier direct-client route,
 not the current own-engine launcher/stub integration.
 
 ## Known limits
 
-- The overlay menu uses the limited `prism::` compatibility layer
+- The overlay menu uses the limited `dazed::` compatibility layer
   (`windows/addon/MSCompat.cpp`): texture-variable enumeration/bindings, screenshots and
-  the external PrismShade advanced overlay are not implemented; no ReShade add-on host
-  or installed PrismShade is used.
-- Manual post-FX frame generation with the own engine (`PrismShadeDrawFrameTo`) is covered
-  by `prismshade_overlay_manual` offscreen; no live measurement of that 2026-12-19 path is
+  the external Dazed advanced overlay are not implemented; no ReShade add-on host
+  or installed Dazed is used.
+- Manual post-FX frame generation with the own engine (`DazedDrawFrameTo`) is covered
+  by `dazed_overlay_manual` offscreen; no live measurement of that 2026-12-19 path is
   recorded in this repository. It remains a 50/50 cross-fade capped at 2x, not motion
   compensation.
 - Output scaling is sharpen-only at the game window's native size; the overlay swapchain
@@ -248,7 +248,7 @@ not the current own-engine launcher/stub integration.
 
 ## Provenance
 
-`third_party/reshadefx` is PrismShade's BSD-3-Clause front end (upstream `crosire/reshade`
+`third_party/reshadefx` is Dazed's BSD-3-Clause front end (upstream `crosire/reshade`
 revision `7bf9de8b33bc`), with the local hardening recorded in its `PATCHES.md`.
 `effect_codegen_hlsl.cpp`, `effect_codegen_dxbc.cpp` and `com_ptr.hpp` come from the same
 revision; the macOS build did not need them. The Windows edit to the vendored tree is the

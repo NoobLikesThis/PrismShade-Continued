@@ -12,7 +12,7 @@
 #include <stdexcept>
 #include <string>
 
-using namespace prismshade::windows;
+using namespace dazed::windows;
 
 namespace {
 

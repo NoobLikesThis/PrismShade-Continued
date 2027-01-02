@@ -10,7 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake -S windows -B build -DPRISMSHADE_HARDENED=ON -DBUILD_TESTING=ON -DPRISMSHADE_ALLOW_PIPE_PUBLISHER=OFF
+        run: cmake -S windows -B build -DDAZED_HARDENED=ON -DBUILD_TESTING=ON -DDAZED_ALLOW_PIPE_PUBLISHER=OFF
       # First-party targets already carry /W4 /WX (/Werror elsewhere), so this
       # build is the warnings-as-errors gate.  Release only: Debug mixes the
       # static and dynamic CRT across library boundaries (LNK2038).

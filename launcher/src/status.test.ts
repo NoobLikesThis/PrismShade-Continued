@@ -4,7 +4,7 @@ import type { KitStatus, SessionStatus, Stage } from "./api";
 import { heroFor, hubChip, stepsFor } from "./status";
 
 const FULL_KIT: KitStatus = {
-   dir: "C:\\PrismShade",
+   dir: "C:\\Dazed",
    overlayName: "overlay.exe",
    nvidia: false,
    injector: true,
@@ -12,7 +12,7 @@ const FULL_KIT: KitStatus = {
    addonFile: true,
    engine: true,
    addon: "loaded",
-   logsDir: "C:\\PrismShade\\logs",
+   logsDir: "C:\\Dazed\\logs",
 };
 
 function session(injector: boolean, stage: Stage, overlay = false, message: string | null = null): SessionStatus {

@@ -6,7 +6,7 @@ import { effectPath } from "./effects";
 import type { Game, GamesFeed } from "./games";
 
 const KIT: KitStatus = {
-   dir: "C:\\Users\\player\\PrismShade",
+   dir: "C:\\Users\\player\\Dazed",
    overlayName: "overlay.exe",
    nvidia: false,
    injector: true,
@@ -14,7 +14,7 @@ const KIT: KitStatus = {
    addonFile: true,
    engine: true,
    addon: "loaded",
-   logsDir: "C:\\Users\\player\\PrismShade\\logs",
+   logsDir: "C:\\Users\\player\\Dazed\\logs",
 };
 
 const NO_KIT: KitStatus = { ...KIT, dir: null, injector: false, overlay: false, addonFile: false, engine: false, addon: "unknown", logsDir: null };
@@ -111,13 +111,13 @@ const FEED: GamesFeed = {
 };
 
 const CAPTURES: CaptureEntry[] = [
-   { preset: "Cinematic.ini", fps: 60, name: "take-20261222-183412", path: "C:\\Users\\player\\Videos\\PrismShade Captures\\take-20261222-183412", bytes: 184_320_000, frames: 1440, hasVideo: true, complete: true, renderedPath: "C:\\Users\\player\\Videos\\PrismShade Captures\\take-20261222-183412\\rendered.mp4" },
-   { preset: "PrismShadePreset.ini", fps: 60, name: "take-20261221-210944", path: "C:\\Users\\player\\Videos\\PrismShade Captures\\take-20261221-210944", bytes: 98_500_000, frames: 720, hasVideo: true, complete: true, renderedPath: null },
-   { preset: null, fps: 30, name: "take-20261220-164905", path: "C:\\Users\\player\\Videos\\PrismShade Captures\\take-20261220-164905", bytes: 42_180_000, frames: 390, hasVideo: true, complete: false, renderedPath: null },
+   { preset: "Cinematic.ini", fps: 60, name: "take-20261222-183412", path: "C:\\Users\\player\\Videos\\Dazed Captures\\take-20261222-183412", bytes: 184_320_000, frames: 1440, hasVideo: true, complete: true, renderedPath: "C:\\Users\\player\\Videos\\Dazed Captures\\take-20261222-183412\\rendered.mp4" },
+   { preset: "DazedPreset.ini", fps: 60, name: "take-20261221-210944", path: "C:\\Users\\player\\Videos\\Dazed Captures\\take-20261221-210944", bytes: 98_500_000, frames: 720, hasVideo: true, complete: true, renderedPath: null },
+   { preset: null, fps: 30, name: "take-20261220-164905", path: "C:\\Users\\player\\Videos\\Dazed Captures\\take-20261220-164905", bytes: 42_180_000, frames: 390, hasVideo: true, complete: false, renderedPath: null },
 ];
 
 const DLSS: DlssStatus = {
-   dir: "C:\\Users\\player\\AppData\\Local\\PrismShade\\dlss5",
+   dir: "C:\\Users\\player\\AppData\\Local\\Dazed\\dlss5",
    gpuName: "NVIDIA GeForce RTX 4070",
    gpuVendor: "NVIDIA",
    series50: false,
@@ -162,7 +162,7 @@ const DEFAULTS: Settings = {
 
 const LOG = [
    "BUILD 2026-10-13-window-capture process=20616",
-   "LOGS C:\\Users\\player\\PrismShade\\logs",
+   "LOGS C:\\Users\\player\\Dazed\\logs",
    "MODE injection, depth and color",
    "STATUS Waiting for Roblox",
    "TARGET selected pid=26036 creation=134360466966255122 mode=window-capture",
@@ -315,7 +315,7 @@ export function installPreview(scene: string): void {
             case "preset_status":
                return kit.dir === null
                   ? { name: null, techniques: [] }
-                  : { name: "PrismShadePreset", techniques: ["Blooming_HDR", "MXAO", "SSR", "RimLight", "HDR_Saturation", "HDR"] };
+                  : { name: "DazedPreset", techniques: ["Blooming_HDR", "MXAO", "SSR", "RimLight", "HDR_Saturation", "HDR"] };
             case "customization_status":
                return customization;
             case "set_custom_asset": {
@@ -367,7 +367,7 @@ export function installPreview(scene: string): void {
                return { installed, failed };
             }
             case "app_info":
-               return { version: "0.3.0", windows: true, kitBeside: "C:\\Users\\player\\PrismShade", bundledKit: scene === "singleexe" };
+               return { version: "0.3.0", windows: true, kitBeside: "C:\\Users\\player\\Dazed", bundledKit: scene === "singleexe" };
             case "account_name":
                return "Kai";
             case "roblox_targets":
@@ -414,9 +414,9 @@ export function installPreview(scene: string): void {
                   code: "no_roblox",
                   title: "Roblox isn't running",
                   what: "Depth starts when Roblox opens and enters a 3D place.",
-                  selfFix: "Press Start PrismShade on Home and join any 3D Roblox experience.",
+                  selfFix: "Press Start Dazed on Home and join any 3D Roblox experience.",
                   report: null,
-                  evidence: ["kit=C:\\Users\\player\\PrismShade"],
+                  evidence: ["kit=C:\\Users\\player\\Dazed"],
                };
             case "start_session":
                injector = true;
@@ -445,7 +445,7 @@ export function installPreview(scene: string): void {
             case "captures_list":
                return captures;
             case "capture_presets":
-               return ["Cinematic.ini", "Clean.ini", "PrismShadePreset.ini"];
+               return ["Cinematic.ini", "Clean.ini", "DazedPreset.ini"];
             case "capture_set_preset": {
                const args = payload as { path: string; preset: string };
                captures = captures.map((entry) => (entry.path === args.path ? { ...entry, preset: args.preset || null } : entry));
@@ -491,7 +491,7 @@ export function installPreview(scene: string): void {
             case "dlss5_open_folder":
                return null;
             case "plugin:dialog|open":
-               return "C:\\Users\\player\\PrismShade";
+               return "C:\\Users\\player\\Dazed";
             default:
                return null;
          }

@@ -6,7 +6,7 @@
 #include <utility>
 #include <vector>
 
-// A small INI reader/writer for PrismShadeEngine.ini and PrismShade preset files. It keeps
+// A small INI reader/writer for DazedEngine.ini and Dazed preset files. It keeps
 // keys in the order they were read and writes them back the same way, so a
 // preset the engine saves stays diffable against the one it loaded.
 class MSEffectIni {

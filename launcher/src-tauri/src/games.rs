@@ -17,7 +17,7 @@ const THUMBNAIL_WORKERS: usize = 6;
 const MAX_THUMBNAIL_BYTES: u64 = 400 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
-const USER_AGENT: &str = "PrismShade-Launcher/0.1 (games feed)";
+const USER_AGENT: &str = "Dazed-Launcher/0.1 (games feed)";
 
 const SORTS: [(&str, &str); 5] = [
    ("top-playing-now", "Popular now"),
@@ -153,7 +153,7 @@ fn is_fresh(saved_at: u64, now: u64, ttl_secs: u64) -> bool {
 fn cache_path() -> Option<PathBuf> {
    std::env::var_os("LOCALAPPDATA").map(|base| {
       PathBuf::from(base)
-         .join("PrismShade")
+         .join("Dazed")
          .join("games-cache.json")
    })
 }

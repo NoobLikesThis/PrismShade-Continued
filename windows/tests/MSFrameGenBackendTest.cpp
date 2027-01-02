@@ -20,7 +20,7 @@
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
-using namespace prismshade::windows;
+using namespace dazed::windows;
 
 namespace {
 
@@ -192,9 +192,9 @@ void test_fallback_and_live_dlssg()
    WNDCLASSW wc{};
    wc.lpfnWndProc = test_window_proc;
    wc.hInstance = instance;
-   wc.lpszClassName = L"PrismShadeFrameGenTestWindow";
+   wc.lpszClassName = L"DazedFrameGenTestWindow";
    (void)RegisterClassW(&wc);
-   const HWND window = CreateWindowExW(0, wc.lpszClassName, L"PrismShade FG Test",
+   const HWND window = CreateWindowExW(0, wc.lpszClassName, L"Dazed FG Test",
       WS_POPUP, 0, 0, 640, 360, nullptr, nullptr, instance, nullptr);
    require(window != nullptr, "test window creation failed");
 
@@ -213,7 +213,7 @@ void test_fallback_and_live_dlssg()
       InteropPresenter presenter;
       std::string err;
       const bool ok = presenter.initialize(device.Get(), context.Get(), window, 640, 360, &err,
-         FrameGenMode::DlssG, L"C:\\nonexistent_prismshade_framegen_dir");
+         FrameGenMode::DlssG, L"C:\\nonexistent_dazed_framegen_dir");
       require(ok, "presenter should fall back to passthrough when Streamline DLLs are missing");
       require(std::string(presenter.backend_name()) == "d3d12-passthrough", "expected passthrough fallback");
       require(!presenter.frame_gen_fallback_reason().empty(), "expected non-empty fallback reason");
@@ -223,22 +223,22 @@ void test_fallback_and_live_dlssg()
       InteropPresenter presenter;
       std::string err;
       const bool ok = presenter.initialize(device.Get(), context.Get(), window, 640, 360, &err,
-         FrameGenMode::Fsr31, L"C:\\nonexistent_prismshade_framegen_dir");
+         FrameGenMode::Fsr31, L"C:\\nonexistent_dazed_framegen_dir");
       require(ok, "presenter should fall back to passthrough when FSR 3.1 DLLs are missing");
       require(std::string(presenter.backend_name()) == "d3d12-passthrough", "expected passthrough fallback for FSR");
       require(!presenter.frame_gen_fallback_reason().empty(), "expected non-empty FSR fallback reason");
       presenter.shutdown();
    }
 
-   // 2. If Streamline DLLs are staged in LOCALAPPDATA\PrismShade\kit\prismshade-framegen,
+   // 2. If Streamline DLLs are staged in LOCALAPPDATA\Dazed\kit\dazed-framegen,
    // exercise real Streamline DLSS-G + Reflex init, tagged frames, resize, and shutdown.
    wchar_t localAppData[MAX_PATH]{};
    const DWORD envLen = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
    if (envLen > 0 && envLen < MAX_PATH) {
       std::filesystem::path kitFg = std::filesystem::path(localAppData)
-         / L"PrismShade" / L"prismshade-framegen";
+         / L"Dazed" / L"dazed-framegen";
       if (!std::filesystem::exists(kitFg / L"sl.interposer.dll")) {
-         kitFg = std::filesystem::path(localAppData) / L"PrismShade" / L"kit" / L"prismshade-framegen";
+         kitFg = std::filesystem::path(localAppData) / L"Dazed" / L"kit" / L"dazed-framegen";
       }
       if (std::filesystem::exists(kitFg / L"sl.interposer.dll")) {
          InteropPresenter presenter;

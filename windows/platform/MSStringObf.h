@@ -14,7 +14,7 @@
 #include <cstdint>
 #include <string>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 namespace detail {
 
@@ -62,7 +62,7 @@ private:
    std::uint8_t key_{};
 };
 
-} // namespace prismshade::windows
+} // namespace dazed::windows
 
-#define PS_OBF(text) (::prismshade::windows::ObfuscatedString<sizeof(text)>(text).decode())
-#define PS_OBF_WIDE(text) (::prismshade::windows::ObfuscatedString<sizeof(text)>(text).decode_wide())
+#define PS_OBF(text) (::dazed::windows::ObfuscatedString<sizeof(text)>(text).decode())
+#define PS_OBF_WIDE(text) (::dazed::windows::ObfuscatedString<sizeof(text)>(text).decode_wide())

@@ -3,7 +3,7 @@
 #include "../platform/MSWin32.h"
 #include <cstdint>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 constexpr DWORD OverlayWindowStyle = WS_POPUP;
 // Not WS_EX_TOPMOST: the NVIDIA overlay owns that band. The window is owned by the

@@ -1,4 +1,4 @@
-// PrismShade Native 3D Weather & Custom Skybox HLSL (SM 5.0)
+// Dazed Native 3D Weather & Custom Skybox HLSL (SM 5.0)
 // Compiled offline with fxc.exe /O3 via tools/gen_weather_dxbc.py into MSWeatherDxbc.h.
 // All 5 entry points share WeatherCB (b0):
 //   VSMain         (vs_5_0) - fullscreen triangle

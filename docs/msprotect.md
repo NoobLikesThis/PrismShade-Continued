@@ -17,7 +17,7 @@ the server.
 | Before | After |
 | --- | --- |
 | `"C:\Windows\Fonts\segoeui.ttf"` in `.rdata` | 32 bytes of ciphertext |
-| `L"\\\\.\\pipe\\PrismShadeControl-v1-"` greppable | ciphertext, decoded on use |
+| `L"\\\\.\\pipe\\DazedControl-v1-"` greppable | ciphertext, decoded on use |
 | `0x50445350` packet magic in a disassembly | ciphertext, decoded on use |
 | one build decrypts another build's strings | per-build key, per-commit |
 
@@ -33,7 +33,7 @@ release's strings cannot decrypt the next one.
 std::fputs(MS_STR(0x0201, "Techniques=\nTechniqueSorting=\n"), file);
 
 MessageBoxW(nullptr, MS_WSTR(0x0102, L"Open injector.exe from this same kit"),
-   MS_WSTR(0x0103, L"PrismShade controller unavailable"), MB_OK);
+   MS_WSTR(0x0103, L"Dazed controller unavailable"), MB_OK);
 
 const std::uint32_t magic = static_cast<std::uint32_t>(MS_IMM(0x0301, 0x50445350));
 ```
@@ -66,7 +66,7 @@ under the same id is a build error, and that is deliberate.
 
 Highest value per edit, from the codebase survey:
 
-1. **`windows/controller/MSWindowsController.cpp`** — the `PrismShadeEngine.ini` template
+1. **`windows/controller/MSWindowsController.cpp`** — the `DazedEngine.ini` template
    and the preset defaults. They reveal the exact configuration and paths.
 2. **`windows/overlay/MSWindowsOverlay.cpp`** — failure prose naming
    `injector.exe`, the controller flow and the kit layout.
@@ -128,7 +128,7 @@ python3 tools/msprotect.py strip-pe out/windows-x64/artifacts/overlay.exe
 Protection is off by default:
 
 ```powershell
-cmake -S windows -B out/windows-x64 -DPRISMSHADE_PROTECT=ON
+cmake -S windows -B out/windows-x64 -DDAZED_PROTECT=ON
 ```
 
 That runs `generate` at configure time into
@@ -142,7 +142,7 @@ attacker the original PDB path and often the build machine layout.
 
 ## Watermark
 
-`prismshade::windows::protect::build_tag()` returns the per-build tag embedded
+`dazed::windows::protect::build_tag()` returns the per-build tag embedded
 in the binary (`<git short sha>[-dirty]`, plus `--tag` if given). A leaked build
 can be traced to the commit that produced it. Pass `--tag customer-123` when a
 build is made for a specific customer.

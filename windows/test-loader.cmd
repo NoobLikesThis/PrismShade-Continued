@@ -1,16 +1,16 @@
 @echo off
 cd /d "%~dp0"
-echo Close other PrismShade test sessions before running this control.
-prismshade-depth-host.exe --capture-preflight-self-test
-set PRISM_LOADER_RESULT=%ERRORLEVEL%
-if not "%PRISM_LOADER_RESULT%"=="0" goto finished
-prismshade-depth-host.exe --loader-self-test
-set PRISM_LOADER_RESULT=%ERRORLEVEL%
-if not "%PRISM_LOADER_RESULT%"=="0" goto finished
-prismshade-depth-host.exe --restricted-loader-self-test
-set PRISM_LOADER_RESULT=%ERRORLEVEL%
+echo Close other Dazed test sessions before running this control.
+dazed-depth-host.exe --capture-preflight-self-test
+set DAZED_LOADER_RESULT=%ERRORLEVEL%
+if not "%DAZED_LOADER_RESULT%"=="0" goto finished
+dazed-depth-host.exe --loader-self-test
+set DAZED_LOADER_RESULT=%ERRORLEVEL%
+if not "%DAZED_LOADER_RESULT%"=="0" goto finished
+dazed-depth-host.exe --restricted-loader-self-test
+set DAZED_LOADER_RESULT=%ERRORLEVEL%
 :finished
-echo Loader control exit code: %PRISM_LOADER_RESULT%
+echo Loader control exit code: %DAZED_LOADER_RESULT%
 echo Send the depth-host and loader logs printed above.
 pause
-exit /b %PRISM_LOADER_RESULT%
+exit /b %DAZED_LOADER_RESULT%

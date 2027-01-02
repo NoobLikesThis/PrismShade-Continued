@@ -12,7 +12,7 @@ use crate::games;
 const PROFILE_URL: &str = "https://users.roblox.com/v1/users/authenticated";
 const PROFILE_FILE: &str = "roblox-account.json";
 const LEGACY_SESSION_FILE: &str = "roblox-session.bin";
-const USER_AGENT: &str = "PrismShade-Launcher/0.1 (account)";
+const USER_AGENT: &str = "Dazed-Launcher/0.1 (account)";
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const PROFILE_TIMEOUT: Duration = Duration::from_secs(4);
 const AVATAR_TIMEOUT: Duration = Duration::from_secs(4);
@@ -300,7 +300,7 @@ mod tests {
    use serde_json::json;
 
    fn scratch(name: &str) -> PathBuf {
-      let folder = std::env::temp_dir().join(format!("prismshade-account-{name}-{}", std::process::id()));
+      let folder = std::env::temp_dir().join(format!("dazed-account-{name}-{}", std::process::id()));
       let _ = fs::remove_dir_all(&folder);
       fs::create_dir_all(&folder).unwrap();
       folder

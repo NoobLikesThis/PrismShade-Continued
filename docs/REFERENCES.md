@@ -1,6 +1,6 @@
 # References
 
-External sources used by the PrismShade Windows port, with their status and the subsystem
+External sources used by the Dazed Windows port, with their status and the subsystem
 that uses them. Every row names the statement the code or its README relies on, as the
 source itself words it.
 

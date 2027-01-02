@@ -5,7 +5,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // ERROR_NOT_SUPPORTED as an HRESULT: the capture source understood the request
 // and refused it, for example a window border Windows will not drop.

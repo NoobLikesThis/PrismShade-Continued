@@ -30,9 +30,9 @@ class WindowsKitNames(unittest.TestCase):
       data[64:68] = b"PE\0\0"
       struct.pack_into("<H", data, 68, 0x8664)
       struct.pack_into("<H", data, 88, 0x20B)
-      for name in ("injector.exe", overlay, "PrismShadeRuntime.dll", "prismshade-injector.exe",
-         "prismshade-depth.exe", "prismshade-depth-host.exe", "PrismShadeLoaderControl.dll",
-         "PrismShadeLoaderReject.dll", "PrismShade.addon", "PrismShadeEngine.dll"):
+      for name in ("injector.exe", overlay, "DazedRuntime.dll", "dazed-injector.exe",
+         "dazed-depth.exe", "dazed-depth-host.exe", "DazedLoaderControl.dll",
+         "DazedLoaderReject.dll", "Dazed.addon", "DazedEngine.dll"):
          (build / name).write_bytes(data)
       (build / "windows-kit.json").write_text(json.dumps({"overlay_executable": overlay}))
       (root / "windows").mkdir()
@@ -55,7 +55,7 @@ class WindowsKitNames(unittest.TestCase):
          root = Path(directory)
          build = self.fixture(root, "eurotrucks2.exe")
          archive = packaging.package_windows(root, build)
-         self.assertEqual(archive.name, "PrismShade-Windows-NVIDIA-Test-x64.zip")
+         self.assertEqual(archive.name, "Dazed-Windows-NVIDIA-Test-x64.zip")
          with zipfile.ZipFile(archive) as package:
             names = {Path(name).name for name in package.namelist()}
             self.assertIn("eurotrucks2.exe", names)
@@ -63,12 +63,12 @@ class WindowsKitNames(unittest.TestCase):
             self.assertIn("observe-roblox.cmd", names)
             self.assertIn("test-manual.cmd", names)
             self.assertIn("test-loader.cmd", names)
-            self.assertIn("PrismShadeLoaderControl.dll", names)
-            self.assertIn("PrismShadeLoaderReject.dll", names)
-            self.assertIn("PrismShade.addon", names)
+            self.assertIn("DazedLoaderControl.dll", names)
+            self.assertIn("DazedLoaderReject.dll", names)
+            self.assertIn("Dazed.addon", names)
             self.assertIn("FX-Compiler-LICENSE.md", names)
             self.assertIn("ImGui-LICENSE.txt", names)
-            prefix = "PrismShade-Windows-NVIDIA-Test-x64/"
+            prefix = "Dazed-Windows-NVIDIA-Test-x64/"
             readme = package.read(prefix + "README.md").decode()
             self.assertIn("`eurotrucks2.exe`", readme)
             self.assertNotIn("`overlay.exe`", readme)
@@ -85,11 +85,11 @@ class WindowsKitNames(unittest.TestCase):
             manifest = json.loads(package.read(prefix + "manifest.json"))
             self.assertEqual(manifest["overlay_executable"], "eurotrucks2.exe")
             self.assertNotIn("requires_reshade", manifest)
-            self.assertEqual(manifest["engine"], "PrismShadeEngine.dll")
+            self.assertEqual(manifest["engine"], "DazedEngine.dll")
             self.assertIn("renderer opens automatically", manifest["startup"])
             self.assertEqual(manifest["build"], "2026-10-09-bootstrap-clients")
-            self.assertIn("PrismShade.addon", manifest["sha256"])
-            self.assertIn("PrismShade engine", manifest["menu_addon"])
+            self.assertIn("Dazed.addon", manifest["sha256"])
+            self.assertIn("Dazed engine", manifest["menu_addon"])
             for name, digest in manifest["sha256"].items():
                self.assertEqual(hashlib.sha256(package.read(prefix + name)).hexdigest(), digest)
 
@@ -97,10 +97,10 @@ class WindowsKitNames(unittest.TestCase):
       with tempfile.TemporaryDirectory(dir=ROOT / "out") as directory:
          root = Path(directory)
          archive = packaging.package_windows(root, self.fixture(root, "overlay.exe"))
-         self.assertEqual(archive.name, "PrismShade-Windows-Test-x64.zip")
+         self.assertEqual(archive.name, "Dazed-Windows-Test-x64.zip")
          with zipfile.ZipFile(archive) as package:
-            self.assertIn("PrismShade-Windows-Test-x64/overlay.exe", package.namelist())
-            prefix = "PrismShade-Windows-Test-x64/"
+            self.assertIn("Dazed-Windows-Test-x64/overlay.exe", package.namelist())
+            prefix = "Dazed-Windows-Test-x64/"
             readme = package.read(prefix + "README.md").decode()
             self.assertIn("renderer opens automatically", readme)
             self.assertNotIn("ReShade", readme)

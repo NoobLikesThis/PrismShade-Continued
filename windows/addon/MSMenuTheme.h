@@ -4,8 +4,8 @@
 #include "MSMenuPrefs.h"
 #include "MSMaterialColor.h"
 
-// Shared Material 3 color roles and controls for the PrismShade window.
-namespace prismshade::menu {
+// Shared Material 3 color roles and controls for the Dazed window.
+namespace dazed::menu {
 
 const MSMaterialScheme &material_scheme(const Prefs &prefs);
 ImVec4 material_color(std::uint32_t argb);

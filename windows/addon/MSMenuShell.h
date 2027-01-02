@@ -9,8 +9,8 @@
 #include "MSMenuPrefs.h"
 
 // Material 3 rail, tonal surfaces and rounded controls, matching the shared
-// PrismShade overlay. All rendering uses the public PrismShade ImGui table.
-namespace prismshade::menu {
+// Dazed overlay. All rendering uses the public Dazed ImGui table.
+namespace dazed::menu {
 
 // The colors of the shell, worked out from the preferences.
 struct ShellSurface {
@@ -73,7 +73,7 @@ void shell_gradient_accent(ImDrawList *draw, ImVec2 pmin, ImVec2 pmax, const ImV
 void shell_gradient_circle(ImDrawList *draw, ImVec2 centre, float radius, const ImVec4 &base,
                            int segments = 24, float strength = 0.28f);
 
-// Pushes the shell's colors over PrismShade's style for the span it lives in.
+// Pushes the shell's colors over Dazed's style for the span it lives in.
 // Create it before the window begins, since the window's own background is
 // read there. The window background stays clear: the shell paints its own
 // rounded tonal wash in shell_backdrop.
@@ -105,7 +105,7 @@ void shell_backdrop(ImVec2 origin, ImVec2 size, float rounding);
 // A soft shadow under the window, on the background draw list.
 void shell_window_shadow(ImVec2 origin, ImVec2 size);
 
-// The PrismShade mark: the accent tile, the glass tile turned on it, and the
+// The Dazed mark: the accent tile, the glass tile turned on it, and the
 // core. `half` is half the tile's side.
 void shell_logo_mark(ImDrawList *draw, ImVec2 centre, float half, const ImVec4 &tile, const ImVec4 &ink);
 
@@ -114,7 +114,7 @@ void shell_brand();
 
 // Ultra-clean top bar used in both narrow vertical blade (380px) and wide Master-Detail (>=680px).
 // In narrow mode shows [Logo] [Effects | Perf | Settings] [i] [x].
-// In wide mode shows [Logo] PrismShade [Effects | Perf | Settings | About] ... [● 6 active] [x].
+// In wide mode shows [Logo] Dazed [Effects | Perf | Settings | About] ... [● 6 active] [x].
 struct ShellBarAction {
    bool close = false;
    bool dragging = false;
@@ -276,7 +276,7 @@ bool shell_combo_row(const char *id, const char *label, const char *const *items
 // A round tonal button with a vector chevron, for stepping a value or preset.
 bool shell_arrow_button(const char *id, ImGuiDir direction, const ImVec2 &size);
 
-// The PrismShade button drawn over the game: the mark, the name and the line
+// The Dazed button drawn over the game: the mark, the name and the line
 // below it on a tonal plate. The size is what `shell_launcher` draws at the
 // current font.
 ImVec2 shell_launcher_size();

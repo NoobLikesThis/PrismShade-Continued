@@ -1,7 +1,7 @@
 #pragma once
 
-// The Fork Awesome glyphs PrismShade merges into its default font (its ICON_FK_
-// names), as UTF-8, so the add-on's text draws the same icons PrismShade's own
+// The Fork Awesome glyphs Dazed merges into its default font (its ICON_FK_
+// names), as UTF-8, so the add-on's text draws the same icons Dazed's own
 // overlay does. The code points match the macOS overlay's MSOverlayIcons.h.
 #define MS_ICON_SEARCH "\xEF\x80\x82"
 #define MS_ICON_OK "\xEF\x80\x8C"

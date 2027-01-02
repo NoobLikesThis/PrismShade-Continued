@@ -6,10 +6,10 @@
 
 #include "MSMenuModel.h"
 
-// The interface preferences of the PrismShade menu, kept in PrismShade.ini
+// The interface preferences of the Dazed menu, kept in Dazed.ini
 // beside the add-on. They key on stable names, never positions, so a file
 // written by one build reads in the next.
-namespace prismshade::menu {
+namespace dazed::menu {
 
 // Persisted tone values: retain the three legacy dark values and append light.
 enum class Tone {
@@ -21,7 +21,7 @@ enum class Tone {
 
 constexpr int kToneCount = 4;
 
-// How the overlay opens over the game: the overlay key, or a PrismShade
+// How the overlay opens over the game: the overlay key, or a Dazed
 // button drawn over the game.
 enum class OpenMode {
    keybind = 0,
@@ -41,7 +41,7 @@ enum class FrameLimit {
 constexpr int kFrameLimitCount = 3;
 
 struct Prefs {
-   // Unified PrismShade Coral seed (#E86878); accent_enabled defaults false so
+   // Unified Dazed Coral seed (#E86878); accent_enabled defaults false so
    // fresh overlays follow the launcher's Session.ini accent seamlessly.
    float accent[3] = {232.0f / 255.0f, 104.0f / 255.0f, 120.0f / 255.0f};
    bool accent_enabled = false;
@@ -54,7 +54,7 @@ struct Prefs {
    bool compact_rows = false;
    float grain_strength = 0.15f;
    bool animations_enabled = true;
-   // The simple view is the floating window; false opens PrismShade's own window
+   // The simple view is the floating window; false opens Dazed's own window
    // on the overlay key instead.
    bool simple_view = true;
    // The simple window's width in pixels; zero takes the default for the
@@ -66,7 +66,7 @@ struct Prefs {
    // Scales the rounded window, card, and control corners (0.5 = subtle, 2.0 = plush).
    float rounding = 1.0f;
    // Shortcuts chosen in the Keybinds card, by KeyAction. A shortcut whose
-   // `key_chosen` is false is left as PrismShade sets it.
+   // `key_chosen` is false is left as Dazed sets it.
    KeyChord keys[kKeyActionCount] = {};
    bool key_chosen[kKeyActionCount] = {};
    OpenMode open_mode = OpenMode::keybind;
@@ -118,9 +118,9 @@ struct Prefs {
    float weather_distance = 450.0f;
    bool weather_use_raytracing = true;
    std::string weather_custom_skybox;
-   // Live Native D3D12 Neural Rendering (PrismNeural PBR + Native DLSS 5 NGX).
+   // Live Native D3D12 Neural Rendering (DazedNeural PBR + Native DLSS 5 NGX).
    bool neural_enabled = false;
-   int neural_backend = 0;            // 0=Auto, 1=Native DLSS 5 (NGX), 2=PrismNeural PBR
+   int neural_backend = 0;            // 0=Auto, 1=Native DLSS 5 (NGX), 2=DazedNeural PBR
    int neural_quality = 1;            // 0=Turbo, 1=Balanced, 2=Quality, 3=Ultra/Native, 4=Custom
    int neural_style = 2;              // 0=Standard, 1=Natural, 2=Cinematic
    int neural_stage = 1;              // 0=After FX, 1=Before FX (default)
@@ -196,7 +196,7 @@ bool save_prefs(const std::filesystem::path &path, const Prefs &prefs);
 // Field-by-field, so a struct with padding never compares as changed.
 bool same_prefs(const Prefs &left, const Prefs &right);
 
-// Full-preset settings section ([PrismShade.Settings]) embedded inside .ini
+// Full-preset settings section ([Dazed.Settings]) embedded inside .ini
 // presets so a single preset file can save & restore DLSS/FSR FrameGen,
 // Upscaling, Ray Tracing, Weather/Skybox, and rendering modes alongside FX.
 std::string serialize_preset_settings(const Prefs &prefs);

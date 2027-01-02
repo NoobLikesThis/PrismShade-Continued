@@ -20,7 +20,7 @@ launch boundary intentionally and must remain visible, removable and separate fr
 ## Decision
 
 Use a visible tray controller named `injector.exe`. Its explicit initial run registers
-`PrismShadeWindows` under the current account's Run key, pointing to `injector.exe --watch`.
+`DazedWindows` under the current account's Run key, pointing to `injector.exe --watch`.
 The watcher itself does not rewrite this registration. Uninstall or the tray disable action
 removes it and requests shutdown. Inactive/uninstalled tooling preserves vanilla launch;
 macOS launch behavior does not change.

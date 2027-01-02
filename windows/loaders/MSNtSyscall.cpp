@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace prismshade::windows::nt {
+namespace dazed::windows::nt {
 namespace {
 
 enum class Index : std::size_t {
@@ -448,4 +448,4 @@ bool create_section_ssn(std::uint32_t *ssn)
    return value != 0;
 }
 
-} // namespace prismshade::windows::nt
+} // namespace dazed::windows::nt

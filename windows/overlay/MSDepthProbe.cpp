@@ -5,7 +5,7 @@
 #include <cstring>
 #include <vector>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 namespace {
 
 // One thread per pixel: the shader loads straight from the depth texture, so

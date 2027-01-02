@@ -1,8 +1,8 @@
 import { useId } from "react";
 
-import logoUrl from "../assets/prismshade-logo.svg";
+import logoUrl from "../assets/dazed-logo.svg";
 
-// Hero artwork: the official PrismShade mark on the right, with a white beam
+// Hero artwork: the official Dazed mark on the right, with a white beam
 // entering from the top right and a quiet spectrum leaving its glass tile,
 // over a starfield. Drawn as SVG + the brand SVG so it stays sharp at any size.
 const STARS: readonly [number, number, number, number][] = [
@@ -15,7 +15,7 @@ const STARS: readonly [number, number, number, number][] = [
    [890, 300, 1, 0.4], [812, 276, 0.8, 0.3], [640, 140, 0.8, 0.25],
 ];
 
-export function PrismArt() {
+export function DazedArt() {
    const id = useId().replace(/:/g, "");
    const glow = `${id}-glow`;
    const beam = `${id}-beam`;

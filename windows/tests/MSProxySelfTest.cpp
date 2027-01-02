@@ -18,7 +18,7 @@
 #include <iostream>
 #include <string>
 
-using prismshade::windows::ProxyDepthRecord;
+using dazed::windows::ProxyDepthRecord;
 
 static void require(bool value, const char *message)
 {
@@ -28,7 +28,7 @@ static void require(bool value, const char *message)
    }
 }
 
-static const wchar_t *kWindowClass = L"PrismShadeProxySelfTest";
+static const wchar_t *kWindowClass = L"DazedProxySelfTest";
 
 // One take through the proxy: whatever depth the caller bound must be sampled,
 // resolved when it is multisampled, and published at the window's size with the
@@ -38,14 +38,14 @@ static void require_depth_take(int(WINAPI *sampleNow)(), const char *label)
    require(sampleNow != nullptr && sampleNow() == 1,
       "A bound scene-sized depth surface must be sampled and published");
    const std::uint32_t pid = GetCurrentProcessId();
-   require(prismshade::windows::proxy_depth_open(pid), "The producer's section must be openable");
+   require(dazed::windows::proxy_depth_open(pid), "The producer's section must be openable");
    ProxyDepthRecord record{};
-   require(prismshade::windows::proxy_depth_read(record), "A complete record must be readable");
+   require(dazed::windows::proxy_depth_read(record), "A complete record must be readable");
    require(record.width == 1280 && record.height == 720,
       "The record must describe the depth surface");
    require(record.handle != 0, "The record must carry a shared handle");
    std::vector<float> payload;
-   require(prismshade::windows::proxy_depth_copy(payload),
+   require(dazed::windows::proxy_depth_copy(payload),
       "The frame bytes must copy out of the section");
    require(payload.size() == static_cast<std::size_t>(record.width) * record.height,
       "The payload must be one float per texel");
@@ -88,7 +88,7 @@ int main(int argc, char **argv)
       reinterpret_cast<void *>(GetProcAddress(proxy, "CreateDXGIFactory1")));
    using SampleNow = int(WINAPI *)();
    const auto sampleNow = reinterpret_cast<SampleNow>(
-      reinterpret_cast<void *>(GetProcAddress(proxy, "PrismShadeProxySampleNow")));
+      reinterpret_cast<void *>(GetProcAddress(proxy, "DazedProxySampleNow")));
    require(createFactory1 != nullptr, "The proxy must export CreateDXGIFactory1");
    require(sampleNow != nullptr, "The proxy must export the sample seam");
 

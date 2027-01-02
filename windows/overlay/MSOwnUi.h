@@ -1,11 +1,11 @@
 #pragma once
-// PrismShade's own in-client UI layer - no ImGui, no PrismShade menu call.
+// Dazed's own in-client UI layer - no ImGui, no Dazed menu call.
 //
 // First slice: the frame wash, the sidebar rail with its five tabs (Effects,
 // Statistics, Settings, About, DLSS 5) and the Effects page heading + two rows.
 // One vertex shader, one pixel shader, a dynamic vertex buffer of coloured quads,
 // and a built-in 3x5 font, so nothing is loaded from disk and nothing in the draw
-// path is named ImGui. Enabled by `ui=own` in Session.ini or PRISMSHADE_OWN_UI=1.
+// path is named ImGui. Enabled by `ui=own` in Session.ini or DAZED_OWN_UI=1.
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <cstdint>
@@ -13,7 +13,7 @@
 #include <cstring>
 #include <cmath>
 
-namespace prismshade::ownui {
+namespace dazed::ownui {
 
 struct Vertex { float x, y; std::uint32_t color; };
 
@@ -152,7 +152,7 @@ float4 main(P i) : SV_Target { return i.col; }
 
       // Sidebar rail.
       b.quad(pad, pad, railW, H - pad * 2, Batch::rgba(44, 22, 24));
-      b.text(pad + railW * 0.12f, pad + bandH * 0.4f, H * 0.004f, "PRISMSHADE", ink);
+      b.text(pad + railW * 0.12f, pad + bandH * 0.4f, H * 0.004f, "DAZED", ink);
       const char *tabs[] = {"EFFECTS", "STATISTICS", "SETTINGS", "ABOUT", "DLSS 5"};
       for (int i = 0; i < 5; ++i) {
          const float y = pad + bandH * (2.0f + i * 1.15f);
@@ -218,4 +218,4 @@ inline bool enabled_by_session(const wchar_t *modulePath)
    return read && strstr(text, "ui=own") != nullptr;
 }
 
-} // namespace prismshade::ownui
+} // namespace dazed::ownui

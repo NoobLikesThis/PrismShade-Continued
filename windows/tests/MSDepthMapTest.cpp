@@ -9,7 +9,7 @@
 // A target the mapper started is a target the mapper already has rights on, so
 // nothing here needs administrator and nothing here touches the client.
 //
-// usage: prismshade_map_bench <PrismShadeDepthStub.dll> [patch 0|1] [seconds]
+// usage: dazed_map_bench <DazedDepthStub.dll> [patch 0|1] [seconds]
 //   patch 0 (default): map only, the stub touches nothing of the target's.
 //   patch 1:           install the Present detour and publish depth.
 
@@ -26,10 +26,10 @@
 #include <string>
 #include <vector>
 
-namespace pw = prismshade::windows;
+namespace pw = dazed::windows;
 
-static const wchar_t *kTargetWindowClass = L"PrismShadeDepthTarget";
-static const wchar_t *kTargetExeName = L"prismshade_depth_target.exe";
+static const wchar_t *kTargetWindowClass = L"DazedDepthTarget";
+static const wchar_t *kTargetExeName = L"dazed_depth_target.exe";
 
 static std::filesystem::path module_directory()
 {
@@ -70,7 +70,7 @@ int main(int argc, char **argv)
 
    wchar_t targetOverride[MAX_PATH]{};
    std::filesystem::path target = module_directory() / kTargetExeName;
-   if (GetEnvironmentVariableW(L"PRISMSHADE_TARGET_EXE", targetOverride, MAX_PATH) > 0) {
+   if (GetEnvironmentVariableW(L"DAZED_TARGET_EXE", targetOverride, MAX_PATH) > 0) {
       target = targetOverride;
    }
    if (!std::filesystem::exists(target)) {
@@ -118,7 +118,7 @@ int main(int argc, char **argv)
    // same way an operator hands over an offset-dump address.
    {
       wchar_t sectionName[64]{};
-      swprintf_s(sectionName, L"Local\\PrismShadeBenchSwapchain-%lu",
+      swprintf_s(sectionName, L"Local\\DazedBenchSwapchain-%lu",
          static_cast<unsigned long>(child.dwProcessId));
       std::uint64_t swapchainObject = 0;
       HANDLE handoff = nullptr;
@@ -184,7 +184,7 @@ int main(int argc, char **argv)
                         wchar_t rvaText[32]{};
                         swprintf_s(rvaText, L"%llx",
                            static_cast<unsigned long long>(vtable - d3d11Base));
-                        SetEnvironmentVariableW(L"PRISMSHADE_DSV_VTABLE_RVA", rvaText);
+                        SetEnvironmentVariableW(L"DAZED_DSV_VTABLE_RVA", rvaText);
                         std::printf(
                            "BENCH dsv vtable-rva=%ls (vtable=0x%llx base=0x%llx)\n",
                            rvaText, static_cast<unsigned long long>(vtable),
@@ -200,17 +200,17 @@ int main(int argc, char **argv)
       std::printf("BENCH swapchain-object=0x%llx\n",
          static_cast<unsigned long long>(swapchainObject));
       wchar_t supplyText[8]{};
-      const bool supply = !(GetEnvironmentVariableW(L"PRISMSHADE_BENCH_SUPPLY", supplyText, 8) > 0
+      const bool supply = !(GetEnvironmentVariableW(L"DAZED_BENCH_SUPPLY", supplyText, 8) > 0
          && supplyText[0] == L'0');
       if (supply && swapchainObject != 0) {
          wchar_t objectText[32]{};
          swprintf_s(objectText, L"%llx", static_cast<unsigned long long>(swapchainObject));
-         SetEnvironmentVariableW(L"PRISMSHADE_SWAPCHAIN_OBJECT", objectText);
+         SetEnvironmentVariableW(L"DAZED_SWAPCHAIN_OBJECT", objectText);
       }
    }
 
-   if (patch != 0) SetEnvironmentVariableW(L"PRISMSHADE_PATCH_SWAPCHAIN", L"1");
-   else SetEnvironmentVariableW(L"PRISMSHADE_PATCH_SWAPCHAIN", L"0");
+   if (patch != 0) SetEnvironmentVariableW(L"DAZED_PATCH_SWAPCHAIN", L"1");
+   else SetEnvironmentVariableW(L"DAZED_PATCH_SWAPCHAIN", L"0");
 
    const bool mapped = pw::manual_map_pid(child.dwProcessId, std::filesystem::path(dllPath),
       true, 0, true);

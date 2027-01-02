@@ -9,9 +9,9 @@
     made depth look broken, so the file list here is the documented one
     (docs/re/2026-11-20-mv-shared-depth.md §12h.11 and §12h.12):
 
-        overlay.exe  injector.exe  prismshade-injector.exe  PrismShadeRuntime.dll
-        graphics_cache.dll  PrismShadeDepthStub.dll (same stub, legacy alias)
-        PrismShadeProducer.dll   PrismShade.addon   windows-kit.json
+        overlay.exe  injector.exe  dazed-injector.exe  DazedRuntime.dll
+        graphics_cache.dll  DazedDepthStub.dll (same stub, legacy alias)
+        DazedProducer.dll   Dazed.addon   windows-kit.json
 
     dxgi.dll is the kit's own proxy, copied from the build output.
     WebView2Loader.dll is copied from the launcher's cargo build output when the
@@ -57,15 +57,15 @@ if (Test-Path $kitJson) {
 $direct = @(
     $overlayName,
     "injector.exe",
-    "prismshade-injector.exe",
-    "prismshade-depth.exe",
-    "prismshade-depth-host.exe",
-    "prismshade-render.exe",
-    "PrismShadeRuntime.dll",
-    "PrismShadeLoaderControl.dll",
-    "PrismShadeLoaderReject.dll",
-    "PrismShade.addon",
-    "PrismShadeEngine.dll",
+    "dazed-injector.exe",
+    "dazed-depth.exe",
+    "dazed-depth-host.exe",
+    "dazed-render.exe",
+    "DazedRuntime.dll",
+    "DazedLoaderControl.dll",
+    "DazedLoaderReject.dll",
+    "Dazed.addon",
+    "DazedEngine.dll",
     "dxgi.dll",
     "windows-kit.json"
 )
@@ -76,13 +76,13 @@ $otherOverlay = if ($overlayName -eq "eurotrucks2.exe") { "overlay.exe" } else {
 
 # Built under another name.  The launcher's depth supervisor maps
 # graphics_cache.dll (depth.rs STUB), so that exact name must be staged too;
-# PrismShadeDepthStub.dll is kept as the legacy alias for older tooling.
+# DazedDepthStub.dll is kept as the legacy alias for older tooling.
 $renamed = @(
     @{ Source = "graphics_cache.dll"; Target = "graphics_cache.dll" },
-    @{ Source = "graphics_cache.dll"; Target = "PrismShadeDepthStub.dll" }
+    @{ Source = "graphics_cache.dll"; Target = "DazedDepthStub.dll" }
 )
 
-$fromRelease = @("PrismShadeProducer.dll")
+$fromRelease = @("DazedProducer.dll")
 
 # webview2-com-sys emits WebView2Loader.dll under the launcher's cargo target
 # directory.  The loose kit runs the launcher in place, so the loader must sit
@@ -138,7 +138,7 @@ if ($webview) {
 
 # The kit's MSVC images (the depth host included) link the VC runtime; carry
 # the app-local DLLs beside them so a tester machine without the VC++
-# redistributable can still start prismshade-injector.exe.
+# redistributable can still start dazed-injector.exe.
 $systemDir = if ($env:WINDIR) { $env:WINDIR } else { $env:SystemRoot }
 foreach ($name in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll")) {
     $source = Join-Path $systemDir "System32/$name"
@@ -150,7 +150,7 @@ foreach ($name in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "m
 # A destination without the depth host or the stub it maps looks staged and
 # still never arms depth.  Refuse the incomplete result instead of leaving it
 # for a tester to discover.
-$depthRequired = @("injector.exe", $overlayName, "prismshade-injector.exe", "graphics_cache.dll")
+$depthRequired = @("injector.exe", $overlayName, "dazed-injector.exe", "graphics_cache.dll")
 $missingRequired = @($depthRequired | Where-Object { -not (Test-Path (Join-Path $destination $_)) })
 if ($missingRequired.Count -gt 0) {
     throw "staging is missing required depth files: $($missingRequired -join ', ')"
@@ -159,7 +159,7 @@ if ($missingRequired.Count -gt 0) {
 Write-Host "staged $copied files into $destination"
 
 # Left behind by an older kit, or by the withdrawn Ansel host.
-foreach ($stale in @($otherOverlay, "AnselSDK64.dll", "PrismShadeDepthStub.old.dll")) {
+foreach ($stale in @($otherOverlay, "AnselSDK64.dll", "DazedDepthStub.old.dll")) {
     $path = Join-Path $destination $stale
     if (Test-Path $path) {
         Remove-Item $path -Force
@@ -170,7 +170,7 @@ foreach ($stale in @($otherOverlay, "AnselSDK64.dll", "PrismShadeDepthStub.old.d
 # The two files whose staleness silently disables depth: the stub publishes no
 # bridge when it is the old build, and the producer is not shipped by the
 # packaging step.
-foreach ($check in @($overlayName, "injector.exe", "prismshade-injector.exe", "prismshade-render.exe", "graphics_cache.dll", "PrismShadeDepthStub.dll", "PrismShadeProducer.dll", "WebView2Loader.dll", "PrismShade.addon")) {
+foreach ($check in @($overlayName, "injector.exe", "dazed-injector.exe", "dazed-render.exe", "graphics_cache.dll", "DazedDepthStub.dll", "DazedProducer.dll", "WebView2Loader.dll", "Dazed.addon")) {
     $file = Get-Item (Join-Path $destination $check) -ErrorAction SilentlyContinue
     if ($file) { "{0,-26} {1,8}  {2}" -f $file.Name, $file.Length, $file.LastWriteTime } else { "MISSING $check" }
 }

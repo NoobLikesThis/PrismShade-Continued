@@ -5,13 +5,13 @@ Status: accepted and implemented 2026-10-13; depth superseded 2026-11-08 (see be
 Date: 2026-10-13
 
 The overlay captured the maximized Roblox window at 1920x1080, cut its 1920x1057 client
-area out, drew the PrismShade menu over the game, and switching Effects off and on changed
+area out, drew the Dazed menu over the game, and switching Effects off and on changed
 the live image between the game's raw look and the color effect's. Ambient occlusion,
 reflections and depth of field changed nothing, as this decision said they could not.
 
 ## Context
 
-The Windows capture path loads `PrismShadeRuntime.dll` into the Roblox client with the
+The Windows capture path loads `DazedRuntime.dll` into the Roblox client with the
 standard loader, hooks Present and the draw calls there, and publishes the presented color
 through a keyed-mutex texture and raw depth through a pipe to `overlay.exe`
 ([ADR 0032](0032-windows-depth-test-uses-standard-loading-and-cpu-readback.md),
@@ -67,10 +67,10 @@ world-to-clip matrix, the world's primitive list with positions and sizes, and t
 target size, all read through a handle opened with narrow rights. A CPU rasteriser splats
 those world-space points into view-space metres at the game's own viewport size.
 
-The overlay opens `\\.\pipe\PrismShadeDepth-<game pid>` as a client and validates only the
+The overlay opens `\\.\pipe\DazedDepth-<game pid>` as a client and validates only the
 process id in the header, so the producer does not have to be inside the game. On the
 capture path the depth feed now starts too, and its frames are uploaded into the texture
-ReShade's depth readers sample. `PRISMSHADE_DEPTH=none` is no longer published, because
+ReShade's depth readers sample. `DAZED_DEPTH=none` is no longer published, because
 depth is present.
 
 Consequences of the update:

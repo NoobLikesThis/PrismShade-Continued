@@ -2,7 +2,7 @@
 
 #include <cmath>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 namespace {
 
 // Histogram of 16 buckets over [0, 1].  Counting buckets rather than comparing

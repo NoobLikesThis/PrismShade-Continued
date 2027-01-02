@@ -13,22 +13,22 @@ $ErrorActionPreference = 'Stop'
 $root = 'C:\Users\Kai\Windows-prism-shade'
 $temp = [System.IO.Path]::GetTempPath()
 
-foreach ($pattern in @('prismshade-producer-*.txt', 'prismshade-maparg-*.txt',
-                       'prismshade-flip-*.txt', 'prismshade-attach-*.txt')) {
+foreach ($pattern in @('dazed-producer-*.txt', 'dazed-maparg-*.txt',
+                       'dazed-flip-*.txt', 'dazed-attach-*.txt')) {
    Remove-Item (Join-Path $temp $pattern) -Force -ErrorAction SilentlyContinue
 }
 # One client at a time: a surviving instance from the previous run makes the
 # next launch exit during load, and the host then attaches to a dead pid.
 Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 2
-Set-Content -Path (Join-Path $temp 'prismshade-present-feed.flag') -Value '1' -NoNewline
-$noCapFlag = Join-Path $temp 'prismshade-present-nocap.flag'
+Set-Content -Path (Join-Path $temp 'dazed-present-feed.flag') -Value '1' -NoNewline
+$noCapFlag = Join-Path $temp 'dazed-present-nocap.flag'
 if ($NoCopy) { Set-Content -Path $noCapFlag -Value '1' -NoNewline }
 else { Remove-Item $noCapFlag -Force -ErrorAction SilentlyContinue }
-$bareFlag = Join-Path $temp 'prismshade-present-bare.flag'
+$bareFlag = Join-Path $temp 'dazed-present-bare.flag'
 if ($Bare) { Set-Content -Path $bareFlag -Value '1' -NoNewline }
 else { Remove-Item $bareFlag -Force -ErrorAction SilentlyContinue }
-$noOmFlag = Join-Path $temp 'prismshade-no-om-relay.flag'
+$noOmFlag = Join-Path $temp 'dazed-no-om-relay.flag'
 if ($NoOm) { Set-Content -Path $noOmFlag -Value '1' -NoNewline }
 else { Remove-Item $noOmFlag -Force -ErrorAction SilentlyContinue }
 
@@ -49,12 +49,12 @@ if (-not $proc.HasExited) {
 }
 
 if ($NoProducer) {
-   $env:PRISMSHADE_LOAD_PROXY = $null
+   $env:DAZED_LOAD_PROXY = $null
 } else {
-   $env:PRISMSHADE_LOAD_PROXY = Join-Path $root 'windows\build-msvc\artifacts\PrismShadeProducer.dll'
+   $env:DAZED_LOAD_PROXY = Join-Path $root 'windows\build-msvc\artifacts\DazedProducer.dll'
 }
-$env:PRISMSHADE_FEED_ONLY = '1'
-$hostProc = Start-Process -FilePath (Join-Path $root 'windows\build-msvc\artifacts\prismshade-injector.exe') `
+$env:DAZED_FEED_ONLY = '1'
+$hostProc = Start-Process -FilePath (Join-Path $root 'windows\build-msvc\artifacts\dazed-injector.exe') `
    -ArgumentList @('external', "$($proc.Id)", '0') -RedirectStandardOutput $log `
    -RedirectStandardError "$log.err" -PassThru -WindowStyle Hidden
 Write-Output "host pid=$($hostProc.Id) client=$($proc.Id)"
@@ -81,8 +81,8 @@ foreach ($entry in $crashes) { Write-Output ("WER " + ($entry.Message -split "`n
 if (-not $hostProc.HasExited) { $hostProc.Kill(); Write-Output 'host killed' }
 else { Write-Output "host exited code=$($hostProc.ExitCode)" }
 
-Get-Content (Join-Path $temp "prismshade-producer-$($proc.Id).txt") -ErrorAction SilentlyContinue |
+Get-Content (Join-Path $temp "dazed-producer-$($proc.Id).txt") -ErrorAction SilentlyContinue |
    Select-Object -Last 15 | ForEach-Object { "TRACE $_" }
-Get-Content (Join-Path $temp "prismshade-maparg-$($proc.Id).txt") -ErrorAction SilentlyContinue |
+Get-Content (Join-Path $temp "dazed-maparg-$($proc.Id).txt") -ErrorAction SilentlyContinue |
    ForEach-Object { "MAPARG $_" }
 Get-Content $log -ErrorAction SilentlyContinue | Select-Object -First 25 | ForEach-Object { "HOST $_" }

@@ -58,7 +58,7 @@ then for Windows 11's Fluent look, with the bubbly one kept as a choice.
 - The add-on no longer needs `shell_header`, the rail, the status chip or the glass pass.
   The headless preview under `out/menu-preview/` composes the four pages from the shell with
   sample data and rasterizes them, which is how the look was checked here.
-- The `compact_rows` and `style` keys join `PrismShade.ini`; older files keep the defaults,
+- The `compact_rows` and `style` keys join `Dazed.ini`; older files keep the defaults,
   so an existing menu comes up in Fluent. The default roundness returns to 100 percent,
   which is Fluent's 8 px and 4 px; saved files keep their value.
 
@@ -66,7 +66,7 @@ then for Windows 11's Fluent look, with the bubbly one kept as a choice.
 
 The portable tests cover the `compact_rows` and `style` round trips and the All view's
 order. A headless ImGui control clicks the tabs and the close control over the drag strip
-and the switch, chevron and name of a row. `PrismShadeAddon` cross-builds for Windows under strict warnings.
+and the switch, chevron and name of a row. `DazedAddon` cross-builds for Windows under strict warnings.
 Rasterized renders of every page in both styles at the default width, at 360 px, in compact
 mode, at roundness 0 and 200 percent and in ImGui's 13 px bitmap font were inspected.
 Windows devs still need to check the controls in `windows/TESTING.md`.

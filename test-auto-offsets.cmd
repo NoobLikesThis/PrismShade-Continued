@@ -1,6 +1,6 @@
 @echo off
 setlocal enabledelayedexpansion
-title PrismShade - auto-offsets test
+title Dazed - auto-offsets test
 cd /d "%~dp0out\launcher\target\release"
 
 rem The host is manifest-requireAdministrator.  Started from a normal prompt it
@@ -14,7 +14,7 @@ exit /b
 
 if not exist "%~dp0logs" mkdir "%~dp0logs"
 set "LOG=%~dp0logs\auto-offsets-%RANDOM%.log"
-set "CACHE=%LOCALAPPDATA%\PrismShade\offsets"
+set "CACHE=%LOCALAPPDATA%\Dazed\offsets"
 
 set "PID="
 for /f "tokens=2 delims=," %%P in ('tasklist /fi "IMAGENAME eq RobloxPlayerBeta.exe" /fo csv /nh 2^>nul') do set "PID=%%~P"
@@ -33,12 +33,12 @@ echo   client pid = %PID%
 echo.
 echo   [1/3] cache cleared - the host should harvest its own offsets
 if exist "%CACHE%" rmdir /s /q "%CACHE%"
-"prismshade-injector.exe" external %PID% 3 > "%LOG%" 2>&1
+"dazed-injector.exe" external %PID% 3 > "%LOG%" 2>&1
 findstr /c:"EXTERNAL offsets" "%LOG%"
 
 echo.
 echo   [2/3] cache populated - the host should read it instead of dumping
-"prismshade-injector.exe" external %PID% 3 >> "%LOG%" 2>&1
+"dazed-injector.exe" external %PID% 3 >> "%LOG%" 2>&1
 findstr /c:"EXTERNAL offsets" "%LOG%"
 
 echo.

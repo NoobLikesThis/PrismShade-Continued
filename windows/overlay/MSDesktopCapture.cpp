@@ -7,7 +7,7 @@
 
 #include <algorithm>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 namespace {
 

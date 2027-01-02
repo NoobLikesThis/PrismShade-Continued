@@ -61,7 +61,7 @@ pub fn start_watcher(kit_dir: &Path, close_roblox: bool) -> Result<(), String> {
    command.current_dir(kit_dir);
    // The controller decides whether ending it ends the game: 1 kills the adopted
    // client with the job, 0 leaves it running.
-   command.env("PRISMSHADE_CLOSE_ROBLOX", if close_roblox { "1" } else { "0" });
+   command.env("DAZED_CLOSE_ROBLOX", if close_roblox { "1" } else { "0" });
 
    #[cfg(windows)]
    {
@@ -99,7 +99,7 @@ fn has_files(dir: &Path, names: &[&str]) -> bool {
 // per-user folder from an older build cannot shadow the DLLs the kit shipped
 // with. Fall back to the per-user folder only when the kit has no complete set.
 fn choose_framegen_dir(kit_dir: &Path, persistent: Option<&Path>, backend: &str) -> Option<PathBuf> {
-   let kit = kit_dir.join("prismshade-framegen");
+   let kit = kit_dir.join("dazed-framegen");
    let candidates = [Some(kit), persistent.map(Path::to_path_buf)];
    let complete = |dir: &Path| match backend {
       "dlss" => has_files(dir, &DLSS_RUNTIME_FILES),
@@ -128,26 +128,26 @@ pub fn open_overlay(
    if output_height > 0 {
       // The overlay grows its window to this height and scales the captured frame
       // into it; zero removes the variable so a previous session cannot leak in.
-      command.env("PRISMSHADE_OUTPUT", output_height.to_string());
+      command.env("DAZED_OUTPUT", output_height.to_string());
    } else {
-      command.env_remove("PRISMSHADE_OUTPUT");
+      command.env_remove("DAZED_OUTPUT");
    }
-   command.env("PRISMSHADE_FRAMEGEN", if frame_generation { "1" } else { "0" });
+   command.env("DAZED_FRAMEGEN", if frame_generation { "1" } else { "0" });
    // Always set explicitly so the launcher choice overrides any inherited env var.
    command.env(
-      "PRISMSHADE_FRAMEGEN_MODE",
+      "DAZED_FRAMEGEN_MODE",
       if frame_generation { frame_generation_backend } else { "off" },
    );
-   if std::env::var_os("PRISMSHADE_FRAMEGEN_DIR").is_none() {
+   if std::env::var_os("DAZED_FRAMEGEN_DIR").is_none() {
       let persistent_fg = std::env::var_os("LOCALAPPDATA")
-         .map(|base| Path::new(&base).join("PrismShade").join("prismshade-framegen"));
+         .map(|base| Path::new(&base).join("Dazed").join("dazed-framegen"));
       if let Some(dir) = choose_framegen_dir(kit_dir, persistent_fg.as_deref(),
          if frame_generation { frame_generation_backend } else { "off" }) {
-         command.env("PRISMSHADE_FRAMEGEN_DIR", dir);
+         command.env("DAZED_FRAMEGEN_DIR", dir);
       }
    }
    // The overlay sets the encoder's timeline from this and writes it into the take.
-   command.env("PRISMSHADE_RECORD_FPS", capture_fps.to_string());
+   command.env("DAZED_RECORD_FPS", capture_fps.to_string());
 
    command
       .spawn()
@@ -166,7 +166,7 @@ pub fn stop_session() -> Result<u32, String> {
 
    let mut posted = 0;
 
-   for class in ["PrismShadeShaderOverlay", "PrismShadeController"] {
+   for class in ["DazedShaderOverlay", "DazedController"] {
       let class = wide(class);
       let mut previous = std::ptr::null_mut();
 
@@ -323,7 +323,7 @@ mod tests {
    use super::*;
 
    fn fg_scratch(name: &str) -> PathBuf {
-      let folder = std::env::temp_dir().join(format!("prismshade-control-{name}-{}", std::process::id()));
+      let folder = std::env::temp_dir().join(format!("dazed-control-{name}-{}", std::process::id()));
       let _ = std::fs::remove_dir_all(&folder);
       std::fs::create_dir_all(&folder).unwrap();
       folder
@@ -340,10 +340,10 @@ mod tests {
    fn bundled_complete_runtime_beats_a_partial_persistent_folder() {
       let kit = fg_scratch("kit");
       let persistent = fg_scratch("persistent");
-      write_dlls(&kit.join("prismshade-framegen"), &DLSS_RUNTIME_FILES);
+      write_dlls(&kit.join("dazed-framegen"), &DLSS_RUNTIME_FILES);
       write_dlls(&persistent, &["sl.interposer.dll"]);
       let chosen = choose_framegen_dir(&kit, Some(&persistent), "dlss").unwrap();
-      assert_eq!(chosen, kit.join("prismshade-framegen"));
+      assert_eq!(chosen, kit.join("dazed-framegen"));
       let _ = std::fs::remove_dir_all(&kit);
       let _ = std::fs::remove_dir_all(&persistent);
    }
@@ -363,18 +363,18 @@ mod tests {
    fn backend_selection_picks_the_directory_with_a_complete_runtime() {
       let kit = fg_scratch("kit-fsr");
       let persistent = fg_scratch("persistent-dlss");
-      write_dlls(&kit.join("prismshade-framegen"), &FSR_RUNTIME_FILES);
+      write_dlls(&kit.join("dazed-framegen"), &FSR_RUNTIME_FILES);
       write_dlls(&persistent, &DLSS_RUNTIME_FILES);
       assert_eq!(choose_framegen_dir(&kit, Some(&persistent), "dlss"), Some(persistent.clone()));
       assert_eq!(choose_framegen_dir(&kit, Some(&persistent), "fsr"),
-         Some(kit.join("prismshade-framegen")));
+         Some(kit.join("dazed-framegen")));
       let _ = std::fs::remove_dir_all(&kit);
       let _ = std::fs::remove_dir_all(&persistent);
    }
 
    #[test]
    fn revealing_a_missing_path_reports_the_path_without_spawning() {
-      let missing = std::env::temp_dir().join(format!("prismshade-missing-reveal-{}", std::process::id()));
+      let missing = std::env::temp_dir().join(format!("dazed-missing-reveal-{}", std::process::id()));
       let _ = std::fs::remove_dir_all(&missing);
       let error = reveal(&missing).unwrap_err();
       assert!(error.contains(&missing.display().to_string()), "{error}");
@@ -408,8 +408,8 @@ mod tests {
    #[test]
    fn select_argument_quotes_paths_with_spaces() {
       assert_eq!(
-         explorer_select_argument(Path::new(r"C:\Users\Kai\Videos\PrismShade Captures\take-1\color.mp4")),
-         r#"/select,"C:\Users\Kai\Videos\PrismShade Captures\take-1\color.mp4""#
+         explorer_select_argument(Path::new(r"C:\Users\Kai\Videos\Dazed Captures\take-1\color.mp4")),
+         r#"/select,"C:\Users\Kai\Videos\Dazed Captures\take-1\color.mp4""#
       );
    }
 

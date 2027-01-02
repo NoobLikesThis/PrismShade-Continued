@@ -4,8 +4,8 @@
 #include <cstdint>
 #include <filesystem>
 
-// Manual‑map injector for PrismShade Windows.
-// Provides the manual sub‑command for prismshade‑injector.exe and the
+// Manual‑map injector for Dazed Windows.
+// Provides the manual sub‑command for dazed‑injector.exe and the
 // runtime exports that the manual‑map runtime DLL must provide.
 //
 // The API is intentionally small: a `manual_map` helper that the injector can
@@ -15,7 +15,7 @@
 // no user-mode hook on OpenProcess / NtWriteVirtualMemory / NtProtectVirtualMemory
 // sees the operation.
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // Payload written into the target process and passed as the `arg` pointer to
 // the manual-map entry functions.  Both the injector and the DLL must agree on
@@ -57,7 +57,7 @@ struct ManualMapArg {
    DWORD   factoryCount;
 };
 
-// Exported from PrismShadeRuntime.dll
+// Exported from DazedRuntime.dll
 extern "C" __declspec(dllexport) DWORD WINAPI DxCacheBegin(void *);
 extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *);
 
@@ -113,7 +113,7 @@ bool manual_map_load_library(DWORD pid, const std::filesystem::path &dllPath,
 // Brings the depth stub up after any delivery that leaves a real module in the
 // client: commits the argument page and the bridge page, starts the stub's own
 // entry, and writes the bridge address where the host can read it.  Only runs when
-// PRISMSHADE_BRINGUP=1.
+// DAZED_BRINGUP=1.
 bool manual_map_bringup_stub(DWORD pid);
 
 // Maps an image section created in THIS process into the client with
@@ -147,4 +147,4 @@ std::uint32_t manual_map_detection_exit_code();
 const wchar_t *manual_map_detection_message();
 void manual_map_clear_detection();
 
-} // namespace prismshade::windows
+} // namespace dazed::windows

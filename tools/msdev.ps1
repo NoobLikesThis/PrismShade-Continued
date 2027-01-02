@@ -44,7 +44,7 @@ Start-Transcript -Path (Join-Path $output "verification.txt") -Force | Out-Null
 try {
    $configure = @(
       "-S", (Join-Path $projectRoot "windows"), "-B", $output,
-      "-DBUILD_TESTING=ON", "-DPRISMSHADE_WINDOWS_OVERLAY_NAME=$overlayName"
+      "-DBUILD_TESTING=ON", "-DDAZED_WINDOWS_OVERLAY_NAME=$overlayName"
    )
    # An existing cache already chose its generator; a fresh folder takes the newest
    # Visual Studio CMake knows about, and falls back to CMake's own default.
@@ -77,10 +77,10 @@ try {
       }
       if ($Action -eq "launcher") {
          $kitFiles = @(
-            "injector.exe", "PrismShadeRuntime.dll",
-            "prismshade-render.exe", "prismshade-injector.exe", "prismshade-depth.exe", "prismshade-depth-host.exe",
-            "PrismShadeLoaderControl.dll", "PrismShadeLoaderReject.dll", "PrismShade.addon",
-            "PrismShadeEngine.dll", "PrismShadeDepthStub.dll", "graphics_cache.dll", "PrismShadeProducer.dll",
+            "injector.exe", "DazedRuntime.dll",
+            "dazed-render.exe", "dazed-injector.exe", "dazed-depth.exe", "dazed-depth-host.exe",
+            "DazedLoaderControl.dll", "DazedLoaderReject.dll", "Dazed.addon",
+            "DazedEngine.dll", "DazedDepthStub.dll", "graphics_cache.dll", "DazedProducer.dll",
             "dxgi.dll"
          )
          # The overlay's file name is a build option; the artifacts folder says
@@ -103,13 +103,13 @@ try {
             Copy-Item $src (Join-Path $launcherKit $name) -Force
          }
          # The depth supervisor maps graphics_cache.dll (depth.rs STUB), which is
-         # built under that name in artifacts.  PrismShadeDepthStub.dll is kept
+         # built under that name in artifacts.  DazedDepthStub.dll is kept
          # as the legacy alias.  Shipping only the alias left the mapped name
          # stale or absent in the kit.
          $stub = Join-Path $output "artifacts/graphics_cache.dll"
          if (-not (Test-Path $stub)) { throw "graphics_cache.dll was not built; the kit has no depth stub" }
          Copy-Item $stub (Join-Path $launcherKit "graphics_cache.dll") -Force
-         Copy-Item $stub (Join-Path $launcherKit "PrismShadeDepthStub.dll") -Force
+         Copy-Item $stub (Join-Path $launcherKit "DazedDepthStub.dll") -Force
          $launcherDir = Join-Path $projectRoot "launcher"
          Invoke-Checked -Executable "npm" -Arguments @("install", "--prefix", $launcherDir)
          Invoke-Checked -Executable "npm" -Arguments @("run", "--prefix", $launcherDir, "build")

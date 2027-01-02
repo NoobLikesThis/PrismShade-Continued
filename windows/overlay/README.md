@@ -1,14 +1,14 @@
-# Windows PrismShade overlay host
+# Windows Dazed overlay host
 
 > **Current version (2026-12-20, `new-engine` @ `060cb4e`).** On the supported path the
 > launcher starts the overlay; the mapped client stub (`graphics_cache.dll`) publishes
 > client colour and paired depth through the bridge page, and the overlay imports that
-> pair, hosts the own D3D11 engine (`PrismShadeEngine.dll` / kit `dxgi.dll`) and calls
-> `PrismShade.addon`'s menu host. No installed PrismShade or ReShade runtime is used.
-> The window-capture material and the "PrismShade's installed runtime processes this
+> pair, hosts the own D3D11 engine (`DazedEngine.dll` / kit `dxgi.dll`) and calls
+> `Dazed.addon`'s menu host. No installed Dazed or ReShade runtime is used.
+> The window-capture material and the "Dazed's installed runtime processes this
 > swapchain" descriptions below are the earlier path; window capture is now only a
 > fallback colour source. The own-engine manual post-FX frame-generation path
-> (`PrismShadeDrawFrameTo` into two processed targets) replaces the old add-on
+> (`DazedDrawFrameTo` into two processed targets) replaces the old add-on
 > `render_effects` flow. See
 > [docs/ARCHITECTURE-2026-12-19-new-engine.md](../../docs/ARCHITECTURE-2026-12-19-new-engine.md).
 
@@ -16,12 +16,12 @@
 and remains the rendering process. Open `injector.exe`, open Roblox, then open the overlay
 from the same kit. Duplicate opening activates the existing renderer; closing it permits
 reopening while capture remains ready. `--pid <PID>` and `--check <PID>` retain diagnostic
-attachment/checker modes. The tray's Configure PrismShade action opens `overlay.exe --setup`
-for the explicit preview; the preview uses the own engine/menu, so no installed PrismShade
+attachment/checker modes. The tray's Configure Dazed action opens `overlay.exe --setup`
+for the explicit preview; the preview uses the own engine/menu, so no installed Dazed
 is needed.
 
 The experimental NVIDIA build uses `eurotrucks2.exe` for this same target and manual
-workflow. It does not require PrismShade installation. Filename recognition and actual NVIDIA
+workflow. It does not require Dazed installation. Filename recognition and actual NVIDIA
 filter/color/depth output are separate Windows tester controls; no alternate renderer or
 NVIDIA runtime code is introduced.
 
@@ -55,23 +55,23 @@ because the overlay is a separate top-level window; full-screen/display capture 
 overlay-window capture (if listed) show the shaders. The desktop path has no frame event and
 woke the loop on a 2 ms timer historically; current `kPollMilliseconds` is 8 (~125
 wakeups/s). Its latency against window capture is unmeasured.
-`PRISMSHADE_CAPTURE=window` or `desktop` forces one source. `MSCapturePolicy.h` holds the
+`DAZED_CAPTURE=window` or `desktop` forces one source. `MSCapturePolicy.h` holds the
 mode parsing, attempt order and crop rule as pure functions with native tests.
 
 `MSOverlayFeed` reads the bridge page (`MSBridgeLayout.h`) for client colour and paired
-depth (`%TEMP%\prismshade-bridge-<pid>.txt` names the page; optional queue depth 4), and
+depth (`%TEMP%\dazed-bridge-<pid>.txt` names the page; optional queue depth 4), and
 retains the older pipe/depth workers and capture fallback. `MSOverlayRender` opens the
 paired colour slot and its `kColourDepthHandle` depth slot on the advertised adapter,
 holds the colour keyed mutex only for the raw/final pass, samples both colour and paired
 depth, and writes the resampled depth into `outputDepth_` for the engine. The own engine
-module and `PrismShade.addon` process/draw the HWND-backed swapchain. A windowless
+module and `Dazed.addon` process/draw the HWND-backed swapchain. A windowless
 composition swapchain is not used because the menu registers input against the overlay's
 native HWND. The official implementation references are in
 [REFERENCES.md](../../docs/REFERENCES.md).
 
 The game mode uses layered, transparent, no-activate styles to pass mouse input through.
 The window is opaque, with no frame extended into its client area: each draw covers the whole
-game frame, and PrismShade's effects do not keep the alpha channel at one (a pass that returns
+game frame, and Dazed's effects do not keep the alpha channel at one (a pass that returns
 three components leaves it undefined, as FakeHDR's does). With DWM honoring per-pixel alpha,
 as it did while the window extended its frame, the live game showed through under the
 shaded frame, a frame ahead of it, as a ghost of everything that moved.
@@ -82,7 +82,7 @@ Both current color and depth are required before showing the overlay on the hook
 capture needs current color only. The input switch, registered as hotkey `OverlayInputHotkey`
 only while the window is shown (Ctrl+Home until the add-on posts `OverlayMessage` with
 its overlay key, or with no chord for its on-screen button), temporarily
-permits editing input, and toggles back to game input. Home opens PrismShade while editing.
+permits editing input, and toggles back to game input. Home opens Dazed while editing.
 Hiding restores click-through, so a hidden window never takes input it cannot show, but the
 person's choice outlives it: a menu left open comes back when the overlay does, without
 taking focus. The editing shortcut is ignored while the game is inactive.
@@ -118,7 +118,7 @@ Color is the already-composited backbuffer, including game UI. Before-UI effect 
 not claimed. On the client-colour path, depth is paired with the colour frame; client
 colour never falls back to live shared depth, and a zero paired-depth handle clears the
 binding. The fallback capture/shared-depth path is historical for the old candidate flow;
-when no depth is available the draw keeps a cleared far plane. PrismShade depth selection,
+when no depth is available the draw keeps a cleared far plane. Dazed depth selection,
 presentation, input, scene ownership and Windows execution still require
 [the tester controls](../TESTING.md).
 
@@ -129,7 +129,7 @@ presentation, input, scene ownership and Windows execution still require
   draws or calls `Present(0,0)` on skipped passes; `drawRegardless` includes editing and
   `menuOpen`. `presented_` is set only after a successful `Present`. A target-window
   poll runs about every 200 ms and the hotkey poll about 60 Hz.
-- **Cached Win32 state.** `PRISMSHADE_UI_SCALE` is read only when changed. Alignment is
+- **Cached Win32 state.** `DAZED_UI_SCALE` is read only when changed. Alignment is
   recomputed only when needed and invalidated by `WM_*` display/DPI/move/size/DWM
   messages. `GetClientRect`/DPI logging runs only inside the 1 Hz block. The
   unconditional full-frame render-target clear is removed.
@@ -150,43 +150,43 @@ presentation, input, scene ownership and Windows execution still require
   client size and turns on the existing 5-tap sharpening pass when requested
   `outputHeight` is non-zero (`p1080` or `p1440` both enable the 5-tap sharpen at the
   window's native resolution; off/0 disables it). This
-  removes the 1.78× PrismShade effect pixel cost, oversize overlay composition, 2560×1440 →
+  removes the 1.78× Dazed effect pixel cost, oversize overlay composition, 2560×1440 →
   1080p Present stretch and menu UI rescale. `set_source_size` is recomputed at the end of
   `resize`, clearing stale scale flags. Colour and depth remain resampled together at the
-  same UVs into `outputDepth_` (same size as colour / PrismShade `DEPTH`), and
+  same UVs into `outputDepth_` (same size as colour / Dazed `DEPTH`), and
   `read_frame` records depth with colour's dimensions under output height.
-  `PRISMSHADE_UI_SCALE` is derived from the renderer's actual `present_size` and normally
+  `DAZED_UI_SCALE` is derived from the renderer's actual `present_size` and normally
   cleared (the add-on falls back to 1.0). Upscale (5-tap unsharp) and downscale (4-tap box)
   branches are mutually exclusive. Frame generation remains an independent feature:
   each newly imported client frame gets an interpolated Present before its real one
   (2× client rate: 240 fps on a 120 fps client, with higher-refresh displays taking the
   full stream). An idle draw of a frame already presented is not duplicated
   (`frame-gen-now=0` only for a draw that did not interpolate). On the current own-engine
-  path, when frame generation is on and `PrismShadeEngine.dll` exports
-  `PrismShadeDrawFrameTo`, the overlay draws the raw client scene plus paired depth into
-  a post-FX texture, releases the client colour key, and calls `PrismShadeDrawFrameTo`
+  path, when frame generation is on and `DazedEngine.dll` exports
+  `DazedDrawFrameTo`, the overlay draws the raw client scene plus paired depth into
+  a post-FX texture, releases the client colour key, and calls `DazedDrawFrameTo`
   so the engine chain runs once in place there; the frame-generation cross-fade and
   final output pass then read the two processed frames with depth disabled, and duplicate
   menu/idle draws reuse the last processed frame. With frame generation off, or when
-  `PrismShadeDrawFrameTo` is unavailable, `PrismShadeDrawFrame` runs the chain once on the
+  `DazedDrawFrameTo` is unavailable, `DazedDrawFrame` runs the chain once on the
   swapchain back buffer (and draws the menu); with a frame entry attached but the manual
   post-FX targets unavailable, interpolation is skipped to keep colour/depth paired.
-  The legacy `FX runs=/delta=` log field and its optional `PrismShadeAddonEffectsRuns`
+  The legacy `FX runs=/delta=` log field and its optional `DazedAddonEffectsRuns`
   lookup were removed in the optimisation pass (the current add-on exports only
-  `PrismShadeMenu*`). The 2026-12-14
+  `DazedMenu*`). The 2026-12-14
   pass's live measurements below were for the previous ReShade-hosted path; the
-  2026-12-19 manual path has an offscreen control (`prismshade_overlay_manual`) and no
+  2026-12-19 manual path has an offscreen control (`dazed_overlay_manual`) and no
   recorded live measurement here.
 - **Diagnostics and logging.** `BRIDGE` GPU-handle and `DEPTH` status/source logs are
   rate-limited to at most 1 Hz in steady state; state changes log immediately and every
   field/transition is kept. The live capture check showed
   `SYNC depth=colour=120/s seen=120/s lag-binds=0 src=present`, `present=119-120fps`,
   draw 0.4-0.5 ms, GPU overlay ~28-30% versus ~41% before, and overlay log a few KB/min.
-  `PrismShade.plog` stayed ~10 KB in a 20 s session; logs are append-only sealed and
-  rotate at 64 MiB (see the hardening summary). `PRISMSHADE_DEPTH_DIAG` is not effective
+  `Dazed.plog` stayed ~10 KB in a 20 s session; logs are append-only sealed and
+  rotate at 64 MiB (see the hardening summary). `DAZED_DEPTH_DIAG` is not effective
   on the patchom route.
-- **Screenshots.** The host ensures `PrismShadeEngine.ini` carries `[SCREENSHOT] SavePath=%USERPROFILE%\Pictures\PrismShade`
-  (the previously ignored `ScreenshotPath` key is fixed); PrismShade's default screenshot key
+- **Screenshots.** The host ensures `DazedEngine.ini` carries `[SCREENSHOT] SavePath=%USERPROFILE%\Pictures\Dazed`
+  (the previously ignored `ScreenshotPath` key is fixed); Dazed's default screenshot key
   is PrintScreen. With the overlay capturable outside our own capture, external screenshots
   and display capture include the shader output and menu.
 
@@ -218,7 +218,7 @@ in the top-left corner of a full-size target.
   `MSMenuHost` caches up to 4 backbuffer RTVs (eliminating 120–240 `CreateRenderTargetView`
   calls/sec across the 3 rotating `ui11` slots) and exits early when `TotalVtxCount == 0`.
   `OverlayRender::draw_menu_to_ui()` tracks per-slot cleanliness (`uiSlotClean_[3]`) and
-  queries `PrismShadeHasMenuContent()` so closed-menu frames skip both `ClearRenderTargetView`
+  queries `DazedHasMenuContent()` so closed-menu frames skip both `ClearRenderTargetView`
   and D3D12 `ui.Load` (-16.6 MB/frame).
 - **Coalesced Bridge Feed (`MSOverlayFeed`):** `receive_bridge()` reads `kGpuHandle` through
   `kUnderUiScene` in a single 2,328-byte `ReadProcessMemory` snapshot (1 syscall idle, 2
@@ -250,5 +250,5 @@ in the top-left corner of a full-size target.
   - See [docs/ENGINE_OPTIMISATION_AUDIT.md](../../docs/ENGINE_OPTIMISATION_AUDIT.md) and
     [docs/PERFORMANCE_AUDIT.md](../../docs/PERFORMANCE_AUDIT.md).
 
-`prismshade-depth.exe` remains the independent GDI raw-depth viewer. It cannot host PrismShade
+`dazed-depth.exe` remains the independent GDI raw-depth viewer. It cannot host Dazed
 and is not launched by the manual workflow.

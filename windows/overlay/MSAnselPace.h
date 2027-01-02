@@ -1,6 +1,6 @@
 #pragma once
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // Ansel's page runs its own loop inside NvCamera64.dll and caps at 60 Hz with
 // Sleep. The module also serves the in-game NVIDIA overlay, so its timing is
@@ -10,4 +10,4 @@ namespace prismshade::windows {
 // the call that patches or restores the module.
 bool pace_ansel(unsigned int refreshHz, void *selfWindow);
 
-} // namespace prismshade::windows
+} // namespace dazed::windows

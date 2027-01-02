@@ -59,7 +59,7 @@ void chacha20_block_matches_rfc8439()
    }
 
    std::uint8_t block[64]{};
-   prismshade::windows::protect::detail::chacha20_block(state, block);
+   dazed::windows::protect::detail::chacha20_block(state, block);
    require(std::memcmp(block, expected, sizeof(expected)) == 0, "ChaCha20 block matches RFC 8439");
 }
 
@@ -74,9 +74,9 @@ void xor_round_trips()
    std::uint8_t ciphertext[sizeof(plaintext)]{};
    std::uint8_t recovered[sizeof(plaintext)]{};
 
-   prismshade::windows::protect::detail::chacha20_xor(key, nonce, 0, plaintext, ciphertext, sizeof(plaintext));
+   dazed::windows::protect::detail::chacha20_xor(key, nonce, 0, plaintext, ciphertext, sizeof(plaintext));
    require(std::memcmp(ciphertext, plaintext, sizeof(plaintext)) != 0, "ciphertext differs from plaintext");
-   prismshade::windows::protect::detail::chacha20_xor(key, nonce, 0, ciphertext, recovered, sizeof(ciphertext));
+   dazed::windows::protect::detail::chacha20_xor(key, nonce, 0, ciphertext, recovered, sizeof(ciphertext));
    require(std::memcmp(recovered, plaintext, sizeof(plaintext)) == 0, "ChaCha20 round trip");
 }
 
@@ -86,16 +86,16 @@ void macro_paths()
    // Generated data covers production sources; this test is excluded from the
    // scan on purpose. A missing entry decodes to empty, which is why the
    // `check` command is part of CI.
-   require(prismshade::windows::protect::build_tag()[0] != '\0', "build tag is embedded");
+   require(dazed::windows::protect::build_tag()[0] != '\0', "build tag is embedded");
 #else
    const char *text = MS_STR(0x1001, "license expired");
-   const wchar_t *wide = MS_WSTR(0x1002, L"PrismShadeDepth");
+   const wchar_t *wide = MS_WSTR(0x1002, L"DazedDepth");
    const unsigned long long value = MS_IMM(0x2001, 0x2a7b4c);
 
    require(std::strcmp(text, "license expired") == 0, "MS_STR falls back to the literal");
-   require(std::wcscmp(wide, L"PrismShadeDepth") == 0, "MS_WSTR falls back to the literal");
+   require(std::wcscmp(wide, L"DazedDepth") == 0, "MS_WSTR falls back to the literal");
    require(value == 0x2a7b4cull, "MS_IMM falls back to the value");
-   require(prismshade::windows::protect::build_tag()[0] == '\0', "no build tag without protection");
+   require(dazed::windows::protect::build_tag()[0] == '\0', "no build tag without protection");
 #endif
 }
 
@@ -103,7 +103,7 @@ void secure_zero_clears()
 {
    char buffer[16];
    std::memset(buffer, 0x5a, sizeof(buffer));
-   prismshade::windows::protect::detail::secure_zero(buffer, sizeof(buffer));
+   dazed::windows::protect::detail::secure_zero(buffer, sizeof(buffer));
    for (char value : buffer) {
       require(value == 0, "secure_zero");
    }

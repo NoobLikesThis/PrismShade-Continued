@@ -192,21 +192,21 @@ struct AnchorPatch {
 
 // Shared in-memory Hardware DXR declarations injected into community shaders
 // before preprocessing (files on disk are never modified).
-#define PRISM_DECL_RAYTRACE                                                                                       \
-   "uniform float PRISM_RAYTRACED < source = \"raytrace\"; >;\n"                                                  \
-   "texture2D PRISM_RayTex : RAYTRACE;\n"                                                                         \
-   "sampler2D sPRISM_RayTex { Texture = PRISM_RayTex; MinFilter = LINEAR; MagFilter = LINEAR; "                   \
+#define DAZED_DECL_RAYTRACE                                                                                       \
+   "uniform float DAZED_RAYTRACED < source = \"raytrace\"; >;\n"                                                  \
+   "texture2D DAZED_RayTex : RAYTRACE;\n"                                                                         \
+   "sampler2D sDAZED_RayTex { Texture = DAZED_RayTex; MinFilter = LINEAR; MagFilter = LINEAR; "                   \
    "AddressU = CLAMP; AddressV = CLAMP; };\n"
 
-#define PRISM_DECL_RAYTRACE_GI                                                                                    \
-   "uniform float PRISM_RAYTRACED_GI < source = \"raytrace_gi\"; >;\n"                                            \
-   "texture2D PRISM_RayGiTex : RAYTRACE_GI;\n"                                                                    \
-   "sampler2D sPRISM_RayGiTex { Texture = PRISM_RayGiTex; MinFilter = LINEAR; MagFilter = LINEAR; "               \
+#define DAZED_DECL_RAYTRACE_GI                                                                                    \
+   "uniform float DAZED_RAYTRACED_GI < source = \"raytrace_gi\"; >;\n"                                            \
+   "texture2D DAZED_RayGiTex : RAYTRACE_GI;\n"                                                                    \
+   "sampler2D sDAZED_RayGiTex { Texture = DAZED_RayGiTex; MinFilter = LINEAR; MagFilter = LINEAR; "               \
    "AddressU = CLAMP; AddressV = CLAMP; };\n"
 
 const AnchorEdit kEditsBabaSsr[] = {
    {"namespace BaBa_SSR\n{",
-    PRISM_DECL_RAYTRACE "namespace BaBa_SSR\n{"},
+    DAZED_DECL_RAYTRACE "namespace BaBa_SSR\n{"},
    {"        float4 reflectionSample = JointBilateralUpsample(input.uv, depth, input.pScale);\n"
     "        float3 reflectionColor = reflectionSample.rgb;\n"
     "        float reflectionMask = reflectionSample.a;\n"
@@ -214,16 +214,16 @@ const AnchorEdit kEditsBabaSsr[] = {
     "        float4 reflectionSample = JointBilateralUpsample(input.uv, depth, input.pScale);\n"
     "        float3 reflectionColor = reflectionSample.rgb;\n"
     "        float reflectionMask = reflectionSample.a;\n"
-    "        if (PRISM_RAYTRACED > 0.5)\n"
+    "        if (DAZED_RAYTRACED > 0.5)\n"
     "        {\n"
-    "            float4 prismRt = tex2Dlod(sPRISM_RayTex, float4(input.uv, 0.0, 0.0));\n"
-    "            float prismA = saturate(prismRt.a);\n"
-    "            if (prismA > 0.001)\n"
+    "            float4 dazedRt = tex2Dlod(sDAZED_RayTex, float4(input.uv, 0.0, 0.0));\n"
+    "            float dazedA = saturate(dazedRt.a);\n"
+    "            if (dazedA > 0.001)\n"
     "            {\n"
-    "                float3 prismCol = Input2Linear(saturate(prismRt.rgb / max(prismA, 1e-3)));\n"
-    "                float fill = smoothstep(0.35, 0.0, saturate(reflectionMask)) * prismA;\n"
+    "                float3 dazedCol = Input2Linear(saturate(dazedRt.rgb / max(dazedA, 1e-3)));\n"
+    "                float fill = smoothstep(0.35, 0.0, saturate(reflectionMask)) * dazedA;\n"
     "                float totalMask = saturate(reflectionMask + fill);\n"
-    "                reflectionColor = (reflectionColor * reflectionMask + prismCol * fill) / max(totalMask, 1e-4);\n"
+    "                reflectionColor = (reflectionColor * reflectionMask + dazedCol * fill) / max(totalMask, 1e-4);\n"
     "                reflectionMask = totalMask;\n"
     "            }\n"
     "        }\n"
@@ -232,7 +232,7 @@ const AnchorEdit kEditsBabaSsr[] = {
 
 const AnchorEdit kEditsBabaSsrLite[] = {
    {"namespace BaBa_SSR_Lite\n{",
-    PRISM_DECL_RAYTRACE "namespace BaBa_SSR_Lite\n{"},
+    DAZED_DECL_RAYTRACE "namespace BaBa_SSR_Lite\n{"},
    {"        float4 reflectionSample = JointBilateralUpsample(input.uv, depth, input.pScale);\n"
     "        float3 reflectionColor = reflectionSample.rgb;\n"
     "        float reflectionMask = reflectionSample.a;\n"
@@ -241,16 +241,16 @@ const AnchorEdit kEditsBabaSsrLite[] = {
     "        float4 reflectionSample = JointBilateralUpsample(input.uv, depth, input.pScale);\n"
     "        float3 reflectionColor = reflectionSample.rgb;\n"
     "        float reflectionMask = reflectionSample.a;\n"
-    "        if (PRISM_RAYTRACED > 0.5)\n"
+    "        if (DAZED_RAYTRACED > 0.5)\n"
     "        {\n"
-    "            float4 prismRt = tex2Dlod(sPRISM_RayTex, float4(input.uv, 0.0, 0.0));\n"
-    "            float prismA = saturate(prismRt.a);\n"
-    "            if (prismA > 0.001)\n"
+    "            float4 dazedRt = tex2Dlod(sDAZED_RayTex, float4(input.uv, 0.0, 0.0));\n"
+    "            float dazedA = saturate(dazedRt.a);\n"
+    "            if (dazedA > 0.001)\n"
     "            {\n"
-    "                float3 prismCol = Input2Linear(saturate(prismRt.rgb / max(prismA, 1e-3)));\n"
-    "                float fill = smoothstep(0.35, 0.0, saturate(reflectionMask)) * prismA;\n"
+    "                float3 dazedCol = Input2Linear(saturate(dazedRt.rgb / max(dazedA, 1e-3)));\n"
+    "                float fill = smoothstep(0.35, 0.0, saturate(reflectionMask)) * dazedA;\n"
     "                float totalMask = saturate(reflectionMask + fill);\n"
-    "                reflectionColor = (reflectionColor * reflectionMask + prismCol * fill) / max(totalMask, 1e-4);\n"
+    "                reflectionColor = (reflectionColor * reflectionMask + dazedCol * fill) / max(totalMask, 1e-4);\n"
     "                reflectionMask = totalMask;\n"
     "            }\n"
     "        }\n"
@@ -263,7 +263,7 @@ const AnchorEdit kEditsImmerseSpecular[] = {
     "texture DepthInputTex : DEPTH;",
     "texture ColorInputTex : COLOR;\n"
     "texture DepthInputTex : DEPTH;\n"
-    PRISM_DECL_RAYTRACE},
+    DAZED_DECL_RAYTRACE},
    {"                spec.rgb += Li * (facing * estimator);\n"
     "                spec.w   += hit_info.z;\n"
     "                \n"
@@ -275,14 +275,14 @@ const AnchorEdit kEditsImmerseSpecular[] = {
     "                \n"
     "                mv_at_hit += float3(estimator * Deferred::get_motion(hit_info.xy), estimator); \n"
     "            }\n"
-    "            else if (PRISM_RAYTRACED > 0.5)\n"
+    "            else if (DAZED_RAYTRACED > 0.5)\n"
     "            {\n"
-    "                float4 prismRt = tex2Dlod(sPRISM_RayTex, float4(ctx.uv, 0.0, 0.0));\n"
-    "                float prismA = saturate(prismRt.a);\n"
-    "                if (prismA > 0.001)\n"
+    "                float4 dazedRt = tex2Dlod(sDAZED_RayTex, float4(ctx.uv, 0.0, 0.0));\n"
+    "                float dazedA = saturate(dazedRt.a);\n"
+    "                if (dazedA > 0.001)\n"
     "                {\n"
-    "                    float3 prismLi = unpack_hdr(saturate(prismRt.rgb / max(prismA, 1e-3)));\n"
-    "                    spec.rgb += prismLi * (estimator * prismA);\n"
+    "                    float3 dazedLi = unpack_hdr(saturate(dazedRt.rgb / max(dazedA, 1e-3)));\n"
+    "                    spec.rgb += dazedLi * (estimator * dazedA);\n"
     "                    spec.w   += 10.0;\n"
     "                }\n"
     "            }\n"
@@ -294,18 +294,18 @@ const AnchorEdit kEditsImmerseDiffuse[] = {
     "texture DepthInputTex : DEPTH;",
     "texture ColorInputTex : COLOR;\n"
     "texture DepthInputTex : DEPTH;\n"
-    PRISM_DECL_RAYTRACE_GI},
+    DAZED_DECL_RAYTRACE_GI},
    {"    float3 rtgi = max(0, ycocg_to_linear(diff.rgb));\n"
     "    float rtao  = diff.w;\n"
     "\n"
     "    float3 albedo = Deferred::get_albedo(i.uv);",
     "    float3 rtgi = max(0, ycocg_to_linear(diff.rgb));\n"
     "    float rtao  = diff.w;\n"
-    "    if (PRISM_RAYTRACED_GI > 0.5)\n"
+    "    if (DAZED_RAYTRACED_GI > 0.5)\n"
     "    {\n"
-    "        float4 prismGi = tex2Dlod(sPRISM_RayGiTex, float4(i.uv, 0.0, 0.0));\n"
-    "        rtgi = max(rtgi, unpack_hdr(prismGi.rgb) * 0.45);\n"
-    "        rtao = min(rtao, lerp(1.0, prismGi.a, 0.65));\n"
+    "        float4 dazedGi = tex2Dlod(sDAZED_RayGiTex, float4(i.uv, 0.0, 0.0));\n"
+    "        rtgi = max(rtgi, unpack_hdr(dazedGi.rgb) * 0.45);\n"
+    "        rtao = min(rtao, lerp(1.0, dazedGi.a, 0.65));\n"
     "    }\n"
     "\n"
     "    float3 albedo = Deferred::get_albedo(i.uv);"},
@@ -313,7 +313,7 @@ const AnchorEdit kEditsImmerseDiffuse[] = {
 
 const AnchorEdit kEditsDhUberRt[] = {
    {"namespace DH_UBER_RT_0206 {",
-    PRISM_DECL_RAYTRACE PRISM_DECL_RAYTRACE_GI "namespace DH_UBER_RT_0206 {"},
+    DAZED_DECL_RAYTRACE DAZED_DECL_RAYTRACE_GI "namespace DH_UBER_RT_0206 {"},
    {"            if(hitPosition.status>RT_HIT_BEHIND) {\n"
     "                float2 previousCoords = getPreviousCoords(screenPosition.xy);\n"
     "                float3 hitNormal = getNormal(screenPosition.xy);\n"
@@ -330,10 +330,10 @@ const AnchorEdit kEditsDhUberRt[] = {
     "                \tresult = float4(getColorSampler(resultSampler,previousCoords).rgb,1);\n"
     "                }\n"
     "            }\n"
-    "            if(result.a < 0.01 && PRISM_RAYTRACED > 0.5) {\n"
-    "                float4 prismRt = tex2Dlod(sPRISM_RayTex, float4(coords, 0.0, 0.0));\n"
-    "                if(prismRt.a > 0.001) {\n"
-    "                    result = float4(saturate(prismRt.rgb / max(prismRt.a, 1e-3)), saturate(prismRt.a));\n"
+    "            if(result.a < 0.01 && DAZED_RAYTRACED > 0.5) {\n"
+    "                float4 dazedRt = tex2Dlod(sDAZED_RayTex, float4(coords, 0.0, 0.0));\n"
+    "                if(dazedRt.a > 0.001) {\n"
+    "                    result = float4(saturate(dazedRt.rgb / max(dazedRt.a, 1e-3)), saturate(dazedRt.a));\n"
     "                }\n"
     "            }\n"
     "\n"
@@ -342,11 +342,11 @@ const AnchorEdit kEditsDhUberRt[] = {
     "\n"
     "        outGiAccu = giAo;",
     "        float4 giAo = getColorSampler(giAccuSampler,coords);\n"
-    "        if (PRISM_RAYTRACED_GI > 0.5)\n"
+    "        if (DAZED_RAYTRACED_GI > 0.5)\n"
     "        {\n"
-    "            float4 prismGi = tex2Dlod(sPRISM_RayGiTex, float4(coords, 0.0, 0.0));\n"
-    "            giAo.rgb = max(giAo.rgb, prismGi.rgb);\n"
-    "            giAo.a = min(giAo.a, prismGi.a);\n"
+    "            float4 dazedGi = tex2Dlod(sDAZED_RayGiTex, float4(coords, 0.0, 0.0));\n"
+    "            giAo.rgb = max(giAo.rgb, dazedGi.rgb);\n"
+    "            giAo.a = min(giAo.a, dazedGi.a);\n"
     "        }\n"
     "\n"
     "        outGiAccu = giAo;"},
@@ -354,18 +354,18 @@ const AnchorEdit kEditsDhUberRt[] = {
 
 const AnchorEdit kEditsReflectiveBumpMapping[] = {
    {"#include \"ReShade.fxh\"",
-    "#include \"ReShade.fxh\"\n" PRISM_DECL_RAYTRACE},
+    "#include \"ReShade.fxh\"\n" DAZED_DECL_RAYTRACE},
    {"\tbump /= iRBM_SampleCount;\n"
     "\n"
     "\tconst float cosphi = dot(-ViewDirection, SceneNormals);",
     "\tbump /= iRBM_SampleCount;\n"
-    "\tif (PRISM_RAYTRACED > 0.5)\n"
+    "\tif (DAZED_RAYTRACED > 0.5)\n"
     "\t{\n"
-    "\t\tfloat4 prismRt = tex2Dlod(sPRISM_RayTex, float4(texcoord.xy, 0.0, 0.0));\n"
-    "\t\tfloat prismA = saturate(prismRt.a);\n"
-    "\t\tif (prismA > 0.001)\n"
+    "\t\tfloat4 dazedRt = tex2Dlod(sDAZED_RayTex, float4(texcoord.xy, 0.0, 0.0));\n"
+    "\t\tfloat dazedA = saturate(dazedRt.a);\n"
+    "\t\tif (dazedA > 0.001)\n"
     "\t\t{\n"
-    "\t\t\tbump = lerp(bump, saturate(prismRt.rgb / max(prismA, 1e-3)), prismA);\n"
+    "\t\t\tbump = lerp(bump, saturate(dazedRt.rgb / max(dazedA, 1e-3)), dazedA);\n"
     "\t\t}\n"
     "\t}\n"
     "\n"
@@ -374,20 +374,20 @@ const AnchorEdit kEditsReflectiveBumpMapping[] = {
 
 const AnchorEdit kEditsReflectionMatcap[] = {
    {"#include \"ReShade.fxh\"",
-    "#include \"ReShade.fxh\"\n" PRISM_DECL_RAYTRACE},
+    "#include \"ReShade.fxh\"\n" DAZED_DECL_RAYTRACE},
    {"\t// Sample matcap texture\n"
     "\tfloat4 ReflectionTexture = tex2D(ReflectionSampler, EquisolidCoord);\n"
     "\n"
     "\treturn ReflectionTexture;",
     "\t// Sample matcap texture\n"
     "\tfloat4 ReflectionTexture = tex2D(ReflectionSampler, EquisolidCoord);\n"
-    "\tif (PRISM_RAYTRACED > 0.5)\n"
+    "\tif (DAZED_RAYTRACED > 0.5)\n"
     "\t{\n"
-    "\t\tfloat4 prismRt = tex2Dlod(sPRISM_RayTex, float4(TexCoord, 0.0, 0.0));\n"
-    "\t\tfloat prismA = saturate(prismRt.a);\n"
-    "\t\tif (prismA > 0.001)\n"
+    "\t\tfloat4 dazedRt = tex2Dlod(sDAZED_RayTex, float4(TexCoord, 0.0, 0.0));\n"
+    "\t\tfloat dazedA = saturate(dazedRt.a);\n"
+    "\t\tif (dazedA > 0.001)\n"
     "\t\t{\n"
-    "\t\t\tReflectionTexture = float4(saturate(prismRt.rgb / max(prismA, 1e-3)), prismA);\n"
+    "\t\t\tReflectionTexture = float4(saturate(dazedRt.rgb / max(dazedA, 1e-3)), dazedA);\n"
     "\t\t}\n"
     "\t}\n"
     "\n"
@@ -396,51 +396,51 @@ const AnchorEdit kEditsReflectionMatcap[] = {
 
 const AnchorEdit kEditsBabaGi[] = {
    {"namespace BaBa_GI\n{",
-    PRISM_DECL_RAYTRACE_GI "namespace BaBa_GI\n{"},
+    DAZED_DECL_RAYTRACE_GI "namespace BaBa_GI\n{"},
    {"        if (depth < 0.99)\n"
     "        {\n"
     "            float4 giData = JointBilateralUpsample(input.uv, depth, input.pScale);",
     "        if (depth < 0.99)\n"
     "        {\n"
     "            float4 giData = JointBilateralUpsample(input.uv, depth, input.pScale);\n"
-    "            if (PRISM_RAYTRACED_GI > 0.5)\n"
+    "            if (DAZED_RAYTRACED_GI > 0.5)\n"
     "            {\n"
-    "                float4 prismGi = tex2Dlod(sPRISM_RayGiTex, float4(input.uv, 0.0, 0.0));\n"
-    "                giData.rgb = max(giData.rgb, Input2Linear(prismGi.rgb));\n"
-    "                giData.a = min(giData.a, prismGi.a);\n"
+    "                float4 dazedGi = tex2Dlod(sDAZED_RayGiTex, float4(input.uv, 0.0, 0.0));\n"
+    "                giData.rgb = max(giData.rgb, Input2Linear(dazedGi.rgb));\n"
+    "                giData.a = min(giData.a, dazedGi.a);\n"
     "            }"},
 };
 
 const AnchorEdit kEditsRadiantGi[] = {
    {"float3 Mix(float2 texcoords)\n{\n"
     "\treturn Composite(tex2Dlod(PCGIcurrColor,float4(texcoords,0,0)).rgb , tex2Dlod(PCGI_BGUVertical_Sample,float4(texcoords,0,0)).rgb) ;",
-    PRISM_DECL_RAYTRACE_GI
+    DAZED_DECL_RAYTRACE_GI
     "float3 Mix(float2 texcoords)\n{\n"
     "\tfloat3 cloud = tex2Dlod(PCGI_BGUVertical_Sample,float4(texcoords,0,0)).rgb;\n"
     "\tfloat3 baseCol = tex2Dlod(PCGIcurrColor,float4(texcoords,0,0)).rgb;\n"
-    "\tif (PRISM_RAYTRACED_GI > 0.5)\n"
+    "\tif (DAZED_RAYTRACED_GI > 0.5)\n"
     "\t{\n"
-    "\t\tfloat4 prismGi = tex2Dlod(sPRISM_RayGiTex, float4(texcoords, 0.0, 0.0));\n"
-    "\t\tcloud = max(cloud, prismGi.rgb);\n"
-    "\t\tbaseCol *= lerp(1.0, prismGi.a, 0.55);\n"
+    "\t\tfloat4 dazedGi = tex2Dlod(sDAZED_RayGiTex, float4(texcoords, 0.0, 0.0));\n"
+    "\t\tcloud = max(cloud, dazedGi.rgb);\n"
+    "\t\tbaseCol *= lerp(1.0, dazedGi.a, 0.55);\n"
     "\t}\n"
     "\treturn Composite(baseCol, cloud) ;"},
 };
 
 const AnchorEdit kEditsQuarkFastGi[] = {
    {"namespace TurboGI3 {",
-    PRISM_DECL_RAYTRACE_GI "namespace TurboGI3 {"},
+    DAZED_DECL_RAYTRACE_GI "namespace TurboGI3 {"},
    {"\t\tGI /= w;\n"
     "\t\t\n"
     "\t\t//GI = tex2D(DenSam1, xy);\n"
     "\t\t\n"
     "\t\tfloat AO = GI.a;",
     "\t\tGI /= w;\n"
-    "\t\tif (PRISM_RAYTRACED_GI > 0.5)\n"
+    "\t\tif (DAZED_RAYTRACED_GI > 0.5)\n"
     "\t\t{\n"
-    "\t\t\tfloat4 prismGi = tex2Dlod(sPRISM_RayGiTex, float4(xy, 0.0, 0.0));\n"
-    "\t\t\tGI.rgb = max(GI.rgb, prismGi.rgb);\n"
-    "\t\t\tGI.a = min(GI.a, prismGi.a);\n"
+    "\t\t\tfloat4 dazedGi = tex2Dlod(sDAZED_RayGiTex, float4(xy, 0.0, 0.0));\n"
+    "\t\t\tGI.rgb = max(GI.rgb, dazedGi.rgb);\n"
+    "\t\t\tGI.a = min(GI.a, dazedGi.a);\n"
     "\t\t}\n"
     "\t\t\n"
     "\t\t//GI = tex2D(DenSam1, xy);\n"
@@ -450,16 +450,16 @@ const AnchorEdit kEditsQuarkFastGi[] = {
 
 const AnchorEdit kEditsZnDampRt[] = {
    {"namespace A26{",
-    PRISM_DECL_RAYTRACE_GI "namespace A26{"},
+    DAZED_DECL_RAYTRACE_GI "namespace A26{"},
    {"\tGI = 1.1 * -GI / (GI - 1.1);\n"
     "\t\n"
     "\tinput = BlendGI(input, GI, depth, texcoord);",
     "\tGI = 1.1 * -GI / (GI - 1.1);\n"
-    "\tif (PRISM_RAYTRACED_GI > 0.5)\n"
+    "\tif (DAZED_RAYTRACED_GI > 0.5)\n"
     "\t{\n"
-    "\t\tfloat4 prismGi = tex2Dlod(sPRISM_RayGiTex, float4(texcoord, 0.0, 0.0));\n"
-    "\t\tGI.rgb = max(GI.rgb, prismGi.rgb);\n"
-    "\t\tGI.a = min(GI.a, prismGi.a);\n"
+    "\t\tfloat4 dazedGi = tex2Dlod(sDAZED_RayGiTex, float4(texcoord, 0.0, 0.0));\n"
+    "\t\tGI.rgb = max(GI.rgb, dazedGi.rgb);\n"
+    "\t\tGI.a = min(GI.a, dazedGi.a);\n"
     "\t}\n"
     "\t\n"
     "\tinput = BlendGI(input, GI, depth, texcoord);"},
@@ -467,47 +467,47 @@ const AnchorEdit kEditsZnDampRt[] = {
 
 const AnchorEdit kEditsZnGi[] = {
    {"#include \"ReShade.fxh\"",
-    "#include \"ReShade.fxh\"\n" PRISM_DECL_RAYTRACE_GI},
+    "#include \"ReShade.fxh\"\n" DAZED_DECL_RAYTRACE_GI},
    {"\tfloat3 GI = tex2Dlod(BlurSam1, float4(texcoord, 1,1)).rgb;\n"
     "\tGI *= 1.0 - pow(depth, 1.0 - distMask);",
     "\tfloat3 GI = tex2Dlod(BlurSam1, float4(texcoord, 1,1)).rgb;\n"
-    "\tif (PRISM_RAYTRACED_GI > 0.5)\n"
+    "\tif (DAZED_RAYTRACED_GI > 0.5)\n"
     "\t{\n"
-    "\t\tfloat4 prismGi = tex2Dlod(sPRISM_RayGiTex, float4(texcoord, 0.0, 0.0));\n"
-    "\t\tGI = max(GI, prismGi.rgb);\n"
+    "\t\tfloat4 dazedGi = tex2Dlod(sDAZED_RayGiTex, float4(texcoord, 0.0, 0.0));\n"
+    "\t\tGI = max(GI, dazedGi.rgb);\n"
     "\t}\n"
     "\tGI *= 1.0 - pow(depth, 1.0 - distMask);"},
 };
 
 const AnchorEdit kEditsPirateDepthGi[] = {
    {"#include \"ReShade.fxh\"",
-    "#include \"ReShade.fxh\"\n" PRISM_DECL_RAYTRACE_GI},
+    "#include \"ReShade.fxh\"\n" DAZED_DECL_RAYTRACE_GI},
    {"\tfloat4 diffuse = tex2D(SamplerGI, texcoord);\n"
     "\tfloat4 res = tex2D(ReShade::BackBuffer, texcoord);",
     "\tfloat4 diffuse = tex2D(SamplerGI, texcoord);\n"
     "\tfloat4 res = tex2D(ReShade::BackBuffer, texcoord);\n"
-    "\tif (PRISM_RAYTRACED_GI > 0.5)\n"
+    "\tif (DAZED_RAYTRACED_GI > 0.5)\n"
     "\t{\n"
-    "\t\tfloat4 prismGi = tex2Dlod(sPRISM_RayGiTex, float4(texcoord, 0.0, 0.0));\n"
-    "\t\tdiffuse.rgb = max(diffuse.rgb, prismGi.rgb);\n"
-    "\t\tres.rgb *= lerp(1.0, prismGi.a, 0.45);\n"
+    "\t\tfloat4 dazedGi = tex2Dlod(sDAZED_RayGiTex, float4(texcoord, 0.0, 0.0));\n"
+    "\t\tdiffuse.rgb = max(diffuse.rgb, dazedGi.rgb);\n"
+    "\t\tres.rgb *= lerp(1.0, dazedGi.a, 0.45);\n"
     "\t}"},
 };
 
 const AnchorPatch kMSEffectAnchorPatches[] = {
-   {"BaBa_SSR.fx", "PRISM_RayTex", kEditsBabaSsr, sizeof(kEditsBabaSsr) / sizeof(kEditsBabaSsr[0])},
-   {"BaBa_SSR_Lite.fx", "PRISM_RayTex", kEditsBabaSsrLite, sizeof(kEditsBabaSsrLite) / sizeof(kEditsBabaSsrLite[0])},
-   {"MartysMods_RTGI_SPECULAR.fx", "PRISM_RayTex", kEditsImmerseSpecular, sizeof(kEditsImmerseSpecular) / sizeof(kEditsImmerseSpecular[0])},
-   {"MartysMods_RTGI_DIFFUSE.fx", "PRISM_RayGiTex", kEditsImmerseDiffuse, sizeof(kEditsImmerseDiffuse) / sizeof(kEditsImmerseDiffuse[0])},
-   {"dh_uber_rt.fx", "PRISM_RayTex", kEditsDhUberRt, sizeof(kEditsDhUberRt) / sizeof(kEditsDhUberRt[0])},
-   {"ReflectiveBumpMapping.fx", "PRISM_RayTex", kEditsReflectiveBumpMapping, sizeof(kEditsReflectiveBumpMapping) / sizeof(kEditsReflectiveBumpMapping[0])},
-   {"Reflection.fx", "PRISM_RayTex", kEditsReflectionMatcap, sizeof(kEditsReflectionMatcap) / sizeof(kEditsReflectionMatcap[0])},
-   {"BaBa_GI.fx", "PRISM_RayGiTex", kEditsBabaGi, sizeof(kEditsBabaGi) / sizeof(kEditsBabaGi[0])},
-   {"RadiantGI.fx", "PRISM_RayGiTex", kEditsRadiantGi, sizeof(kEditsRadiantGi) / sizeof(kEditsRadiantGi[0])},
-   {"Quark_Fast_GI.fx", "PRISM_RayGiTex", kEditsQuarkFastGi, sizeof(kEditsQuarkFastGi) / sizeof(kEditsQuarkFastGi[0])},
-   {"ZN_DAMP_RT.fx", "PRISM_RayGiTex", kEditsZnDampRt, sizeof(kEditsZnDampRt) / sizeof(kEditsZnDampRt[0])},
-   {"ZN_GI.fx", "PRISM_RayGiTex", kEditsZnGi, sizeof(kEditsZnGi) / sizeof(kEditsZnGi[0])},
-   {"Pirate_Depth_GI.fx", "PRISM_RayGiTex", kEditsPirateDepthGi, sizeof(kEditsPirateDepthGi) / sizeof(kEditsPirateDepthGi[0])},
+   {"BaBa_SSR.fx", "DAZED_RayTex", kEditsBabaSsr, sizeof(kEditsBabaSsr) / sizeof(kEditsBabaSsr[0])},
+   {"BaBa_SSR_Lite.fx", "DAZED_RayTex", kEditsBabaSsrLite, sizeof(kEditsBabaSsrLite) / sizeof(kEditsBabaSsrLite[0])},
+   {"MartysMods_RTGI_SPECULAR.fx", "DAZED_RayTex", kEditsImmerseSpecular, sizeof(kEditsImmerseSpecular) / sizeof(kEditsImmerseSpecular[0])},
+   {"MartysMods_RTGI_DIFFUSE.fx", "DAZED_RayGiTex", kEditsImmerseDiffuse, sizeof(kEditsImmerseDiffuse) / sizeof(kEditsImmerseDiffuse[0])},
+   {"dh_uber_rt.fx", "DAZED_RayTex", kEditsDhUberRt, sizeof(kEditsDhUberRt) / sizeof(kEditsDhUberRt[0])},
+   {"ReflectiveBumpMapping.fx", "DAZED_RayTex", kEditsReflectiveBumpMapping, sizeof(kEditsReflectiveBumpMapping) / sizeof(kEditsReflectiveBumpMapping[0])},
+   {"Reflection.fx", "DAZED_RayTex", kEditsReflectionMatcap, sizeof(kEditsReflectionMatcap) / sizeof(kEditsReflectionMatcap[0])},
+   {"BaBa_GI.fx", "DAZED_RayGiTex", kEditsBabaGi, sizeof(kEditsBabaGi) / sizeof(kEditsBabaGi[0])},
+   {"RadiantGI.fx", "DAZED_RayGiTex", kEditsRadiantGi, sizeof(kEditsRadiantGi) / sizeof(kEditsRadiantGi[0])},
+   {"Quark_Fast_GI.fx", "DAZED_RayGiTex", kEditsQuarkFastGi, sizeof(kEditsQuarkFastGi) / sizeof(kEditsQuarkFastGi[0])},
+   {"ZN_DAMP_RT.fx", "DAZED_RayGiTex", kEditsZnDampRt, sizeof(kEditsZnDampRt) / sizeof(kEditsZnDampRt[0])},
+   {"ZN_GI.fx", "DAZED_RayGiTex", kEditsZnGi, sizeof(kEditsZnGi) / sizeof(kEditsZnGi[0])},
+   {"Pirate_Depth_GI.fx", "DAZED_RayGiTex", kEditsPirateDepthGi, sizeof(kEditsPirateDepthGi) / sizeof(kEditsPirateDepthGi[0])},
 };
 
 // Context-verified anchor patching for installed reflection, SSR, RT, and GI shaders.

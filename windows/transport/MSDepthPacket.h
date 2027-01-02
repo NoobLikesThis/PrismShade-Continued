@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 enum class DepthReason : std::uint32_t {
    Candidate = 0, NoCandidate = 1, Multisample = 2, UnsupportedFormat = 3,
@@ -76,7 +76,7 @@ constexpr std::size_t BridgeKeyOffset = 0x3F0;
 
 // Shared-depth handoff written by the runtime's Present detour and read by the
 // injector: the NT handle of the game's own depth surface plus its shape.  The
-// overlay opens it on its own device, so depth reaches PrismShade through the GPU
+// overlay opens it on its own device, so depth reaches Dazed through the GPU
 // with no readback and no reconstruction.
 struct BridgeSharedDepth {
    volatile std::uint64_t sequence;   // odd while a record is being written

@@ -2,7 +2,7 @@
 
 #include <cstdlib>
 
-using prismshade::windows::InputShortcut;
+using dazed::windows::InputShortcut;
 
 static void require(bool value) { if (!value) std::abort(); }
 

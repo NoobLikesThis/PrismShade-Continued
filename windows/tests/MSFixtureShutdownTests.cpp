@@ -4,7 +4,7 @@
 #include <iostream>
 #include <stdexcept>
 
-using namespace prismshade::windows;
+using namespace dazed::windows;
 
 static constexpr UINT QueryCloseCount = WM_APP + 1;
 static constexpr UINT QuitForeign = WM_APP + 2;
@@ -79,12 +79,12 @@ int wmain(int count, wchar_t **arguments)
       return 0;
    }
    require(count == 1, "Invalid fixture shutdown test mode");
-   const HWND status = make_window(ControllerWindowClass, L"PrismShade local shutdown control");
-   const HWND unrelated = make_window(L"PrismShadeUnrelatedControl", L"PrismShade unrelated window");
+   const HWND status = make_window(ControllerWindowClass, L"Dazed local shutdown control");
+   const HWND unrelated = make_window(L"DazedUnrelatedControl", L"Dazed unrelated window");
    Handle local(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId()));
    require(static_cast<bool>(local), "Local process unavailable");
 
-   const auto readyName = L"Local\\PrismShadeForeignShutdown-" + std::to_wstring(GetCurrentProcessId());
+   const auto readyName = L"Local\\DazedForeignShutdown-" + std::to_wstring(GetCurrentProcessId());
    Handle ready(CreateEventW(nullptr, TRUE, FALSE, readyName.c_str()));
    require(static_cast<bool>(ready), "Foreign readiness event unavailable");
    wchar_t executable[32768]{};
@@ -113,7 +113,7 @@ int wmain(int count, wchar_t **arguments)
    require(SendMessageTimeoutW(foreignWindow, QueryCloseCount, 0, 0, SMTO_ABORTIFHUNG, 2000, &foreignCloseCount) != 0
       && foreignCloseCount == 0, "Another process's status window received shutdown");
 
-   const auto missing = request_fixture_shutdown(local.get(), L"PrismShadeMissingControl");
+   const auto missing = request_fixture_shutdown(local.get(), L"DazedMissingControl");
    require(!missing.requested && missing.error == ERROR_NOT_FOUND, "Missing status window was not reported");
    pump_messages();
    require(GetWindowLongPtrW(unrelated, GWLP_USERDATA) == 0, "Missing status fell back to unrelated windows");

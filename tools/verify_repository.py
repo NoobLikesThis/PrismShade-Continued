@@ -32,13 +32,13 @@ FORBIDDEN_TRACKED_SUFFIXES = {".dll", ".exe", ".exp", ".ilk", ".lib", ".obj", ".
 # and go stale silently, but removing them is a release decision, not a gate
 # failure. Anything with a forbidden suffix that is not named here is refused.
 ALLOWED_TRACKED_OUTPUTS = {
-   "PrismShadeDepthStub.dll",
+   "DazedDepthStub.dll",
    "client/dxgi.dll",
-   "dist/harden/PrismShade.addon",
-   "dist/harden/PrismShadeRuntime.dll",
+   "dist/harden/Dazed.addon",
+   "dist/harden/DazedRuntime.dll",
    "dist/harden/injector.exe",
    "dist/harden/overlay.exe",
-   "dist/harden/prismshade-injector.exe",
+   "dist/harden/dazed-injector.exe",
    "dist/harden/pskm.exe",
    "ps-dump-1.exe", "ps-dump-2.exe", "ps-dump-3.exe",
    "ps-host.exe",

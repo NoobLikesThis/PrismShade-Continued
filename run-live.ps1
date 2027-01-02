@@ -1,9 +1,9 @@
 param([int]$ClientPid, [int]$Seconds = 150, [switch]$LoadProducer)
 $ErrorActionPreference = 'Stop'
 if ($LoadProducer) {
-   $env:PRISMSHADE_LOAD_PROXY = 'C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\PrismShadeProducer.dll'
+   $env:DAZED_LOAD_PROXY = 'C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\DazedProducer.dll'
 } else {
-   Remove-Item Env:PRISMSHADE_LOAD_PROXY -ErrorAction SilentlyContinue
+   Remove-Item Env:DAZED_LOAD_PROXY -ErrorAction SilentlyContinue
 }
 $log = 'C:\Users\Kai\Windows-prism-shade\live.log'
 if (Test-Path $log) { Remove-Item $log -Force }

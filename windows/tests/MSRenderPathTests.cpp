@@ -12,7 +12,7 @@
 #include <vector>
 
 // The renderer takes a take folder on the command line and opens the colour
-// video through Media Foundation. This drives the real prismshade-render.exe
+// video through Media Foundation. This drives the real dazed-render.exe
 // against a real Recorder take in a path with spaces and non-ASCII characters,
 // first with the plain path and then with the verbatim \\?\ form into the same
 // default rendered folder. The pre-fix reader rejected the verbatim path with
@@ -20,8 +20,8 @@
 
 namespace {
 
-using prismshade::windows::Handle;
-using prismshade::windows::Recorder;
+using dazed::windows::Handle;
+using dazed::windows::Recorder;
 
 constexpr std::uint32_t kWidth = 320;
 constexpr std::uint32_t kHeight = 180;
@@ -247,13 +247,13 @@ void check_render(const std::string &label, const RenderRun &run, const std::fil
 int wmain(int count, wchar_t **arguments)
 {
    if (count != 2) {
-      std::cerr << "usage: prismshade_render_path_tests <prismshade-render.exe>\n";
+      std::cerr << "usage: dazed_render_path_tests <dazed-render.exe>\n";
       return 1;
    }
 
    const std::filesystem::path executable = arguments[1];
    if (!file_nonempty(executable)) {
-      std::cerr << "FAIL: prismshade-render executable not found: " << utf8(executable.wstring()) << "\n";
+      std::cerr << "FAIL: dazed-render executable not found: " << utf8(executable.wstring()) << "\n";
       return 1;
    }
 
@@ -265,7 +265,7 @@ int wmain(int count, wchar_t **arguments)
    }
 
    TempRoot root;
-   root.path = temp / (L"PrismShade R\u00e9nder Test " + std::to_wstring(GetCurrentProcessId()) + L"-"
+   root.path = temp / (L"Dazed R\u00e9nder Test " + std::to_wstring(GetCurrentProcessId()) + L"-"
       + std::to_wstring(GetTickCount64()));
    if (std::filesystem::exists(root.path, error)) {
       std::cerr << "FAIL: temporary test directory already exists: " << utf8(root.path.wstring()) << "\n";

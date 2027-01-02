@@ -2,7 +2,7 @@
 
 #include <cstring>
 
-namespace prismshade::windows::recording {
+namespace dazed::windows::recording {
 namespace {
 
 constexpr std::uint8_t kMagic[8] = {'P', 'S', 'C', 'A', 'P', 'T', '0', '1'};
@@ -71,4 +71,4 @@ int read_frame(std::FILE *file, FrameRecord &frame, std::vector<std::uint8_t> &e
    return 1;
 }
 
-} // namespace prismshade::windows::recording
+} // namespace dazed::windows::recording

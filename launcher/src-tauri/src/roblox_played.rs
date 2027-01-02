@@ -268,7 +268,7 @@ pub fn recent_games() -> RecentGames {
       return RecentGames { games: Vec::new() };
    };
    let logs = local.join("Roblox").join("logs");
-   let file = local.join("PrismShade").join("played-history.json");
+   let file = local.join("Dazed").join("played-history.json");
    let games = recent(&logs, &file);
    let mut cache = RECENT_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
@@ -659,7 +659,7 @@ mod tests {
 ";
 
    fn scratch(name: &str) -> PathBuf {
-      let folder = std::env::temp_dir().join(format!("prismshade-played-{name}-{}", std::process::id()));
+      let folder = std::env::temp_dir().join(format!("dazed-played-{name}-{}", std::process::id()));
       let _ = fs::remove_dir_all(&folder);
       fs::create_dir_all(&folder).unwrap();
       folder

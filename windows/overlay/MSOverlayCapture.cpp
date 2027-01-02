@@ -1,6 +1,6 @@
 #include "MSOverlayCapture.h"
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 OverlayCapture::OverlayCapture(HWND overlayWindow, CaptureMode mode) : mode_(mode), desktop_(overlayWindow)
 {

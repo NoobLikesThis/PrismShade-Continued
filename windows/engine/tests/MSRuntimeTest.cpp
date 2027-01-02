@@ -199,7 +199,7 @@ bool read_center(ID3D11Device *device, ID3D11DeviceContext *context, ID3D11Textu
 
 int main(int argc, char **argv) {
    if (argc < 2) {
-      std::printf("usage: prismfx-runtime-test <effects directory>\n");
+      std::printf("usage: dazedfx-runtime-test <effects directory>\n");
       return 1;
    }
 
@@ -493,10 +493,10 @@ int main(int argc, char **argv) {
    }
 
    {
-      check(write_preset("real-depth-test.ini", "DistanceTest", "distance_test.fx", "PrismShadeRealDepth=1\n"),
+      check(write_preset("real-depth-test.ini", "DistanceTest", "distance_test.fx", "DazedRealDepth=1\n"),
             "real distance preset written");
       check(runtime.load_preset("real-depth-test.ini", &errors), "real distance preset loaded");
-      check(runtime.real_depth(), "PrismShadeRealDepth=1 enables real distances");
+      check(runtime.real_depth(), "DazedRealDepth=1 enables real distances");
       context->ClearRenderTargetView(color_view.Get(), clear_color);
       runtime.render(color.Get(), real_depth.Get(), 9.0, 1.0 / 60.0, 9);
       check(read_center(device.Get(), context.Get(), color.Get(), pixel), "encoded depth pixel read back");
@@ -509,7 +509,7 @@ int main(int argc, char **argv) {
 
    {
       check(write_preset("unresolved-depth-test.ini", "DistanceUnresolvedTest", "distance_unresolved_test.fx",
-                         "PrismShadeRealDepth=1\n"),
+                         "DazedRealDepth=1\n"),
             "unresolved depth preset written");
       check(runtime.load_preset("unresolved-depth-test.ini", &errors), "unresolved depth preset loaded");
       context->ClearRenderTargetView(color_view.Get(), clear_color);
@@ -551,7 +551,7 @@ int main(int argc, char **argv) {
       }
 
       std::string preset_text;
-      preset_text += "PrismShadeRealDepth=1\n";
+      preset_text += "DazedRealDepth=1\n";
       preset_text += "Techniques=" + techniques + "\n";
       preset_text += "TechniqueSorting=" + techniques + "\n";
       check(write_text_file("decoding-test.ini", preset_text), "decoding preset written");
@@ -623,10 +623,10 @@ int main(int argc, char **argv) {
       check(close_to(pixel[0], 70.0f / 180.0f), "following off uploads the preset value");
       runtime.set_measured_fov(true);
 
-      check(write_preset("fov-off-test.ini", "FovTest", "fov_test.fx", "PrismShadeMeasuredFov=0\n"),
+      check(write_preset("fov-off-test.ini", "FovTest", "fov_test.fx", "DazedMeasuredFov=0\n"),
             "FOV opt-out preset written");
       check(runtime.load_preset("fov-off-test.ini", &errors), "FOV opt-out preset loaded");
-      check(!runtime.measured_fov(), "PrismShadeMeasuredFov=0 parsed from the preset");
+      check(!runtime.measured_fov(), "DazedMeasuredFov=0 parsed from the preset");
       check(runtime.load_preset("fov-test.ini", &errors), "FOV preset reloaded");
       check(runtime.measured_fov(), "measured FOV returns to its default");
 
@@ -844,7 +844,7 @@ int main(int argc, char **argv) {
 
       // BUG-001 & BUG-004: Unicode path INI save/load leaves no temp files and resolves UTF-8 search paths.
       {
-         const std::filesystem::path ini_path = audit_root / L"PrismShadeEngine.ini";
+         const std::filesystem::path ini_path = audit_root / L"DazedEngine.ini";
          MSEffectIni engine_ini;
          engine_ini.set("GENERAL", "EffectSearchPaths", (audit_root / L"Shaders").u8string());
          engine_ini.set("GENERAL", "TextureSearchPaths", (audit_root / L"Textures").u8string());
@@ -1052,23 +1052,23 @@ int main(int argc, char **argv) {
 
       std::filesystem::path shaders = argv[2];
       std::filesystem::path client = shaders.parent_path().parent_path();
-      bool settings_loaded = shipped.load_settings_ini(client / "PrismShadeEngine.ini", &shipped_errors);
-      check(settings_loaded, "client PrismShadeEngine.ini loaded");
+      bool settings_loaded = shipped.load_settings_ini(client / "DazedEngine.ini", &shipped_errors);
+      check(settings_loaded, "client DazedEngine.ini loaded");
 
       bool shipped_loaded = shipped.load_effects(kWidth, kHeight, &shipped_errors);
-      check(shipped_loaded, "shipped PrismDepthFeed compiled and built");
+      check(shipped_loaded, "shipped DazedDepthFeed compiled and built");
 
       if (!shipped_errors.empty()) {
          std::printf("--- shipped engine messages ---\n%s", shipped_errors.c_str());
       }
 
-      check(shipped.preset_loaded(), "client preset loaded through PrismShadeEngine.ini");
+      check(shipped.preset_loaded(), "client preset loaded through DazedEngine.ini");
 
       context->ClearRenderTargetView(color_view.Get(), clear_color);
       shipped.render(color.Get(), depth.Get(), 5.0, 1.0 / 60.0, 1);
       check(shipped.techniques_rendered_last_frame() == 1, "shipped technique rendered");
       check(read_center(device.Get(), context.Get(), color.Get(), pixel), "shipped pixel read back");
-      std::printf("PrismDepthFeed.fx pixel: %.3f %.3f %.3f %.3f\n", pixel[0], pixel[1], pixel[2], pixel[3]);
+      std::printf("DazedDepthFeed.fx pixel: %.3f %.3f %.3f %.3f\n", pixel[0], pixel[1], pixel[2], pixel[3]);
       check(close_to(pixel[0], 0.4f) && close_to(pixel[1], 0.6f) && close_to(pixel[2], 0.8f),
             "shipped effect copied the presented colour through its pass");
 

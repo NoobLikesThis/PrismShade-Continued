@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build-time string and constant protection for PrismShade.
+"""Build-time string and constant protection for Dazed.
 
 Scans first-party sources for MS_STR(id, "literal") and MS_IMM(id, value),
 encrypts every value with a per-build ChaCha20 key and writes MSProtectData.h
@@ -34,7 +34,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-SEED_MAGIC = b"prismshade/msprotect/v1"
+SEED_MAGIC = b"dazed/msprotect/v1"
 BUILD_TAG_ID = 0xFFFFFFFFFFFFFFFF
 SOURCE_SUFFIXES = {".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".inl"}
 SKIP_DIRECTORIES = {"third_party", "tests", ".git", "out", "build", "node_modules", ".vs", "artifacts", "dist", "target"}
@@ -297,7 +297,7 @@ def render(values: dict[int, bytes], tag: str, seed: bytes) -> str:
 #include <cstddef>
 #include <cstdint>
 
-namespace prismshade::windows::protect::generated {{
+namespace dazed::windows::protect::generated {{
 
 struct RawEntry {{
    std::uint64_t id;
@@ -325,7 +325,7 @@ inline constexpr RawEntry kEntries[] = {{
 
 inline constexpr std::size_t kEntryCount = {len(entries)};
 
-}} // namespace prismshade::windows::protect::generated
+}} // namespace dazed::windows::protect::generated
 """
 
 
@@ -461,7 +461,7 @@ int main() {
    const char *text = MS_STR(0x1001, "license expired");
    const char *other = MS_STR(0x1002, "pipe\\name");
    const unsigned long long offset = MS_IMM(0x2001, 0x2a7b4c);
-   const char *tag = prismshade::windows::protect::build_tag();
+   const char *tag = dazed::windows::protect::build_tag();
 
    bool ok = std::strcmp(text, "license expired") == 0;
    ok = ok && std::strcmp(other, "pipe\\name") == 0;

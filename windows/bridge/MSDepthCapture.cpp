@@ -17,7 +17,7 @@ extern "C" {
 // Raw step log for live bring-up builds only.  A hardened build must not write
 // C:\Users\Public\ps_rt.log from inside the target: the file path and the step
 // strings are a static signature, and the write itself is observable.
-#ifdef PRISMSHADE_RUNTIME_DIAG
+#ifdef DAZED_RUNTIME_DIAG
 static LARGE_INTEGER diagFreq{};
 static LARGE_INTEGER diagStart{};
 static unsigned long long diag_elapsed_ms()
@@ -116,7 +116,7 @@ static void diag_bytes_impl(const char *tag, const void *data, unsigned count)
 #include <vector>
 #include <tlhelp32.h>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 using Microsoft::WRL::ComPtr;
 using Present = HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
@@ -262,8 +262,8 @@ struct InFlightGuard
    InFlightGuard &operator=(const InFlightGuard &) = delete;
 };
 static std::atomic<bool> collecting{true};
-static prismshade::windows::SrwMutex lifecycle;
-static prismshade::windows::SrwMutex observations;
+static dazed::windows::SrwMutex lifecycle;
+static dazed::windows::SrwMutex observations;
 static bool installed = false;
 static bool running = false;
 static std::array<void *, 5> hookTargets{};
@@ -380,7 +380,7 @@ static void sample_depth(ID3D11DeviceContext *context, std::uint64_t vertices)
 static void observe(ID3D11DeviceContext *context, std::uint64_t vertices)
 {
    if (!enabled || !collecting.load(std::memory_order_relaxed) || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
-   std::unique_lock<prismshade::windows::SrwMutex> guard(observations, std::try_to_lock);
+   std::unique_lock<dazed::windows::SrwMutex> guard(observations, std::try_to_lock);
    if (!guard) return;
    sample_depth(context, vertices);
 }
@@ -580,7 +580,7 @@ static HRESULT STDMETHODCALLTYPE present(IDXGISwapChain *swap, UINT interval, UI
    // first statement was reached, while the hand-written thunk at the same hook
    // point survived.
    if (enabled && (flags & DXGI_PRESENT_TEST) == 0) {
-      std::unique_lock<prismshade::windows::SrwMutex> guard(observations, std::try_to_lock);
+      std::unique_lock<dazed::windows::SrwMutex> guard(observations, std::try_to_lock);
       if (guard) {
          ComPtr<ID3D11Device> device;
          ComPtr<ID3D11DeviceContext> context;
@@ -599,8 +599,8 @@ static HRESULT STDMETHODCALLTYPE present(IDXGISwapChain *swap, UINT interval, UI
             capture_progress_stage(4104);
             // Depth is read from the render targets bound at Present time, so
             // the scene pass is sampled without a single Draw hook.  The Draw
-            // slots cannot be resolved from this process: PrismShade's dxgi is
-            // loaded here, so every context vtable entry belongs to PrismShade and
+            // slots cannot be resolved from this process: Dazed's dxgi is
+            // loaded here, so every context vtable entry belongs to Dazed and
             // MinHook refuses those addresses as not executable.
             sample_depth(context.Get(), 8);
             if (bodyStageOverride == 2) {
@@ -1191,7 +1191,7 @@ DWORD capture_start()
    if (kSkipCaptureHooks) return ERROR_NOT_SUPPORTED;
    PS_CAPTURE_STAGE(20);
    diag_step("step=cs-enter\n");
-   std::lock_guard<prismshade::windows::SrwMutex> guard(lifecycle);
+   std::lock_guard<dazed::windows::SrwMutex> guard(lifecycle);
    PS_CAPTURE_STAGE(21);
    diag_step("step=cs-locked\n");
    if (enabled) return ERROR_SUCCESS;
@@ -1293,9 +1293,9 @@ DWORD capture_start()
       WNDCLASSW windowClass{};
       windowClass.lpfnWndProc = DefWindowProcW;
       windowClass.hInstance = instance;
-      windowClass.lpszClassName = L"PrismShadeDepthProbe";
+      windowClass.lpszClassName = L"DazedDepthProbe";
       RegisterClassW(&windowClass);
-      HWND window = CreateWindowW(windowClass.lpszClassName, L"PrismShade probe", WS_OVERLAPPED,
+      HWND window = CreateWindowW(windowClass.lpszClassName, L"Dazed probe", WS_OVERLAPPED,
          0, 0, 32, 32, nullptr, nullptr, instance, nullptr);
       if (!window) {
          const DWORD error = GetLastError();
@@ -1428,7 +1428,7 @@ DWORD capture_start()
       }
    }
    if (stopStageOverride == 3) return ERROR_SUCCESS;
-   // PRISMSHADE_HOOK_LIMIT selects how many of the five sites are hooked, so a
+   // DAZED_HOOK_LIMIT selects how many of the five sites are hooked, so a
    // faulty one can be isolated without a rebuild.
    //
    // Default is Present only.  Every Draw-family index below is off: hooking
@@ -1655,7 +1655,7 @@ DWORD capture_start()
 
 DWORD capture_stop()
 {
-   std::lock_guard<prismshade::windows::SrwMutex> lifecycleGuard(lifecycle);
+   std::lock_guard<dazed::windows::SrwMutex> lifecycleGuard(lifecycle);
    enabled = false;
    stopping.store(true, std::memory_order_release);
    // Bounded, and skipped entirely when no detour is running: the injector
@@ -1694,7 +1694,7 @@ DWORD capture_stop()
       // report the status afterwards.
       if (applied != MH_OK) result = ERROR_INVALID_FUNCTION;
    }
-   std::lock_guard<prismshade::windows::SrwMutex> observationGuard(observations);
+   std::lock_guard<dazed::windows::SrwMutex> observationGuard(observations);
    publisher_stop();
    color_publisher_stop();
    shared_depth_release();

@@ -24,7 +24,7 @@ namespace sl {
 struct Constants;
 }
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 enum class FrameGenMode : std::uint8_t {
    Off = 0,
@@ -49,7 +49,7 @@ void compute_upscale_dimensions(UpscaleMode mode, UINT displayW, UINT displayH,
 FrameGenMode parse_framegen_mode(const wchar_t *value);
 const char *framegen_mode_name(FrameGenMode mode);
 
-// Converts PrismShade's column-vector CameraState matrices (clip = M * world)
+// Converts Dazed's column-vector CameraState matrices (clip = M * world)
 // into NVIDIA Streamline's row-vector sl::Constants layout (clip = world * M).
 // Exposed as a pure function so unit tests can verify matrix transpose,
 // handedness, mvecScale, and reset handling without loading Streamline DLLs.
@@ -159,7 +159,7 @@ std::unique_ptr<IFrameGenBackend> create_dlssg_backend(const std::filesystem::pa
 std::unique_ptr<IFrameGenBackend> create_fsr31_backend(const std::filesystem::path &pluginDirectory = {});
 
 // Resolves the default external directory containing Streamline / FidelityFX
-// runtime DLLs: PRISMSHADE_FRAMEGEN_DIR, then <exe_dir>\prismshade-framegen.
+// runtime DLLs: DAZED_FRAMEGEN_DIR, then <exe_dir>\dazed-framegen.
 std::filesystem::path default_framegen_plugin_dir();
 
 // Locates the single `shouldInterpolate` focus-gate branch in a Streamline
@@ -182,4 +182,4 @@ bool find_nvngx_mfg_gate_patch_offset(const std::uint8_t *image, std::size_t ima
 bool find_nvngx_mfg_validator_patch_offset(const std::uint8_t *image,
    std::size_t imageSize, std::size_t *branchOffset);
 
-}  // namespace prismshade::windows
+}  // namespace dazed::windows

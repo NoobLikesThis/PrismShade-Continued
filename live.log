@@ -51,11 +51,11 @@ MANUALMAP om relay probe read=1 bridge=1aefbb50000 seq=1 bytes=0 steps=0 tramp=0
 MANUALMAP entry-result result=0 stage=0 peak=0
 MANUALMAP detour-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 no-held=0
 MANUALMAP headers-wiped ok=1MANUALMAP complete remote-base=000001AEFBB10000
-EXTERNAL load producer=C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\PrismShadeProducer.dll delivered=1 swapchain=0x1ae515c2010
+EXTERNAL load producer=C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\DazedProducer.dll delivered=1 swapchain=0x1ae515c2010
 EXTERNAL hit=0
 EXTERNAL flip file-missing pid=155252
 EXTERNAL hit-later=0
-EXTERNAL server pipe=\\.\pipe\PrismShadeDepth-155252
+EXTERNAL server pipe=\\.\pipe\DazedDepth-155252
 EXTERNAL reshade loaded=0 stage=skipped overlay-process path=C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\client\dxgi.dll
 EXTERNAL offsets cache=hit build=024d48af-94c2000 table-rva=0x8267e40
 EXTERNAL stub armed=0 mapped=0

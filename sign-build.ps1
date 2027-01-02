@@ -1,14 +1,14 @@
 $ErrorActionPreference = 'Stop'
-$subject = 'CN=PrismShade Local Build'
+$subject = 'CN=Dazed Local Build'
 $files = @(
    'C:\Users\Kai\Windows-prism-shade\ps-host.exe',
    'C:\Users\Kai\Windows-prism-shade\ps-host-b.exe',
-   'C:\Users\Kai\Windows-prism-shade\PrismShadeDepthStub.dll',
-   'C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\prismshade-injector.exe',
+   'C:\Users\Kai\Windows-prism-shade\DazedDepthStub.dll',
+   'C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\dazed-injector.exe',
    'C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\overlay.exe',
-   'C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\PrismShadeProducer.dll',
-   'C:\Users\Kai\Windows-prism-shade\out\launcher\target\release\prismshade-injector.exe',
-   'C:\Users\Kai\Windows-prism-shade\out\launcher\target\release\PrismShadeProducer.dll'
+   'C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\DazedProducer.dll',
+   'C:\Users\Kai\Windows-prism-shade\out\launcher\target\release\dazed-injector.exe',
+   'C:\Users\Kai\Windows-prism-shade\out\launcher\target\release\DazedProducer.dll'
 )
 
 $cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.Subject -eq $subject } | Select-Object -First 1

@@ -17,7 +17,7 @@
 // it into a file while the pass-order flag exists, so a session nobody is
 // measuring pays the stores and nothing else.
 
-namespace prismshade::windows::bridge {
+namespace dazed::windows::bridge {
 
 // Far enough into the page to miss every existing field: the last bridge block
 // ends at 0x1FA8 and the scene blocks start at 0x20000, so the ring fits in the
@@ -64,4 +64,4 @@ inline void publish_pass_entry(volatile PassRingEntry *entry, volatile PassRingH
    header->write = sequence + 1;
 }
 
-} // namespace prismshade::windows::bridge
+} // namespace dazed::windows::bridge

@@ -5,7 +5,7 @@
 #include <dxgi.h>
 #include <wrl/client.h>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 namespace {
 
 using Microsoft::WRL::ComPtr;

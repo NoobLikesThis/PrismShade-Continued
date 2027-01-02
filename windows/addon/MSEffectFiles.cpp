@@ -11,7 +11,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace prismshade::menu {
+namespace dazed::menu {
 
 namespace fs = std::filesystem;
 
@@ -19,7 +19,7 @@ namespace {
 
 constexpr const char *kRecordName = "moved.txt";
 constexpr const char *kRecordHeader =
-   "# PrismShade moved these effect files here so PrismShade loads each file name once. Settings > Folders > Put them back "
+   "# Dazed moved these effect files here so Dazed loads each file name once. Settings > Folders > Put them back "
    "returns them.";
 constexpr const char *kElsewhere = "elsewhere";
 
@@ -45,7 +45,7 @@ std::string trimmed(const std::string &text)
    return text.substr(first, last - first + 1);
 }
 
-// Backslashes separate folders in PrismShade's configuration on every system
+// Backslashes separate folders in Dazed's configuration on every system
 // the tests run on, not only on Windows.
 fs::path config_path(std::string text)
 {

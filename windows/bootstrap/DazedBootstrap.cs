@@ -10,15 +10,15 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
-internal static class PrismShadeBootstrap
+internal static class DazedBootstrap
 {
    private static readonly string[] Required = {
-      "PrismShade.exe", "overlay.exe", "injector.exe", "PrismShade.addon",
-      "PrismShadeRuntime.dll", "prismshade-injector.exe", "prismshade-depth.exe",
-      "prismshade-depth-host.exe", "PrismShadeLoaderControl.dll", "PrismShadeLoaderReject.dll",
+      "Dazed.exe", "overlay.exe", "injector.exe", "Dazed.addon",
+      "DazedRuntime.dll", "dazed-injector.exe", "dazed-depth.exe",
+      "dazed-depth-host.exe", "DazedLoaderControl.dll", "DazedLoaderReject.dll",
       "dxgi.dll", "WebView2Loader.dll", "vcruntime140.dll", "vcruntime140_1.dll",
-      "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "PrismShadeEngine.ini",
-      "PrismShadePreset.ini", "prismshade-shaders/Shaders/PrismShadeColor.fx",
+      "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "DazedEngine.ini",
+      "DazedPreset.ini", "dazed-shaders/Shaders/DazedColor.fx",
       "fonts/Jua-Latin.ttf", "fonts/Jua-OFL.txt"
    };
    private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
@@ -32,15 +32,15 @@ internal static class PrismShadeBootstrap
    [STAThread]
    private static int Main(string[] args)
    {
-      string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PrismShade");
+      string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Dazed");
       bool prepareOnly = args.Length == 1 && args[0] == "--prepare-only";
       try {
-         if (args.Length != 0 && !prepareOnly) throw new InvalidOperationException("Unknown PrismShade launch option.");
+         if (args.Length != 0 && !prepareOnly) throw new InvalidOperationException("Unknown Dazed launch option.");
          Directory.CreateDirectory(root);
          string kit;
          using (FileStream gate = AcquireLock(Path.Combine(root, "prepare.lock"))) {
-            using (Stream payload = Assembly.GetExecutingAssembly().GetManifestResourceStream("PrismShade.Payload.zip")) {
-               if (payload == null || Hash(payload) != BundleInfo.ArchiveSha256) throw new InvalidDataException("The embedded PrismShade package is damaged.");
+            using (Stream payload = Assembly.GetExecutingAssembly().GetManifestResourceStream("Dazed.Payload.zip")) {
+               if (payload == null || Hash(payload) != BundleInfo.ArchiveSha256) throw new InvalidDataException("The embedded Dazed package is damaged.");
                payload.Position = 0;
                using (ZipArchive archive = new ZipArchive(payload, ZipArchiveMode.Read)) {
                   Manifest manifest = ReadManifest(archive);
@@ -55,12 +55,12 @@ internal static class PrismShadeBootstrap
          }
          int childId = 0;
          if (!prepareOnly) {
-            ProcessStartInfo start = new ProcessStartInfo(Path.Combine(kit, "PrismShade.exe"));
+            ProcessStartInfo start = new ProcessStartInfo(Path.Combine(kit, "Dazed.exe"));
             start.WorkingDirectory = kit;
             start.UseShellExecute = false;
-            start.EnvironmentVariables["PRISMSHADE_BUNDLED_KIT"] = kit;
+            start.EnvironmentVariables["DAZED_BUNDLED_KIT"] = kit;
             using (Process child = Process.Start(start)) {
-               if (child == null) throw new InvalidOperationException("PrismShade could not be opened.");
+               if (child == null) throw new InvalidOperationException("Dazed could not be opened.");
                childId = child.Id;
             }
          }
@@ -71,7 +71,7 @@ internal static class PrismShadeBootstrap
             Directory.CreateDirectory(root);
             File.WriteAllText(Path.Combine(root, "bootstrap-last-run.json"), Json.Serialize(new { success = false, error = error.ToString() }));
          } catch { }
-         if (!prepareOnly) MessageBox.Show("PrismShade could not start.\n\n" + error.Message + "\n\nDetails: " + Path.Combine(root, "bootstrap-last-run.json"), "PrismShade", MessageBoxButtons.OK, MessageBoxIcon.Error);
+         if (!prepareOnly) MessageBox.Show("Dazed could not start.\n\n" + error.Message + "\n\nDetails: " + Path.Combine(root, "bootstrap-last-run.json"), "Dazed", MessageBoxButtons.OK, MessageBoxIcon.Error);
          return 1;
       }
    }
@@ -82,7 +82,7 @@ internal static class PrismShadeBootstrap
       while (true) {
          try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
          catch (IOException) {
-            if (DateTime.UtcNow >= until) throw new IOException("Another PrismShade launch is still preparing. Try again when it finishes.");
+            if (DateTime.UtcNow >= until) throw new IOException("Another Dazed launch is still preparing. Try again when it finishes.");
             Thread.Sleep(100);
          }
       }
@@ -90,17 +90,17 @@ internal static class PrismShadeBootstrap
 
    private static Manifest ReadManifest(ZipArchive archive)
    {
-      ZipArchiveEntry entry = archive.GetEntry("PrismShade/manifest.json");
+      ZipArchiveEntry entry = archive.GetEntry("Dazed/manifest.json");
       if (entry == null || entry.Length > 65536) throw new InvalidDataException("The package manifest is missing or invalid.");
       Manifest manifest;
       using (StreamReader reader = new StreamReader(entry.Open())) manifest = Json.Deserialize<Manifest>(reader.ReadToEnd());
-      if (manifest == null || String.IsNullOrEmpty(manifest.build_id) || manifest.build_id.Any(c => !(Char.IsLetterOrDigit(c) || c == '-' || c == '_')) || manifest.sha256 == null || !new HashSet<string>(manifest.sha256.Keys).SetEquals(Required)) throw new InvalidDataException("The package manifest does not describe a complete PrismShade kit.");
+      if (manifest == null || String.IsNullOrEmpty(manifest.build_id) || manifest.build_id.Any(c => !(Char.IsLetterOrDigit(c) || c == '-' || c == '_')) || manifest.sha256 == null || !new HashSet<string>(manifest.sha256.Keys).SetEquals(Required)) throw new InvalidDataException("The package manifest does not describe a complete Dazed kit.");
       HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
       long size = 0;
       foreach (ZipArchiveEntry file in archive.Entries) {
          if (file.FullName.EndsWith("/", StringComparison.Ordinal)) continue;
-         if (!file.FullName.StartsWith("PrismShade/", StringComparison.Ordinal)) throw new InvalidDataException("The package has an unexpected path.");
-         string relative = file.FullName.Substring("PrismShade/".Length);
+         if (!file.FullName.StartsWith("Dazed/", StringComparison.Ordinal)) throw new InvalidDataException("The package has an unexpected path.");
+         string relative = file.FullName.Substring("Dazed/".Length);
          bool known = relative == "manifest.json" || Required.Contains(relative, StringComparer.Ordinal);
          if (!known || !seen.Add(relative) || file.Length > 64L * 1024 * 1024) throw new InvalidDataException("The package has an invalid or duplicate file.");
          if (((file.ExternalAttributes >> 16) & 0xF000) == 0xA000) throw new InvalidDataException("The package contains a symbolic link.");
@@ -129,7 +129,7 @@ internal static class PrismShadeBootstrap
       Directory.CreateDirectory(staging);
       try {
          foreach (string relative in Required.Concat(new[] { "manifest.json" })) {
-            ZipArchiveEntry file = archive.GetEntry("PrismShade/" + relative);
+            ZipArchiveEntry file = archive.GetEntry("Dazed/" + relative);
             string path = Path.Combine(staging, relative.Replace('/', Path.DirectorySeparatorChar));
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             using (Stream input = file.Open())
@@ -168,7 +168,7 @@ internal static class PrismShadeBootstrap
       foreach (string file in Directory.GetFiles(previous, "*.ini")) {
          if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0) File.Copy(file, Path.Combine(staging, Path.GetFileName(file)), true);
       }
-      foreach (string folder in new[] { "prismshade-presets", "prismshade-shaders/Shaders/Community", "prismshade-shaders/Textures/Community", "prismshade-shaders/Licenses/Community" }) {
+      foreach (string folder in new[] { "dazed-presets", "dazed-shaders/Shaders/Community", "dazed-shaders/Textures/Community", "dazed-shaders/Licenses/Community" }) {
          string source = Path.Combine(previous, folder.Replace('/', Path.DirectorySeparatorChar));
          if (Directory.Exists(source)) CopyDirectory(source, Path.Combine(staging, folder.Replace('/', Path.DirectorySeparatorChar)));
       }

@@ -1,3 +1,3 @@
 @echo off
-title PrismShade - live step: trampoline only
+title Dazed - live step: trampoline only
 call "%~dp0run-live-elevated.cmd" buildonly

@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 class InteropPresenter;
 
@@ -212,7 +212,7 @@ public:
    void invalidate_weather_views() { weatherSystem_.invalidate_external_views(); }
    bool run_under_ui_weather_pre(ID3D11Texture2D *sceneColour, ID3D11Texture2D *depthTexture, float timeSeconds);
    bool run_under_ui_weather_post(ID3D11Texture2D *sceneColour, ID3D11Texture2D *depthTexture, float timeSeconds);
-   // Native D3D12 Neural Rendering (Turbo DLSS 5 NGX + Built-in AAA PrismNeural PBR).
+   // Native D3D12 Neural Rendering (Turbo DLSS 5 NGX + Built-in AAA DazedNeural PBR).
    void set_neural_settings(const OverlayNeuralSettings &settings) { neuralSettings_ = settings; }
    const OverlayNeuralSettings &neural_settings() const { return neuralSettings_; }
    bool neural_available() const;
@@ -229,7 +229,7 @@ public:
    bool paired_depth_ready() const { return pairedDepthSrv_ != nullptr; }
    bool depth_sampled_last_draw() const { return lastDepthSampled_; }
    // Whether the last draw actually issued the interpolated Present. With
-   // PrismShade effects on, each Present runs the effect chain, so the extra
+   // Dazed effects on, each Present runs the effect chain, so the extra
    // Present is skipped while one Present alone fills the frame budget.
    bool frame_generation_active() const { return lastInterpolated_; }
    // What the swapchain actually is. A menu laid out for one size and presented at
@@ -243,7 +243,7 @@ public:
    UINT window_height() const { return windowHeight_; }
    // The chain the engine attaches to, after initialize() has created it.
    IDXGISwapChain *swapchain() const { return swap_.Get(); }
-   // The engine's frame entry, resolved from PrismShadeEngine.dll by the overlay.
+   // The engine's frame entry, resolved from DazedEngine.dll by the overlay.
    using DrawFrameFn = int (*)(void *, void *, void *, void *, unsigned long long);
    void set_draw_frame(DrawFrameFn entry) { drawFrame_ = entry; }
    // Renders the engine chain into a private target (post-FX frame generation).
@@ -258,7 +258,7 @@ public:
    // not cross-fade over the composited frame.  The frame-generation extra
    // Present is skipped too: it could only repeat this frame, and a repeat is
    // a full pass for no new pixel.  It still draws the client colour and the
-   // PrismShade menu.  Set per pass from the stub-acknowledged feed state.
+   // Dazed menu.  Set per pass from the stub-acknowledged feed state.
    void set_under_ui(bool enabled) {
       if (underUi_ != enabled) {
          postFxPreviousValid_ = false;
@@ -298,9 +298,9 @@ public:
    // to the window at once and DWM shows the newest at its next composition,
    // which is how the window capture path, paced by the frames it receives,
    // keeps a frame from waiting a refresh before it is presented.
-   // `exposeDriverDepth` is false while PrismShade's own effects are on: the depth
+   // `exposeDriverDepth` is false while Dazed's own effects are on: the depth
    // attachment is left unbound then, so the driver's filter module has nothing
-   // to spend its depth passes on. PrismShade's effects still get the client's
+   // to spend its depth passes on. Dazed's effects still get the client's
    // surface through the add-on's own binding.
    bool draw(bool depthReady, bool waitForRefresh, bool exposeDriverDepth = true);
    bool check_color();
@@ -316,11 +316,11 @@ public:
       std::vector<std::uint8_t> &bgra, std::vector<float> &depth, UINT &width, UINT &height);
    // BGRA rows, top down, from any texture on this device - the recorder uses it
    // to read the overlay's own presented window, which is the only surface that
-   // carries PrismShade's effects.
+   // carries Dazed's effects.
    bool read_texture(ID3D11Texture2D *texture, std::vector<std::uint8_t> &bgra, UINT &width, UINT &height);
    ID3D11Device *device() const { return device_.Get(); }
    // The depth-stencil the overlay writes this frame, as a shader resource so
-   // the PrismShade add-on can bind it to the DEPTH semantic and effects sample it
+   // the Dazed add-on can bind it to the DEPTH semantic and effects sample it
    // directly instead of guessing which draw carried the game's own depth.
    ID3D11ShaderResourceView *depth_shader_view() const
    {
@@ -332,7 +332,7 @@ public:
       // depth the client just published. An effect that reads depth (a rim light,
       // an AO pass) would draw against the next frame and sit one edge off. The
       // mirror below keeps the pair on the same frame.
-      // While PrismShade's effects are on the driver attachment is withheld, so the
+      // While Dazed's effects are on the driver attachment is withheld, so the
       // held copy is no longer refreshed: handing it to an effect would blur
       // against the frame that was up when effects were switched on.  Effects
       // get the live surface; the held copy is the driver's timing, kept for
@@ -579,16 +579,16 @@ private:
          lastAccountedSequence_ = colorSequence_;
       }
    }
-   // One black pixel, sampled when no frame has arrived. PrismShade draws its menu
+   // One black pixel, sampled when no frame has arrived. Dazed draws its menu
    // through this swapchain, so the overlay presents even with nothing to show.
    Pointer<ID3D11Texture2D> blank_;
    Pointer<ID3D11ShaderResourceView> blankView_;
    // The previous captured frame, for the interpolated present.
    Pointer<ID3D11Texture2D> previousColor_;
    Pointer<ID3D11ShaderResourceView> previousColorView_;
-   // Post-effect targets for manual PrismShade rendering: the effect chain runs
+   // Post-effect targets for manual Dazed rendering: the effect chain runs
    // once into one of these, then the upscaler and frame-generation blend read
-   // the effected frames instead of re-running PrismShade on every Present.
+   // the effected frames instead of re-running Dazed on every Present.
    Pointer<ID3D11Texture2D> postFxTexture_[2];
    Pointer<ID3D11ShaderResourceView> postFxView_[2];
    Pointer<ID3D11RenderTargetView> postFxTarget_[2];
@@ -714,7 +714,7 @@ private:
    OverlayNeuralSettings neuralSettings_{};
 };
 
-// Cross-module handoff for the PrismShade add-on, which runs in this same process
+// Cross-module handoff for the Dazed add-on, which runs in this same process
 // but cannot see this object.  Returns the live depth view, or null once the
 // overlay is gone, so a stale add-on frame binds nothing rather than a dead
 // resource.

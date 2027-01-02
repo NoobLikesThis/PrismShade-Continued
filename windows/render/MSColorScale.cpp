@@ -7,7 +7,7 @@
 #include <thread>
 #include <vector>
 
-namespace prismshade::windows::colorscale {
+namespace dazed::windows::colorscale {
 namespace {
 
 struct Tap {
@@ -343,4 +343,4 @@ void resize(const std::uint8_t *source, std::uint32_t sourceWidth, std::uint32_t
    });
 }
 
-} // namespace prismshade::windows::colorscale
+} // namespace dazed::windows::colorscale

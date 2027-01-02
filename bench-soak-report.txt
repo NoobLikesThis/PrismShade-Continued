@@ -1,12 +1,12 @@
 ===== round 1 10/11/2026 15:49:55.64 ===== 
-PrismShade no-UAC bench 
+Dazed no-UAC bench 
 started 10/11/2026 15:49:55.65 
  
 ================================================================ 
 mode full 
 ================================================================ 
 BENCH target pid=58572 patch=1 seconds=12
-TARGET swapchain-section=Local\PrismShadeBenchSwapchain-58572 object=0x192b8156800
+TARGET swapchain-section=Local\DazedBenchSwapchain-58572 object=0x192b8156800
 TARGET color-view=ok
 TARGET vtable=00007FF84827A9E0 slot8=00007FF8481B2A20 head=48 89 5c 24 10 48 89 74 24 18 55 57 41 56 48 8d
 TARGET slot8-module=C:\Windows\SYSTEM32\dxgi.dll base=00007FF8481B0000 rva=0x2a20
@@ -85,7 +85,7 @@ bench exit=0
 mode buildonly 
 ================================================================ 
 BENCH target pid=57908 patch=1 seconds=12
-TARGET swapchain-section=Local\PrismShadeBenchSwapchain-57908 object=0x14a4d2a20b0
+TARGET swapchain-section=Local\DazedBenchSwapchain-57908 object=0x14a4d2a20b0
 TARGET color-view=ok
 TARGET vtable=00007FF84827A9E0 slot8=00007FF8481B2A20 head=48 89 5c 24 10 48 89 74 24 18 55 57 41 56 48 8d
 TARGET slot8-module=C:\Windows\SYSTEM32\dxgi.dll base=00007FF8481B0000 rva=0x2a20
@@ -163,7 +163,7 @@ bench exit=0
 mode decode 
 ================================================================ 
 BENCH target pid=63000 patch=1 seconds=12
-TARGET swapchain-section=Local\PrismShadeBenchSwapchain-63000 object=0x22a938c8a70
+TARGET swapchain-section=Local\DazedBenchSwapchain-63000 object=0x22a938c8a70
 TARGET color-view=ok
 TARGET vtable=00007FF84827A9E0 slot8=00007FF8481B2A20 head=48 89 5c 24 10 48 89 74 24 18 55 57 41 56 48 8d
 TARGET slot8-module=C:\Windows\SYSTEM32\dxgi.dll base=00007FF8481B0000 rva=0x2a20
@@ -241,7 +241,7 @@ bench exit=0
 mode notrampoline 
 ================================================================ 
 BENCH target pid=61912 patch=1 seconds=12
-TARGET swapchain-section=Local\PrismShadeBenchSwapchain-61912 object=0x226164bddb0
+TARGET swapchain-section=Local\DazedBenchSwapchain-61912 object=0x226164bddb0
 TARGET color-view=ok
 TARGET vtable=00007FF84827A9E0 slot8=00007FF8481B2A20 head=48 89 5c 24 10 48 89 74 24 18 55 57 41 56 48 8d
 TARGET slot8-module=C:\Windows\SYSTEM32\dxgi.dll base=00007FF8481B0000 rva=0x2a20
@@ -340,14 +340,14 @@ bench exit=0
  
 finished 10/11/2026 15:51:02.42 
 ===== round 2 10/11/2026 15:49:55.64 ===== 
-PrismShade no-UAC bench 
+Dazed no-UAC bench 
 started 10/11/2026 15:51:02.46 
  
 ================================================================ 
 mode full 
 ================================================================ 
 BENCH target pid=52480 patch=1 seconds=12
-TARGET swapchain-section=Local\PrismShadeBenchSwapchain-52480 object=0x187253ea320
+TARGET swapchain-section=Local\DazedBenchSwapchain-52480 object=0x187253ea320
 TARGET color-view=ok
 TARGET vtable=00007FF84827A9E0 slot8=00007FF8481B2A20 head=48 89 5c 24 10 48 89 74 24 18 55 57 41 56 48 8d
 TARGET slot8-module=C:\Windows\SYSTEM32\dxgi.dll base=00007FF8481B0000 rva=0x2a20
@@ -426,7 +426,7 @@ bench exit=0
 mode buildonly 
 ================================================================ 
 BENCH target pid=61276 patch=1 seconds=12
-TARGET swapchain-section=Local\PrismShadeBenchSwapchain-61276 object=0x179633a2d00
+TARGET swapchain-section=Local\DazedBenchSwapchain-61276 object=0x179633a2d00
 TARGET color-view=ok
 TARGET vtable=00007FF84827A9E0 slot8=00007FF8481B2A20 head=48 89 5c 24 10 48 89 74 24 18 55 57 41 56 48 8d
 TARGET slot8-module=C:\Windows\SYSTEM32\dxgi.dll base=00007FF8481B0000 rva=0x2a20
@@ -504,7 +504,7 @@ bench exit=0
 mode decode 
 ================================================================ 
 BENCH target pid=59592 patch=1 seconds=12
-TARGET swapchain-section=Local\PrismShadeBenchSwapchain-59592 object=0x151c091a330
+TARGET swapchain-section=Local\DazedBenchSwapchain-59592 object=0x151c091a330
 TARGET color-view=ok
 TARGET vtable=00007FF84827A9E0 slot8=00007FF8481B2A20 head=48 89 5c 24 10 48 89 74 24 18 55 57 41 56 48 8d
 TARGET slot8-module=C:\Windows\SYSTEM32\dxgi.dll base=00007FF8481B0000 rva=0x2a20
@@ -582,7 +582,7 @@ bench exit=0
 mode notrampoline 
 ================================================================ 
 BENCH target pid=36216 patch=1 seconds=12
-TARGET swapchain-section=Local\PrismShadeBenchSwapchain-36216 object=0x2619637d270
+TARGET swapchain-section=Local\DazedBenchSwapchain-36216 object=0x2619637d270
 TARGET color-view=ok
 TARGET vtable=00007FF84827A9E0 slot8=00007FF8481B2A20 head=48 89 5c 24 10 48 89 74 24 18 55 57 41 56 48 8d
 TARGET slot8-module=C:\Windows\SYSTEM32\dxgi.dll base=00007FF8481B0000 rva=0x2a20

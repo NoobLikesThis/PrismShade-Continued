@@ -1,8 +1,8 @@
 {
    "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-   "productName": "PrismShade",
+   "productName": "Dazed",
    "version": "0.3.0",
-   "identifier": "io.github.prism-shader.prismshade-windows",
+   "identifier": "io.github.sucaline.dazed",
    "build": {
       "beforeDevCommand": "npm run dev",
       "beforeBuildCommand": "npm run build",
@@ -13,7 +13,7 @@
       "windows": [
          {
             "label": "main",
-            "title": "PrismShade",
+            "title": "Dazed",
             "width": 1180,
             "height": 760,
             "minWidth": 940,
@@ -32,8 +32,8 @@
       "active": true,
       "targets": ["nsis"],
       "category": "Utility",
-      "copyright": "PrismShade devs",
-      "shortDescription": "PrismShade launcher for Windows",
+      "copyright": "Dazed devs",
+      "shortDescription": "Dazed launcher for Windows",
       "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico", "icons/icon.png"],
       "windows": {
          "nsis": {

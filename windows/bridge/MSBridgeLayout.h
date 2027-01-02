@@ -176,11 +176,11 @@ inline constexpr std::uintptr_t kUnderUiAck = 0x1E60;    // u64: 0/1
 // Overlay heartbeat in GetTickCount64() milliseconds while under-UI is on;
 // the stub stops grading when it goes stale (overlay killed or crashed).
 inline constexpr std::uintptr_t kUnderUiHeartbeat = 0x1E68; // u64: ms
-// The active PrismShadeColor look, written by the overlay from its saved preset
+// The active DazedColor look, written by the overlay from its saved preset
 // and read by the stub's under-UI pass: saturation, contrast, exposure,
 // sharpness, vignette (5 x f32).
 inline constexpr std::uintptr_t kUnderUiParams = 0x1E70; // 5 x f32
-// In-client scene effect module API published by PrismShadeSceneFx.dll into
+// In-client scene effect module API published by DazedSceneFx.dll into
 // this bridge page: [0] magic 0x50534658, [1] set_device, [2] grade,
 // [3] release, [4] shutdown, [5] uses_depth, [6] ready (0 loading, 1 ready,
 // 2 failed), [7] status, [8..15] reserved.

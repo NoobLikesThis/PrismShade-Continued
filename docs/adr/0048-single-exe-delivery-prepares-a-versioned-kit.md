@@ -19,7 +19,7 @@ under LocalAppData. Serialize preparation with a file lock and stage before repl
 cache. Preserve presets, INI settings and installed community effects during repair and
 updates. Keep earlier payload versions available rather than replacing running binaries.
 
-Start the existing launcher with an explicit `PRISMSHADE_BUNDLED_KIT` environment value.
+Start the existing launcher with an explicit `DAZED_BUNDLED_KIT` environment value.
 The launcher validates that kit, uses it for the session, and skips folder selection in
 onboarding. This changes delivery only; it does not change capture, the runtime loader,
 watcher startup policy or the ordinary game's launch behavior.

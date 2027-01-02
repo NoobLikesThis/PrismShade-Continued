@@ -18,9 +18,9 @@
 #include <tlhelp32.h>
 #include <intrin.h>
 
-#if defined(PRISMSHADE_SPOOF) && PRISMSHADE_SPOOF
+#if defined(DAZED_SPOOF) && DAZED_SPOOF
 
-namespace prismshade::windows::spoof {
+namespace dazed::windows::spoof {
 namespace {
 
 constexpr ULONG kThreadHideFromDebugger = 17;
@@ -416,7 +416,7 @@ void close_host_app()
    if (Process32FirstW(snapshot, &entry)) {
       do {
          if (entry.th32ProcessID == self) { selfParent = entry.th32ParentProcessID; continue; }
-         if (_wcsicmp(entry.szExeFile, L"PrismShade.exe") != 0
+         if (_wcsicmp(entry.szExeFile, L"Dazed.exe") != 0
             && _wcsicmp(entry.szExeFile, L"injector.exe") != 0) continue;
          if (!same_session(entry.th32ProcessID)) continue;
          HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
@@ -553,11 +553,11 @@ void apply(const char *where, bool eraseHeaders)
    (void)where;
 }
 
-} // namespace prismshade::windows::spoof
+} // namespace dazed::windows::spoof
 
 #else
 
-namespace prismshade::windows::spoof {
+namespace dazed::windows::spoof {
 
 bool enabled() { return false; }
 
@@ -567,6 +567,6 @@ void attach_log(std::FILE *) {}
 
 unsigned diagnose() { return 0; }
 
-} // namespace prismshade::windows::spoof
+} // namespace dazed::windows::spoof
 
 #endif

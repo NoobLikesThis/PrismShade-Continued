@@ -8,7 +8,7 @@
 // The depth sidecar of a recording: a header, then one record per captured frame.
 // Same shape as the macOS file (MSCaptureFormat.h) so a take made on either
 // platform reads with the same code, with the codec in MSDepthCodec.
-namespace prismshade::windows::recording {
+namespace dazed::windows::recording {
 
 struct Header {
    std::uint32_t frameWidth = 0;
@@ -34,4 +34,4 @@ bool write_frame(std::FILE *file, const FrameRecord &frame, const std::uint8_t *
 // is cut short - a recording the machine was closed on ends exactly there.
 int read_frame(std::FILE *file, FrameRecord &frame, std::vector<std::uint8_t> &encoded);
 
-} // namespace prismshade::windows::recording
+} // namespace dazed::windows::recording

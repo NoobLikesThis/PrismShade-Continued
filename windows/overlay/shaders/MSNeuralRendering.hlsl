@@ -1,4 +1,4 @@
-// PrismShade Native D3D12 Neural Rendering & AAA PrismNeural PBR Shaders (SM 6.5)
+// Dazed Native D3D12 Neural Rendering & AAA DazedNeural PBR Shaders (SM 6.5)
 //
 // Pipeline A — Turbo Native DLSS 5 (NGX Feature 18):
 //   1. EncodeWorkingInput        - Area/foveated downsample + depth-normal micro-conditioning +
@@ -6,16 +6,16 @@
 //   2. ComposeDepthBilateral     - Joint depth+luma bilateral Lighting+Colour / Matched Residual +
 //                                  reversible HDR decode + RCAS edge finish
 //
-// Pipeline B — Built-in PrismNeural PBR (Universal GPU, zero external DLLs, <1.2 ms @ 1080p):
+// Pipeline B — Built-in DazedNeural PBR (Universal GPU, zero external DLLs, <1.2 ms @ 1080p):
 //   3. EstimateSceneLighting     - 1-group auto dominant key-light, sky ambient & ground bounce
-//   4. PrismNeuralLightField     - Half-res metric view-space normals + micro-bump + PBR material
+//   4. DazedNeuralLightField     - Half-res metric view-space normals + micro-bump + PBR material
 //                                  classifier + directional soft cast shadows + 18-tap GTAO & SSGI
 //                                  bounce + GGX clearcoat/metallic reflections + SSS + cloth sheen
-//   5. PrismNeuralTemporal       - Half-res exact MV-reprojected 3x3 variance-clamped temporal
+//   5. DazedNeuralTemporal       - Half-res exact MV-reprojected 3x3 variance-clamped temporal
 //                                  accumulation + Karis bright-pass extraction
 //   6. BloomDownsampleKaris      - 13-tap Jimenez/Karis firefly-free pyramid downsample
 //   7. BloomUpsampleTent         - 9-tap tent upsample + Mie atmospheric scatter + warm halation
-//   8. PrismNeuralComposite      - Full-res depth-guided bilateral upsample + micro-material PBR +
+//   8. DazedNeuralComposite      - Full-res depth-guided bilateral upsample + micro-material PBR +
 //                                  volumetric light-wrap + AgX cinematic highlight rolloff + RCAS
 
 cbuffer NeuralConstants : register(b0)
@@ -718,12 +718,12 @@ void BuildScenePyramid(uint3 dtid : SV_DispatchThreadID)
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 4: PrismNeuralLightField v3 (Hierarchical Micro+Macro Pyramid GI +
+// Kernel 4: DazedNeuralLightField v3 (Hierarchical Micro+Macro Pyramid GI +
 //           True Direct Sun vs Indirect Sky-Dome Re-Lighting + Long PCSS Cast
 //           Shadows + 3D Convex Bevels + Satin Contact Reflections + Hair SSS)
 // ---------------------------------------------------------------------------
 [numthreads(8, 8, 1)]
-void PrismNeuralLightField(uint3 dtid : SV_DispatchThreadID)
+void DazedNeuralLightField(uint3 dtid : SV_DispatchThreadID)
 {
    if (dtid.x >= gWorkWidth || dtid.y >= gWorkHeight) return;
 
@@ -1118,11 +1118,11 @@ void PrismNeuralLightField(uint3 dtid : SV_DispatchThreadID)
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 5: PrismNeuralTemporal (Half-Res Multi-Frame Converged Temporal
+// Kernel 5: DazedNeuralTemporal (Half-Res Multi-Frame Converged Temporal
 //           Filter + Karis Bright-Pass Extraction for Volumetric Mie Bloom)
 // ---------------------------------------------------------------------------
 [numthreads(8, 8, 1)]
-void PrismNeuralTemporal(uint3 dtid : SV_DispatchThreadID)
+void DazedNeuralTemporal(uint3 dtid : SV_DispatchThreadID)
 {
    if (dtid.x >= gWorkWidth || dtid.y >= gWorkHeight) return;
 
@@ -1286,11 +1286,11 @@ void BloomUpsampleTent(uint3 dtid : SV_DispatchThreadID)
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 8: PrismNeuralComposite (Full-Res Depth-Bilateral PBR + Volumetric
+// Kernel 8: DazedNeuralComposite (Full-Res Depth-Bilateral PBR + Volumetric
 //           Light Wrap + Micro-Material Detail + AgX Filmic + RCAS)
 // ---------------------------------------------------------------------------
 [numthreads(8, 8, 1)]
-void PrismNeuralComposite(uint3 dtid : SV_DispatchThreadID)
+void DazedNeuralComposite(uint3 dtid : SV_DispatchThreadID)
 {
    if (dtid.x >= gFullWidth || dtid.y >= gFullHeight) return;
 

@@ -2,7 +2,7 @@
 
 #include <cstddef>
 
-// In-memory effect source patching (ported from PrismShade macOS MSEffectPatch).
+// In-memory effect source patching (ported from Dazed macOS MSEffectPatch).
 //
 // Matches upstream community .fx files by SHA-256 and applies verified engine
 // patches in memory before preprocessing — community shader files on disk are

@@ -1,11 +1,11 @@
-PrismShade no-UAC bench 
+Dazed no-UAC bench 
 started 19/11/2026 18:55:18.19 
  
 ================================================================ 
 mode full 
 ================================================================ 
 BENCH target pid=4256 patch=1 seconds=12
-TARGET swapchain-section=Local\PrismShadeBenchSwapchain-4256 object=0x1ae52829810
+TARGET swapchain-section=Local\DazedBenchSwapchain-4256 object=0x1ae52829810
 TARGET color-view=ok
 TARGET vtable=00007FFB547642A0 slot8=00007FFB546984C0 head=48 89 5c 24 10 48 89 74 24 18 55 57 41 56 48 8d
 TARGET slot8-module=C:\WINDOWS\SYSTEM32\dxgi.dll base=00007FFB54690000 rva=0x84c0
@@ -201,7 +201,7 @@ bench exit=0
 mode buildonly 
 ================================================================ 
 BENCH target pid=138484 patch=1 seconds=12
-TARGET swapchain-section=Local\PrismShadeBenchSwapchain-138484 object=0x1c684f9b2f0
+TARGET swapchain-section=Local\DazedBenchSwapchain-138484 object=0x1c684f9b2f0
 TARGET color-view=ok
 TARGET vtable=00007FFB547642A0 slot8=00007FFB546984C0 head=48 89 5c 24 10 48 89 74 24 18 55 57 41 56 48 8d
 TARGET slot8-module=C:\WINDOWS\SYSTEM32\dxgi.dll base=00007FFB54690000 rva=0x84c0
@@ -402,7 +402,7 @@ bench exit=0
 mode decode 
 ================================================================ 
 BENCH target pid=140480 patch=1 seconds=12
-TARGET swapchain-section=Local\PrismShadeBenchSwapchain-140480 object=0x245c1ea9840
+TARGET swapchain-section=Local\DazedBenchSwapchain-140480 object=0x245c1ea9840
 TARGET color-view=ok
 TARGET vtable=00007FFB547642A0 slot8=00007FFB546984C0 head=48 89 5c 24 10 48 89 74 24 18 55 57 41 56 48 8d
 TARGET slot8-module=C:\WINDOWS\SYSTEM32\dxgi.dll base=00007FFB54690000 rva=0x84c0
@@ -600,7 +600,7 @@ bench exit=0
 mode notrampoline 
 ================================================================ 
 BENCH target pid=117820 patch=1 seconds=12
-TARGET swapchain-section=Local\PrismShadeBenchSwapchain-117820 object=0x25bc10e8750
+TARGET swapchain-section=Local\DazedBenchSwapchain-117820 object=0x25bc10e8750
 TARGET color-view=ok
 TARGET vtable=00007FFB547642A0 slot8=00007FFB546984C0 head=48 89 5c 24 10 48 89 74 24 18 55 57 41 56 48 8d
 TARGET slot8-module=C:\WINDOWS\SYSTEM32\dxgi.dll base=00007FFB54690000 rva=0x84c0

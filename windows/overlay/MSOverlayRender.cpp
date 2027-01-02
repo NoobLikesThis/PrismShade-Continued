@@ -9,7 +9,7 @@
 #include <cstring>
 #include <dxgi1_4.h>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 static DXGI_FORMAT color_format(TextureFormat format)
 {
@@ -228,17 +228,17 @@ ID3D11ShaderResourceView *overlay_depth_shader_view()
    return gLive->depth_shader_view();
 }
 
-// PrismShade is loaded into this process, so its add-on can resolve this export and
+// Dazed is loaded into this process, so its add-on can resolve this export and
 // bind the depth the overlay just wrote to the DEPTH semantic.
-extern "C" __declspec(dllexport) void *PrismShadeOverlayDepthView()
+extern "C" __declspec(dllexport) void *DazedOverlayDepthView()
 {
    return overlay_depth_shader_view();
 }
 
 // Whether that view is the client's own shared surface rather than a reconstructed
-// fallback. The add-on binds it first when it is: PrismShade's generic depth can hold a
+// fallback. The add-on binds it first when it is: Dazed's generic depth can hold a
 // copy from before the overlay withheld the attachment, which reads as no depth.
-extern "C" __declspec(dllexport) int PrismShadeOverlayDepthShared()
+extern "C" __declspec(dllexport) int DazedOverlayDepthShared()
 {
    // The contract is whether the view is the client's own shared surface, so
    // ask about that surface and not about any depth view existing.
@@ -272,7 +272,7 @@ bool OverlayRender::initialize(HWND window, std::uint64_t adapter, bool allowInt
    }
    // Window capture passes no adapter, and D3D11CreateDevice(nullptr) takes the
    // first one - on a hybrid laptop that is the integrated GPU, so the whole
-   // overlay and every PrismShade effect ran on the iGPU while the game rendered on
+   // overlay and every Dazed effect ran on the iGPU while the game rendered on
    // the discrete card.  A 4060 machine reported 2 FPS for exactly that.  The
    // adapter with the most dedicated memory is the discrete one on every laptop
    // this ships to.
@@ -327,7 +327,7 @@ bool OverlayRender::initialize(HWND window, std::uint64_t adapter, bool allowInt
       // picture, which is the softness that reads as low quality.
       description.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
       description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-      // PrismShade needs the HWND to register its settings-menu input handler.
+      // Dazed needs the HWND to register its settings-menu input handler.
       if (!succeeded(factory2->CreateSwapChainForHwnd(device_.Get(), window, &description, nullptr,
          nullptr, swap_.GetAddressOf()))) return false;
       factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
@@ -531,19 +531,19 @@ P ps(V input) {
    const D3D_SHADER_MACRO depthOnlyMacros[] = {
       {"DEPTH_ONLY", "1"}, {nullptr, nullptr}};
    constexpr UINT kCompileFlags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
-   if (!succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", nullptr, nullptr, "vs", "vs_5_0",
+   if (!succeeded(D3DCompile(source, std::strlen(source), "Dazed overlay", nullptr, nullptr, "vs", "vs_5_0",
       kCompileFlags, 0, vertexCode.GetAddressOf(), errors.GetAddressOf()))
-      || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", nullptr, nullptr, "ps", "ps_5_0",
+      || !succeeded(D3DCompile(source, std::strlen(source), "Dazed overlay", nullptr, nullptr, "ps", "ps_5_0",
          kCompileFlags, 0, pixelCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
-      || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", pointMacros, nullptr, "ps", "ps_5_0",
+      || !succeeded(D3DCompile(source, std::strlen(source), "Dazed overlay", pointMacros, nullptr, "ps", "ps_5_0",
          kCompileFlags, 0, pixelPointCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
-      || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", pointDepthMacros, nullptr, "ps", "ps_5_0",
+      || !succeeded(D3DCompile(source, std::strlen(source), "Dazed overlay", pointDepthMacros, nullptr, "ps", "ps_5_0",
          kCompileFlags, 0, pixelPointDepthCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
-      || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", finalMacros, nullptr, "ps", "ps_5_0",
+      || !succeeded(D3DCompile(source, std::strlen(source), "Dazed overlay", finalMacros, nullptr, "ps", "ps_5_0",
          kCompileFlags, 0, pixelFinalCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
-      || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", depthOnlyMacros, nullptr, "ps", "ps_5_0",
+      || !succeeded(D3DCompile(source, std::strlen(source), "Dazed overlay", depthOnlyMacros, nullptr, "ps", "ps_5_0",
          kCompileFlags, 0, pixelDepthOnlyCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
-      || !succeeded(D3DCompile(kMotionVectorSource, std::strlen(kMotionVectorSource), "PrismShade motion vectors",
+      || !succeeded(D3DCompile(kMotionVectorSource, std::strlen(kMotionVectorSource), "Dazed motion vectors",
          nullptr, nullptr, "ps", "ps_5_0", kCompileFlags, 0,
          mvPixelCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))) return false;
    if (!succeeded(device_->CreateVertexShader(vertexCode->GetBufferPointer(), vertexCode->GetBufferSize(), nullptr, vertex_.GetAddressOf()))
@@ -866,10 +866,10 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    if (width == 0 || height == 0 || width > 16384 || height > 16384) return false;
    // The swap chain stays at the game window's own resolution. Asking for a
    // larger output height switches on the 5-tap sharpening pass at this
-   // resolution instead of rendering every PrismShade effect at 1.78x the pixels
+   // resolution instead of rendering every Dazed effect at 1.78x the pixels
    // and stretching the result back down through Present. The window is never
    // larger than the game's client area, so this keeps the final pass and
-   // PrismShade at the same size as the source (and as the paired depth target).
+   // Dazed at the same size as the source (and as the paired depth target).
    const bool sharpenRequested = renderHeight != 0 && renderHeight <= 16384;
    UINT widthUsed = width;
    UINT heightUsed = height;
@@ -3133,7 +3133,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    const bool interop = interop_active();
    if (interop) begin_interop_frame();
    if (interop && !interopPending_) return false;
-   // PrismShade draws its menu through this swapchain, so a session with no colour yet
+   // Dazed draws its menu through this swapchain, so a session with no colour yet
    // still has to present. One black pixel stands in until a frame arrives.
    if (!output_) return false;
    const bool ringColour = acquire_ring_color();
@@ -3265,7 +3265,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    depthFresh_ = depthReady;
    exposeDepth_ = exposeDriverDepth;
    // The copy runs whenever a producer exists, even while the attachment is
-   // withheld: PrismShade must sample a private surface, never the client's live
+   // withheld: Dazed must sample a private surface, never the client's live
    // one, which it writes at the same time.
    const bool haveShared = depthReady && sharedDepthSrv_ != nullptr;
    // Keep the previous depth when a paired client depth was imported; only
@@ -3282,7 +3282,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // Validate the depth the effects are about to sample, on the GPU.  The probe
    // sets its own targets, viewport and shaders and unbinds them again, so the
    // frame's own setup below overwrites whatever it left behind.
-   // The picker is the same one PrismShade's effects use: the client's shared
+   // The picker is the same one Dazed's effects use: the client's shared
    // surface when one has ever been published, the uploaded take otherwise.
    //
    // It used to re-decide per frame, and a frame that missed the producer's key
@@ -3443,7 +3443,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // The depth attachment stays bound even when no take has arrived: the driver's
    // post-processing looks for a depth surface on the pipeline when the frame is
    // presented, and an unbound one reads as "this application has no depth".
-   // It is unbound on purpose while PrismShade's effects are on.
+   // It is unbound on purpose while Dazed's effects are on.
    // Bound for the draw on both paths.  When the driver's copy is withheld the
    // attachment is unbound before Present instead - but the shader's SV_Depth
    // still has to land somewhere, because the add-on samples exactly this
@@ -3501,7 +3501,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       float sharpenX = 0.0f;
       float sharpenY = 0.0f;
       if (mode == 0) {
-         // Raw PrismShade input: resample to output size, no upscale sharpening.
+         // Raw Dazed input: resample to output size, no upscale sharpening.
          sharpenY = downscale_ ? 1.0f : 0.0f;
       } else if (mode == 1) {
          sharpenX = ((upscale_ || sharpenOutput_) && !downscale_) ? 1.0f : 0.0f;
@@ -3826,7 +3826,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    }
 
    set_blend(0.0f, sampleDepth, 1);
-   // PrismShade's Generic Depth add-on builds its candidate list from the draws
+   // Dazed's Generic Depth add-on builds its candidate list from the draws
    // that touch a depth-stencil, and copies a candidate before clear operations
    // or fullscreen draws.  One fullscreen triangle writing SV_Depth is invisible
    // to that heuristic and gets copied before it ever writes, which is why depth
@@ -3839,7 +3839,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    lastDepthCopied_ = depthCopied;
    lastDepthBands_ = 0;
    // The bands exist for the driver's Generic Depth discovery only. While
-   // PrismShade's effects are on the attachment is withheld and the add-on binds
+   // Dazed's effects are on the attachment is withheld and the add-on binds
    // our depth view directly, so thirty-two fullscreen draws are pure cost - and
    // on a machine whose shared depth is rejected they ran every frame, which is
    // the 2 FPS report. Bands are now reserved for an exposed attachment with a
@@ -3878,7 +3878,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          ++lastDepthBands_;
       }
    }
-   // The driver only reads a depth attachment at Present; with PrismShade's effects
+   // The driver only reads a depth attachment at Present; with Dazed's effects
    // on it is withheld here, after the shader has filled it.
    if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
    // Frame generation's other half: keep this frame's colour as the previous
@@ -3909,7 +3909,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          } catch (...) {
          }
       }
-      // No D3D11 swapchain in bridge mode: PrismShadeDrawFrame cannot draw into
+      // No D3D11 swapchain in bridge mode: DazedDrawFrame cannot draw into
       // its backbuffer, so the raw pass already in the ring target is presented
       // with the menu on the separate UI target.
       draw_menu_to_ui();

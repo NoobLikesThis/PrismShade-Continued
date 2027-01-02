@@ -10,8 +10,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = 'C:\Users\Kai\Windows-prism-shade'
-$tool = Join-Path $root 'windows\build-msvc\artifacts\prismshade-injector.exe'
-$stub = Join-Path $root 'windows\build-msvc\artifacts\PrismShadeDepthStub.dll'
+$tool = Join-Path $root 'windows\build-msvc\artifacts\dazed-injector.exe'
+$stub = Join-Path $root 'windows\build-msvc\artifacts\DazedDepthStub.dll'
 $launched = $null
 
 if ($ClientPid -eq 0) {
@@ -37,8 +37,8 @@ if ($Probe) {
    Write-Output "probe pid=$ClientPid"
    $log = Join-Path $root 'offsets-probe.log'
    Remove-Item $log -Force -ErrorAction SilentlyContinue
-   $env:PRISMSHADE_WRAPPER_SCAN = '2'
-   Remove-Item Env:PRISMSHADE_SCAN_ONLY -ErrorAction SilentlyContinue
+   $env:DAZED_WRAPPER_SCAN = '2'
+   Remove-Item Env:DAZED_SCAN_ONLY -ErrorAction SilentlyContinue
    # The injector writes DEBUG lines to stderr; Stop would abort the probe on the
    # first one, so the redirect owns the run instead of the error preference.
    $ErrorActionPreference = 'Continue'
@@ -46,7 +46,7 @@ if ($Probe) {
    $probeExit = $LASTEXITCODE
    $ErrorActionPreference = 'Stop'
    Write-Output "probe exit=$probeExit"
-   Remove-Item Env:PRISMSHADE_WRAPPER_SCAN -ErrorAction SilentlyContinue
+   Remove-Item Env:DAZED_WRAPPER_SCAN -ErrorAction SilentlyContinue
    Get-Content $log -ErrorAction SilentlyContinue |
       Where-Object { $_ -match 'wrapper|present|stamp|client=' } |
       ForEach-Object { "PROBE $_" }

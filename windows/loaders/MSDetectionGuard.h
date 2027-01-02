@@ -15,7 +15,7 @@
 // disguised section view makes each code section's pages private, so a section
 // at or over that floor is the shape that gets the client killed.  The loader
 // refuses that image before it can be scanned and reports error code 69.
-namespace prismshade::windows::detection {
+namespace dazed::windows::detection {
 
 inline constexpr std::uint32_t kExitCode = 69;
 inline constexpr std::size_t kExecutableFloor = 0xA000;
@@ -67,4 +67,4 @@ inline bool image_executable_over_floor(const std::uint8_t *file, std::size_t si
    return over;
 }
 
-} // namespace prismshade::windows::detection
+} // namespace dazed::windows::detection

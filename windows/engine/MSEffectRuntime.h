@@ -12,7 +12,7 @@
 
 // The Direct3D 11 render half: builds compiled effects into device resources,
 // keeps their textures, samplers, constant buffers and pass state, applies
-// PrismShade presets, and runs enabled techniques on the frame the host supplies.
+// Dazed presets, and runs enabled techniques on the frame the host supplies.
 //
 // The host owns the device, the swap chain and the present call. It hands this
 // runtime the colour texture that was just presented and, when it has one, the
@@ -102,7 +102,7 @@ struct MSEffectRuntimeSettings {
    uint32_t color_format = 87;
    uint32_t color_space = 1;
    uint32_t color_bit_depth = 8;
-   // PrismShade's Performance Mode: initialised uniforms become constants.
+   // Dazed's Performance Mode: initialised uniforms become constants.
    bool performance_mode = false;
    // Only compile effects named in the preset; the rest of the installed
    // library loads on demand when the menu asks for it.
@@ -122,14 +122,14 @@ public:
 
    void set_settings(MSEffectRuntimeSettings settings);
    MSEffectRuntimeSettings settings() const;
-   // PrismShade's Performance Mode switch: the next effect load folds initialised
+   // Dazed's Performance Mode switch: the next effect load folds initialised
    // uniforms into constants.
    void set_performance_mode(bool enabled);
    // Fast startup switch: the next effect load compiles only the active preset's
    // effect files when enabled.
    void set_skip_loading_disabled_effects(bool enabled);
    // Reads [GENERAL] EffectSearchPaths, TextureSearchPaths, PresetPath,
-   // PreprocessorDefinitions and PerformanceMode from a PrismShadeEngine.ini, resolving
+   // PreprocessorDefinitions and PerformanceMode from a DazedEngine.ini, resolving
    // relative paths against the file's folder.
    bool load_settings_ini(const std::filesystem::path &path, std::string *errors = nullptr);
 
@@ -166,7 +166,7 @@ public:
    void set_clip_planes(float near_plane, float far_plane);
    void clip_planes(float *near_plane, float *far_plane) const;
 
-   // PrismShadeRealDepth (default off) and PrismShadeMeasuredFov (default on),
+   // DazedRealDepth (default off) and DazedMeasuredFov (default on),
    // also read from the preset's unnamed section.
    void set_real_depth(bool enabled);
    bool real_depth() const;

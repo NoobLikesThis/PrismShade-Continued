@@ -5,17 +5,17 @@
 #include <filesystem>
 #include <share.h>
 
-#ifndef PRISMSHADE_BUILD_ID
-#define PRISMSHADE_BUILD_ID "development"
+#ifndef DAZED_BUILD_ID
+#define DAZED_BUILD_ID "development"
 #endif
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 inline std::filesystem::path fallback_logs()
 {
    wchar_t local[32768]{};
    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, 32768);
-   return length != 0 && length < 32768 ? std::filesystem::path(local) / L"PrismShade/Logs" : std::filesystem::path{};
+   return length != 0 && length < 32768 ? std::filesystem::path(local) / L"Dazed/Logs" : std::filesystem::path{};
 }
 
 inline std::filesystem::path module_directory(LPCWSTR address)
@@ -50,7 +50,7 @@ public:
          file_ = _wfsopen(file.c_str(), L"a", _SH_DENYNO);
          if (file_) { path_ = file; setvbuf(file_, nullptr, _IONBF, 0); break; }
       }
-      if (file_) std::fprintf(file_, "BUILD %s process=%lu\n", PRISMSHADE_BUILD_ID, GetCurrentProcessId());
+      if (file_) std::fprintf(file_, "BUILD %s process=%lu\n", DAZED_BUILD_ID, GetCurrentProcessId());
    }
    ~ProcessLog() { if (file_) std::fclose(file_); }
    ProcessLog(const ProcessLog &) = delete;

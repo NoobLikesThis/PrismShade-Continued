@@ -46,7 +46,7 @@
 #include "MSProtectData.h"
 #endif
 
-namespace prismshade::windows::protect {
+namespace dazed::windows::protect {
 
 namespace detail {
 
@@ -277,7 +277,7 @@ inline const char *build_tag() noexcept
 #endif
 }
 
-} // namespace prismshade::windows::protect
+} // namespace dazed::windows::protect
 
 // MS_STR(id, "literal") — a context-sensitive string that never appears in the
 // binary. The result points at a thread-local buffer owned by the call site, so
@@ -285,8 +285,8 @@ inline const char *build_tag() noexcept
 // call that re-enters the same macro expansion.
 #if MS_PROTECT_ENABLED
 #define MS_STR(id, literal)                                                                                            \
-   (::prismshade::windows::protect::detail::string_literal<                                                           \
-      static_cast<::prismshade::windows::protect::detail::id_type>(id), sizeof(literal)>())
+   (::dazed::windows::protect::detail::string_literal<                                                           \
+      static_cast<::dazed::windows::protect::detail::id_type>(id), sizeof(literal)>())
 #else
 #define MS_STR(id, literal) (literal)
 #endif
@@ -296,7 +296,7 @@ inline const char *build_tag() noexcept
 // protection is on. It must be a plain integer literal.
 #if MS_PROTECT_ENABLED
 #define MS_IMM(id, value)                                                                                              \
-   (::prismshade::windows::protect::detail::immediate<static_cast<::prismshade::windows::protect::detail::id_type>(id)>())
+   (::dazed::windows::protect::detail::immediate<static_cast<::dazed::windows::protect::detail::id_type>(id)>())
 #else
 #define MS_IMM(id, value) (value)
 #endif
@@ -307,8 +307,8 @@ inline const char *build_tag() noexcept
 // initialisation, where the generated table may not be ready yet.
 #if MS_PROTECT_ENABLED
 #define MS_WSTR(id, literal)                                                                                           \
-   (::prismshade::windows::protect::detail::wide_literal<                                                              \
-      static_cast<::prismshade::windows::protect::detail::id_type>(id), sizeof(literal) / sizeof(wchar_t)>())
+   (::dazed::windows::protect::detail::wide_literal<                                                              \
+      static_cast<::dazed::windows::protect::detail::id_type>(id), sizeof(literal) / sizeof(wchar_t)>())
 #else
 #define MS_WSTR(id, literal) (literal)
 #endif

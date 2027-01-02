@@ -7,7 +7,7 @@
 #include <cstring>
 #include <vector>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 namespace {
 
@@ -685,4 +685,4 @@ bool WeatherSystem::apply_post_fx(ID3D11Device *device, ID3D11DeviceContext *con
    return true;
 }
 
-} // namespace prismshade::windows
+} // namespace dazed::windows

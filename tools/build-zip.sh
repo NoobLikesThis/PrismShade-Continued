@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build a distributable zip for testers from macOS.
-# Produces: out/PrismShade-Windows-x64.zip
+# Produces: out/Dazed-Windows-x64.zip
 #
 # Requirements:
 #   brew install mingw-w64 p7zip
@@ -15,7 +15,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LAUNCHER="$ROOT/launcher"
 ARTIFACTS="$ROOT/out/mingw-check/artifacts"
 OUT="$ROOT/out"
-ZIP_DIR="$OUT/zip-staging/PrismShade"
+ZIP_DIR="$OUT/zip-staging/Dazed"
 TARGET="x86_64-pc-windows-gnu"
 BUILD_ID="$(date -u +%Y%m%dT%H%M%SZ)-hybrid-ui"
 
@@ -44,20 +44,20 @@ fi
 KIT_FILES=(
    "injector.exe"
    "overlay.exe"
-   "PrismShadeRuntime.dll"
-   "prismshade-render.exe"
-   "prismshade-injector.exe"
-   "prismshade-depth.exe"
-   "prismshade-depth-host.exe"
-   "PrismShadeLoaderControl.dll"
-   "PrismShadeLoaderReject.dll"
-   "PrismShade.addon"
-   "PrismShadeEngine.dll"
+   "DazedRuntime.dll"
+   "dazed-render.exe"
+   "dazed-injector.exe"
+   "dazed-depth.exe"
+   "dazed-depth-host.exe"
+   "DazedLoaderControl.dll"
+   "DazedLoaderReject.dll"
+   "Dazed.addon"
+   "DazedEngine.dll"
    "dxgi.dll"
    # The image the depth supervisor maps and the producer the mapper delivers.
    # verify_distribution requires both, so a kit without them cannot pass.
    "graphics_cache.dll"
-   "PrismShadeProducer.dll"
+   "DazedProducer.dll"
 )
 
 echo "==> building current Windows kit ($BUILD_ID)"
@@ -67,12 +67,12 @@ ctest --test-dir "$OUT/host-tests" --output-on-failure
 cmake -S "$ROOT/windows" -B "$OUT/mingw-check" \
    -DCMAKE_TOOLCHAIN_FILE="$ROOT/windows/cmake/mingw-x64.cmake" \
    -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
-   -DPRISMSHADE_WINDOWS_OVERLAY_NAME=overlay.exe -DPRISMSHADE_BUILD_ID="$BUILD_ID"
+   -DDAZED_WINDOWS_OVERLAY_NAME=overlay.exe -DDAZED_BUILD_ID="$BUILD_ID"
 cmake --build "$OUT/mingw-check" --parallel 4 --target \
-   injector overlay PrismShadeRuntime prismshade-render prismshade-injector prismshade-depth \
-   prismshade-depth-host PrismShadeLoaderControl PrismShadeLoaderReject PrismShadeAddon PrismShadeDxgiProxy \
-   PrismShadeDepthStub PrismShadeProducer
-ctest --test-dir "$OUT/mingw-check" -R '^prismshade_windows_capture_dispatch$' --output-on-failure
+   injector overlay DazedRuntime dazed-render dazed-injector dazed-depth \
+   dazed-depth-host DazedLoaderControl DazedLoaderReject DazedAddon DazedDxgiProxy \
+   DazedDepthStub DazedProducer
+ctest --test-dir "$OUT/mingw-check" -R '^dazed_windows_capture_dispatch$' --output-on-failure
 
 echo "==> staging kit files"
 LAUNCHER_KIT="$OUT/launcher-kit"
@@ -193,11 +193,11 @@ echo "==> staging zip"
 rm -rf "$OUT/zip-staging"
 mkdir -p "$ZIP_DIR"
 
-cp "/tmp/psbuild-launcher/$TARGET/release/prismshade-windows-launcher.exe" "$ZIP_DIR/PrismShade.exe"
+cp "/tmp/psbuild-launcher/$TARGET/release/dazed-windows-launcher.exe" "$ZIP_DIR/Dazed.exe"
 cp "$WEBVIEW2_DLL" "$ZIP_DIR/WebView2Loader.dll"
 
 # Include offline effects, their actual search paths, the default preset and
-# the same licensed Jua face used by the other PrismShade interfaces.
+# the same licensed Jua face used by the other Dazed interfaces.
 cp -R "$ROOT/windows/assets/." "$ZIP_DIR/"
 
 for dll in "${VCRT_DLLS[@]}"; do
@@ -212,13 +212,13 @@ python3 "$ROOT/tools/verify_distribution.py" "$ZIP_DIR" --build-id "$BUILD_ID"
 
 echo "==> creating zip"
 cd "$OUT/zip-staging"
-rm -f "$OUT/PrismShade-Windows-x64.pending.zip"
-zip -qr "$OUT/PrismShade-Windows-x64.pending.zip" "PrismShade"
-python3 "$ROOT/tools/verify_distribution.py" "$ZIP_DIR" --archive "$OUT/PrismShade-Windows-x64.pending.zip"
-mv "$OUT/PrismShade-Windows-x64.pending.zip" "$OUT/PrismShade-Windows-x64.zip"
-shasum -a 256 "$OUT/PrismShade-Windows-x64.zip" > "$OUT/PrismShade-Windows-x64.zip.sha256"
+rm -f "$OUT/Dazed-Windows-x64.pending.zip"
+zip -qr "$OUT/Dazed-Windows-x64.pending.zip" "Dazed"
+python3 "$ROOT/tools/verify_distribution.py" "$ZIP_DIR" --archive "$OUT/Dazed-Windows-x64.pending.zip"
+mv "$OUT/Dazed-Windows-x64.pending.zip" "$OUT/Dazed-Windows-x64.zip"
+shasum -a 256 "$OUT/Dazed-Windows-x64.zip" > "$OUT/Dazed-Windows-x64.zip.sha256"
 
 echo ""
-echo "Done: $OUT/PrismShade-Windows-x64.zip"
+echo "Done: $OUT/Dazed-Windows-x64.zip"
 echo ""
-echo "Testers: extract the zip, run PrismShade.exe, open Roblox. The PrismShade engine is bundled."
+echo "Testers: extract the zip, run Dazed.exe, open Roblox. The Dazed engine is bundled."

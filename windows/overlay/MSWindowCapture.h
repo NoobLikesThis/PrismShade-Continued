@@ -4,7 +4,7 @@
 
 #include <memory>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // One Windows.Graphics.Capture session over one window. The frames arrive
 // on the overlay's own D3D11 device; the pool signals `frame_event` as frames

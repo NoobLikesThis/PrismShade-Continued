@@ -2,7 +2,7 @@
 
 Read-only diagnostic for the bridge colour/depth pair published by the stub.
 
-`pair-align.exe` reads `%TEMP%\prismshade-bridge-<pid>.txt`, opens the published
+`pair-align.exe` reads `%TEMP%\dazed-bridge-<pid>.txt`, opens the published
 colour slot and paired depth ring slot as shared D3D11 textures on the same adapter,
 and copies them to staging while holding the colour keyed mutex for one copy
 (3 ms timeout). Nothing is written to the client or overlay.

@@ -1,21 +1,21 @@
 @echo off
 setlocal enabledelayedexpansion
-title PrismShade depth bisect (flip on, hook inert)
+title Dazed depth bisect (flip on, hook inert)
 cd /d "%~dp0"
 
 set "REL=%~dp0out\launcher\target\release"
 set "LOGDIR=%REL%\logs"
-set "F_CLONE=%REL%\prismshade-no-clone.flag"
-set "F_DIRECT=%REL%\prismshade-direct-thunk.flag"
-set "F_BARE=%REL%\prismshade-inline-om.flag"
+set "F_CLONE=%REL%\dazed-no-clone.flag"
+set "F_DIRECT=%REL%\dazed-direct-thunk.flag"
+set "F_BARE=%REL%\dazed-inline-om.flag"
 
 echo.
 echo   Closing old clients and depth hosts...
 taskkill /F /IM overlay.exe                     >nul 2>&1
-taskkill /F /IM prismshade-injector.exe         >nul 2>&1
+taskkill /F /IM dazed-injector.exe         >nul 2>&1
 taskkill /F /IM injector.exe                    >nul 2>&1
 taskkill /F /IM RobloxPlayerBeta.exe            >nul 2>&1
-taskkill /F /IM prismshade-windows-launcher.exe >nul 2>&1
+taskkill /F /IM dazed-windows-launcher.exe >nul 2>&1
 ping -n 3 127.0.0.1 >nul
 
 if not exist "%REL%" (
@@ -25,7 +25,7 @@ if not exist "%REL%" (
 )
 
 rem Clear every switch an earlier run may have left behind.
-for %%F in (prismshade-no-thunks.flag prismshade-no-sample.flag prismshade-no-clone.flag prismshade-direct-thunk.flag prismshade-no-flip.flag prismshade-inline-om.flag) do (
+for %%F in (dazed-no-thunks.flag dazed-no-sample.flag dazed-no-clone.flag dazed-direct-thunk.flag dazed-no-flip.flag dazed-inline-om.flag) do (
     if exist "%REL%\%%F" del "%REL%\%%F" >nul 2>&1
 )
 
@@ -43,7 +43,7 @@ echo     %F_DIRECT%
 echo     %F_BARE%
 echo.
 
-set "EXE=%REL%\prismshade-windows-launcher.exe"
+set "EXE=%REL%\dazed-windows-launcher.exe"
 if not exist "%EXE%" (
     echo   Launcher not found: %EXE%
     pause

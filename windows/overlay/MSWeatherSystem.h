@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <string>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 struct WeatherCameraState {
    float right[3] = {1.0f, 0.0f, 0.0f};
@@ -107,4 +107,4 @@ private:
    bool customSkyboxReady_ = false;
 };
 
-} // namespace prismshade::windows
+} // namespace dazed::windows

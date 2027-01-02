@@ -9,7 +9,7 @@
 #include <iostream>
 #include <limits>
 
-using namespace prismshade::menu;
+using namespace dazed::menu;
 
 static void require(bool value, const char *message)
 {
@@ -315,7 +315,7 @@ static void test_prefs()
    Prefs garbage = parse_prefs("[Interface]\nscale=abc\ndrag_as_slider=x\n");
    require(garbage.scale == 1.0f && garbage.drag_as_slider, "unparsable values keep the defaults");
 
-   std::filesystem::path file = std::filesystem::temp_directory_path() / "prismshade-menu-prefs-test.ini";
+   std::filesystem::path file = std::filesystem::temp_directory_path() / "dazed-menu-prefs-test.ini";
    edited.framegen_enabled = false;
    edited.framegen_multiplier = 4;
    edited.framegen_under_ui = false;
@@ -366,7 +366,7 @@ static void test_recording_effect_prefs()
    require(effective_effect_prefs(Prefs(), false).follow_game_camera,
       "follow game camera defaults back on when not recording");
 
-   std::filesystem::path file = std::filesystem::temp_directory_path() / "prismshade-recording-prefs-test.ini";
+   std::filesystem::path file = std::filesystem::temp_directory_path() / "dazed-recording-prefs-test.ini";
    require(save_prefs(file, original), "recording start saves the user's preferences");
    Prefs loaded;
    require(load_prefs(file, loaded) && loaded.steady_effects && loaded.real_depth && loaded.follow_game_camera,
@@ -388,7 +388,7 @@ static void test_recording_effect_prefs()
 
 static void test_preset_files()
 {
-   std::filesystem::path folder = std::filesystem::temp_directory_path() / L"prismshade-menu-presets-test";
+   std::filesystem::path folder = std::filesystem::temp_directory_path() / L"dazed-menu-presets-test";
    std::filesystem::remove_all(folder);
    std::filesystem::create_directories(folder);
    std::ofstream(folder / L"b-look.ini") << "[x]\n";
@@ -413,15 +413,15 @@ static void test_preset_recognition()
    require(looks_like_preset("\xEF\xBB\xBFTechniques=\r\n"), "a byte order mark and an empty technique list are fine");
    require(looks_like_preset("[Sepia.fx]\nTint=1.0,0.9,0.8\n"), "an effect section alone is a preset");
    require(looks_like_preset("  techniquesorting = A@B.fx\n"), "keys match without regard to case or spacing");
-   require(!looks_like_preset("[GENERAL]\nPresetPath=.\\look.ini\n[INPUT]\nKeyOverlay=36,0,0,0\n"), "PrismShadeEngine.ini is not a preset");
-   require(!looks_like_preset("[Interface]\nscale=1.25\n"), "PrismShade.ini is not a preset");
+   require(!looks_like_preset("[GENERAL]\nPresetPath=.\\look.ini\n[INPUT]\nKeyOverlay=36,0,0,0\n"), "DazedEngine.ini is not a preset");
+   require(!looks_like_preset("[Interface]\nscale=1.25\n"), "Dazed.ini is not a preset");
    require(!looks_like_preset("[OVERLAY]\nTechniques=x\n"), "a Techniques key inside another section does not count");
    require(!looks_like_preset(""), "an empty file is not a preset");
 }
 
 static void test_preset_import()
 {
-   std::filesystem::path root = std::filesystem::temp_directory_path() / "prismshade-menu-import-test";
+   std::filesystem::path root = std::filesystem::temp_directory_path() / "dazed-menu-import-test";
    std::filesystem::path presets = root / "presets";
    std::filesystem::path downloads = root / "downloads";
    std::filesystem::remove_all(root);
@@ -432,11 +432,11 @@ static void test_preset_import()
    const std::string other = "Techniques=Border@Border.fx\n";
    std::ofstream(downloads / "Look.ini", std::ios::binary) << look;
    std::ofstream(downloads / "Legacy.txt", std::ios::binary) << other;
-   std::ofstream(downloads / "PrismShadeEngine.ini", std::ios::binary) << "[GENERAL]\nPresetPath=.\\Look.ini\n";
+   std::ofstream(downloads / "DazedEngine.ini", std::ios::binary) << "[GENERAL]\nPresetPath=.\\Look.ini\n";
 
    std::string contents;
    require(read_preset(downloads / "Look.ini", contents) == PresetCheck::ok && contents == look, "a preset reads whole");
-   require(read_preset(downloads / "PrismShadeEngine.ini", contents) == PresetCheck::not_a_preset, "PrismShadeEngine.ini is refused");
+   require(read_preset(downloads / "DazedEngine.ini", contents) == PresetCheck::not_a_preset, "DazedEngine.ini is refused");
    require(read_preset(downloads / "missing.ini", contents) == PresetCheck::unreadable, "a missing file is unreadable");
 
    ImportTarget fresh = import_target(presets, downloads / "Look.ini", look);
@@ -462,10 +462,10 @@ static void test_preset_import()
    std::filesystem::remove_all(root);
 }
 
-// A getter with the copy contract of PrismShade's runtime_api.cpp at the pinned
+// A getter with the copy contract of Dazed's runtime_api.cpp at the pinned
 // revision: no buffer reports length plus terminator; a buffer receives
 // string::copy's count, without it; absent text reports zero and false.
-static auto prism_getter(const std::string &text, bool present)
+static auto dazed_getter(const std::string &text, bool present)
 {
    return [text, present](char *buffer, std::size_t *size) {
       if (!present) {
@@ -484,18 +484,18 @@ static auto prism_getter(const std::string &text, bool present)
    };
 }
 
-static void test_prism_strings()
+static void test_dazed_strings()
 {
-   require(read_host_string(prism_getter("Deband", true)) == "Deband", "a short name keeps its last character");
-   require(read_host_string(prism_getter("HDR", true)) == "HDR", "a three-character name is whole");
-   require(read_host_string(prism_getter("", true)).empty(), "an empty name reads as empty");
-   require(read_host_string(prism_getter("ui_label", false)).empty(), "a missing annotation reads as empty");
+   require(read_host_string(dazed_getter("Deband", true)) == "Deband", "a short name keeps its last character");
+   require(read_host_string(dazed_getter("HDR", true)) == "HDR", "a three-character name is whole");
+   require(read_host_string(dazed_getter("", true)).empty(), "an empty name reads as empty");
+   require(read_host_string(dazed_getter("ui_label", false)).empty(), "a missing annotation reads as empty");
 
    std::string exact(511, 'x');
-   require(read_host_string(prism_getter(exact, true)) == exact, "a name that fills the buffer is whole");
+   require(read_host_string(dazed_getter(exact, true)) == exact, "a name that fills the buffer is whole");
 
    std::string longer(700, 'y');
-   require(read_host_string(prism_getter(longer, true)) == longer, "a name longer than the buffer is whole");
+   require(read_host_string(dazed_getter(longer, true)) == longer, "a name longer than the buffer is whole");
 }
 
 static void test_key_chords()
@@ -519,7 +519,7 @@ static void test_key_chords()
    KeyChord ctrl_backtick;
    ctrl_backtick.key = 192;
    ctrl_backtick.ctrl = true;
-   require(key_chord_value(ctrl_backtick) == "192,1,0,0" && key_chord_value(none) == "0,0,0,0", "chords write in PrismShade's file form");
+   require(key_chord_value(ctrl_backtick) == "192,1,0,0" && key_chord_value(none) == "0,0,0,0", "chords write in Dazed's file form");
    KeyChord round_trip;
    require(parse_key_chord(key_chord_value(ctrl_backtick), round_trip) && same_chord(round_trip, ctrl_backtick), "the file form reads back");
    KeyChord stray_modifier;
@@ -541,8 +541,8 @@ static void test_keybinds()
    KeyChord backtick{192, false, false, false};
    KeyChord f9{120, false, false, false};
    require(key_sync(backtick, home, backtick) == KeySync::in_step, "a configuration holding the choice is in step");
-   require(key_sync(home, home, backtick) == KeySync::rewrite, "PrismShade's save of the loaded chord is written over");
-   require(key_sync(f9, home, backtick) == KeySync::adopt, "a chord chosen on PrismShade's own page is adopted");
+   require(key_sync(home, home, backtick) == KeySync::rewrite, "Dazed's save of the loaded chord is written over");
+   require(key_sync(f9, home, backtick) == KeySync::adopt, "a chord chosen on Dazed's own page is adopted");
 
    require(capturable_key(65) && capturable_key(192) && capturable_key(123) && capturable_key(36), "letters, symbols, function keys and Home are shortcuts");
    require(!capturable_key(1) && !capturable_key(2) && !capturable_key(4), "mouse buttons are not shortcuts");
@@ -660,7 +660,7 @@ static void test_folder_switch()
    require(cleaned_path_text("  \"C:\\Users\\Jr\\Presets\"  ") == "C:\\Users\\Jr\\Presets", "Explorer's quotes and spaces are dropped");
    require(cleaned_path_text("D:\\Looks") == "D:\\Looks", "a plain path stays as typed");
 
-   std::filesystem::path root = std::filesystem::temp_directory_path() / "prismshade-menu-folder-test";
+   std::filesystem::path root = std::filesystem::temp_directory_path() / "dazed-menu-folder-test";
    std::filesystem::remove_all(root);
    std::filesystem::path kit = root / "kit";
    std::filesystem::path shared = root / "shared";
@@ -669,12 +669,12 @@ static void test_folder_switch()
    std::filesystem::create_directories(shared);
    std::filesystem::create_directories(empty);
    std::ofstream(kit / "Look.ini") << "Techniques=Tint@Sepia.fx\n";
-   std::ofstream(shared / "PrismShadeEngine.ini") << "[GENERAL]\nPresetPath=x\n";
+   std::ofstream(shared / "DazedEngine.ini") << "[GENERAL]\nPresetPath=x\n";
    std::ofstream(shared / "Bright.ini") << "Techniques=HDR@HDR.fx\n";
    std::ofstream(shared / "Zoned.ini") << "Techniques=Border@Border.fx\n";
 
    FolderSwitch first = preset_for_folder(shared, kit / "Look.ini");
-   require(first.preset == shared / "Bright.ini" && !first.copy_current, "the first preset by name loads, skipping PrismShadeEngine.ini");
+   require(first.preset == shared / "Bright.ini" && !first.copy_current, "the first preset by name loads, skipping DazedEngine.ini");
 
    std::ofstream(shared / "Look.ini") << "Techniques=Tint@Sepia.fx\n";
    FolderSwitch same = preset_for_folder(shared, kit / "Look.ini");
@@ -748,14 +748,14 @@ static void test_depth_source()
       "preview depth is identified as synthetic");
    require(depth_notice(DepthSource::validated).find("available") != std::string::npos,
       "future validated depth has a status");
-   using prismshade::windows::overlay_depth_status;
+   using dazed::windows::overlay_depth_status;
    require(overlay_depth_status(true, false, true, false) == DepthSource::candidate, "streamed depth reaches the capture path");
    require(overlay_depth_status(false, true, false, false) == DepthSource::preview, "preview has synthetic depth");
    require(overlay_depth_status(false, false, true, false) == DepthSource::candidate, "fresh hook depth is only a candidate");
    require(overlay_depth_status(false, false, true, true) == DepthSource::validated, "a checked scene-depth grid is validated");
    require(overlay_depth_status(false, false, false, false) == DepthSource::none, "stale depth is unavailable");
    require(overlay_depth_status(true, false, false, false) == DepthSource::none, "stale capture depth is unavailable");
-   using prismshade::windows::overlay_depth_detail;
+   using dazed::windows::overlay_depth_detail;
    require(overlay_depth_detail(false, false, true, true, true, false, false, false, false, true)
          == DepthSource::target_missing, "missing Roblox target is named");
    require(overlay_depth_detail(false, true, true, true, true, false, false, false, false, true)
@@ -783,32 +783,32 @@ static void write_file(const std::filesystem::path &path, const char *text)
 static void test_search_folders()
 {
    std::filesystem::path base = "/kit";
-   static const char raw[] = ".\\prismshade-shaders\\Shaders\\**\0.\\prismshade-shaders\\Shaders\0extra, ";
+   static const char raw[] = ".\\dazed-shaders\\Shaders\\**\0.\\dazed-shaders\\Shaders\0extra, ";
    std::string listed(raw, sizeof(raw) - 1);
    std::vector<SearchFolder> folders = search_folders(listed, base);
    require(folders.size() == 2, "a folder listed twice is searched once");
-   require(folders[0].folder == std::filesystem::path("/kit/prismshade-shaders/Shaders") && folders[0].recursive,
+   require(folders[0].folder == std::filesystem::path("/kit/dazed-shaders/Shaders") && folders[0].recursive,
       "a path ending in ** is searched with every folder below it");
    require(folders[1].folder == std::filesystem::path("/kit/extra") && !folders[1].recursive, "commas separate paths too");
-   require(searched("/kit/prismshade-shaders/Shaders/SweetFX/FXAA.fx", folders), "a pack folder below a ** path is searched");
+   require(searched("/kit/dazed-shaders/Shaders/SweetFX/FXAA.fx", folders), "a pack folder below a ** path is searched");
    require(searched("/kit/extra/Look.fx", folders) && !searched("/kit/extra/deeper/Look.fx", folders),
       "a plain path is searched without the folders below it");
-   require(!searched("/kit/Duplicate effects/prismshade-shaders/Shaders/FXAA.fx", folders), "a folder beside the shaders is not");
+   require(!searched("/kit/Duplicate effects/dazed-shaders/Shaders/FXAA.fx", folders), "a folder beside the shaders is not");
 }
 
 static void test_duplicate_effects()
 {
    namespace fs = std::filesystem;
-   fs::path base = fs::temp_directory_path() / "prismshade-menu-duplicates-test";
+   fs::path base = fs::temp_directory_path() / "dazed-menu-duplicates-test";
    fs::remove_all(base);
-   fs::path shaders = base / "prismshade-shaders" / "Shaders";
+   fs::path shaders = base / "dazed-shaders" / "Shaders";
    fs::path store = base / "Duplicate effects";
 
    write_file(shaders / "FXAA.fx", "loose copy");
    write_file(shaders / "SweetFX" / "FXAA.fx", "pack copy");
    write_file(shaders / "Bloom.fx", "newer loose copy");
    write_file(shaders / "Pack" / "Bloom.fx", "older pack copy");
-   write_file(shaders / "Other" / "bloom.fx", "another effect to PrismShade");
+   write_file(shaders / "Other" / "bloom.fx", "another effect to Dazed");
    write_file(shaders / "Only.fx", "single");
    write_file(shaders / "Pack" / "Notes.txt", "not an effect");
    write_file(shaders / "Pack" / "Shout.FX", "not loaded either");
@@ -818,12 +818,12 @@ static void test_duplicate_effects()
    fs::last_write_time(shaders / "Pack" / "Bloom.fx", now - std::chrono::hours(24));
    fs::last_write_time(shaders / "Bloom.fx", now);
 
-   std::vector<SearchFolder> folders = search_folders("prismshade-shaders/Shaders/**", base);
+   std::vector<SearchFolder> folders = search_folders("dazed-shaders/Shaders/**", base);
    std::vector<EffectFile> files = find_effect_files(folders);
    require(files.size() == 6, "every .fx file in the folders is found, and nothing else");
 
    std::vector<DuplicateEffect> duplicates = duplicate_effects(files);
-   require(duplicates.size() == 2, "file names found twice are duplicates, matched exactly as PrismShade matches them");
+   require(duplicates.size() == 2, "file names found twice are duplicates, matched exactly as Dazed matches them");
    require(duplicates[0].extra.size() == 1, "a name differing only in case is another effect");
    require(duplicates[0].keep == (shaders / "Bloom.fx").lexically_normal(), "the newer copy is kept");
    require(duplicates[1].keep == (shaders / "SweetFX" / "FXAA.fx").lexically_normal(),
@@ -833,7 +833,7 @@ static void test_duplicate_effects()
 
    FileMoves moved = set_aside(duplicates, base, store);
    require(moved.moved == 2 && moved.failed == 0, "both extra copies are moved");
-   require(fs::exists(store / "prismshade-shaders" / "Shaders" / "FXAA.fx") && !fs::exists(shaders / "FXAA.fx"),
+   require(fs::exists(store / "dazed-shaders" / "Shaders" / "FXAA.fx") && !fs::exists(shaders / "FXAA.fx"),
       "an extra copy keeps its place below the folder it moved to");
    require(set_aside_count(store) == 2, "every move is recorded");
    require(duplicate_effects(find_effect_files(folders)).empty(), "afterwards each file name loads once");
@@ -855,12 +855,12 @@ static void test_duplicate_effects()
 static void test_preset_full_settings()
 {
    namespace fs = std::filesystem;
-   fs::path path = fs::temp_directory_path() / "prismshade-full-preset-test.ini";
+   fs::path path = fs::temp_directory_path() / "dazed-full-preset-test.ini";
    fs::remove(path);
 
    // Plain FX-only preset returns false and leaves prefs untouched.
    write_file(path, "Techniques=SSR@qUINT_ssr.fx\n\n[qUINT_ssr.fx]\nSSR_INTENSITY=0.800000\n");
-   require(!preset_file_has_settings(path), "plain FX preset has no PrismShade.Settings");
+   require(!preset_file_has_settings(path), "plain FX preset has no Dazed.Settings");
    Prefs loaded{};
    loaded.framegen_multiplier = 4;
    require(!load_preset_settings_from_file(path, loaded), "loading plain FX preset returns false");
@@ -898,7 +898,7 @@ static void test_preset_full_settings()
    saved.tone = Tone::light; // UI-only: must NOT overwrite user's UI theme.
 
    require(write_preset_settings_to_file(path, saved), "write_preset_settings_to_file succeeds");
-   require(preset_file_has_settings(path), "preset now has PrismShade.Settings");
+   require(preset_file_has_settings(path), "preset now has Dazed.Settings");
 
    // Verify existing FX section was preserved and settings round-trip accurately.
    Prefs restored{};
@@ -919,7 +919,7 @@ static void test_preset_full_settings()
       "neural rendering settings round-trip");
    require(restored.tone == Tone::charcoal, "UI appearance theme is not overwritten by preset settings");
 
-   // Re-writing replaces the old [PrismShade.Settings] without duplicating it.
+   // Re-writing replaces the old [Dazed.Settings] without duplicating it.
    saved.raytracing_enabled = false;
    require(write_preset_settings_to_file(path, saved), "second write succeeds");
    require(load_preset_settings_from_file(path, restored), "reload after second write succeeds");
@@ -944,7 +944,7 @@ int main()
    test_preset_files();
    test_preset_recognition();
    test_preset_import();
-   test_prism_strings();
+   test_dazed_strings();
    test_key_chords();
    test_keybinds();
    test_launcher_placement();

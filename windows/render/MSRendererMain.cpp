@@ -1,10 +1,10 @@
-// prismshade-render: a take, rendered again without the game.
+// dazed-render: a take, rendered again without the game.
 //
-//   prismshade-render <take folder> [--height N] [--out FOLDER]
+//   dazed-render <take folder> [--height N] [--out FOLDER]
 //
 // Reads the take's colour video and depth sidecar, resamples every frame to the
 // size asked for (shrink averages, grow sharpens - see MSColorScale), runs the
-// take's selected PrismShade `.ini` shader preset through prismfx on a headless
+// take's selected Dazed `.ini` shader preset through dazedfx on a headless
 // D3D11 device (feeding both colour and depth), and writes a new take beside it:
 // color.mp4, depth.bin and render.json.
 
@@ -49,9 +49,9 @@
 
 namespace {
 
-using prismshade::windows::Recorder;
-namespace colorscale = prismshade::windows::colorscale;
-namespace recording = prismshade::windows::recording;
+using dazed::windows::Recorder;
+namespace colorscale = dazed::windows::colorscale;
+namespace recording = dazed::windows::recording;
 
 struct Options {
    std::filesystem::path take;
@@ -95,7 +95,7 @@ std::filesystem::path resolve_preset_path(const std::string &presetName, const s
    const DWORD localLen = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData,
       static_cast<DWORD>(std::size(localAppData)));
    if (localLen > 0 && localLen < std::size(localAppData)) {
-      const std::filesystem::path persistent = std::filesystem::path(localAppData) / L"PrismShade" / L"presets" / raw;
+      const std::filesystem::path persistent = std::filesystem::path(localAppData) / L"Dazed" / L"presets" / raw;
       if (std::filesystem::is_regular_file(persistent, ec)) return persistent;
    }
    return {};
@@ -162,14 +162,14 @@ public:
 
       std::string initErrors;
       if (!runtime_.initialize(device_.Get(), context_.Get(), &initErrors)) {
-         problem = initErrors.empty() ? "prismfx initialization failed" : initErrors;
+         problem = initErrors.empty() ? "dazedfx initialization failed" : initErrors;
          return false;
       }
 
       std::error_code ec;
       const std::filesystem::path iniCandidates[] = {
-         kitDir / L"PrismShadeEngine.ini",
-         std::filesystem::current_path(ec) / L"PrismShadeEngine.ini",
+         kitDir / L"DazedEngine.ini",
+         std::filesystem::current_path(ec) / L"DazedEngine.ini",
       };
       bool loadedIni = false;
       for (const auto &ini : iniCandidates) {
@@ -183,12 +183,12 @@ public:
       MSEffectRuntimeSettings settings = runtime_.settings();
       if (!loadedIni) {
          settings.effect_search_paths = {
-            kitDir / L"prismshade-shaders" / L"Shaders",
+            kitDir / L"dazed-shaders" / L"Shaders",
             kitDir / L"shaders",
             kitDir / L"reshade-shaders" / L"Shaders",
          };
          settings.texture_search_paths = {
-            kitDir / L"prismshade-shaders" / L"Textures",
+            kitDir / L"dazed-shaders" / L"Textures",
             kitDir / L"textures",
             kitDir / L"reshade-shaders" / L"Textures",
          };
@@ -214,7 +214,7 @@ public:
       const DWORD localLen = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData,
          static_cast<DWORD>(std::size(localAppData)));
       if (localLen > 0 && localLen < std::size(localAppData)) {
-         const std::filesystem::path userEffects = std::filesystem::path(localAppData) / L"PrismShade" / L"user-effects";
+         const std::filesystem::path userEffects = std::filesystem::path(localAppData) / L"Dazed" / L"user-effects";
          add_unique_dir(settings.effect_search_paths, userEffects / L"Shaders");
          add_unique_dir(settings.texture_search_paths, userEffects / L"Textures");
       }
@@ -337,7 +337,7 @@ std::wstring media_url(const std::filesystem::path &path)
 
 void usage()
 {
-   std::printf("prismshade-render <take folder> [--height N] [--out FOLDER]\n");
+   std::printf("dazed-render <take folder> [--height N] [--out FOLDER]\n");
    std::printf("  --height N    height to render at (default: the take's own)\n");
    std::printf("  --out FOLDER  where the render goes (default: <take>/rendered)\n");
    std::printf("  --fps N       write at this rate (default: the take's own)\n");
@@ -412,7 +412,7 @@ std::string read_take_file(const std::filesystem::path &take)
 }
 
 // One quoted field. Used for the preset, which is kept so the render says what look
-// it was asked to carry even though running it needs the live PrismShade runtime.
+// it was asked to carry even though running it needs the live Dazed runtime.
 std::string read_take_text(const std::string &text, const char *key)
 {
    const std::size_t at = text.find(key);
@@ -796,7 +796,7 @@ int wmain(int argc, wchar_t **argv)
 
    Microsoft::WRL::ComPtr<ID3D11Device> standaloneDevice;
    Microsoft::WRL::ComPtr<ID3D11DeviceContext> standaloneContext;
-   prismshade::windows::OfflineInterpolator interpolator;
+   dazed::windows::OfflineInterpolator interpolator;
    if (interp > 1u) {
       ID3D11Device *interpDevice = effectRunner.device();
       ID3D11DeviceContext *interpContext = effectRunner.context();
@@ -881,7 +881,7 @@ int wmain(int argc, wchar_t **argv)
          const std::uint32_t depthHeight = header.depthHeight;
          reduced.resize(static_cast<std::size_t>(depthWidth) * depthHeight);
          if (depthWidth >= 2 && depthHeight >= 2
-            && prismshade::windows::depthcodec::decode(encoded.data(), encoded.size(), depthWidth, depthHeight,
+            && dazed::windows::depthcodec::decode(encoded.data(), encoded.size(), depthWidth, depthHeight,
                reduced.data())) {
             expand_depth(reduced.data(), depthWidth, depthHeight, slot.expanded, targetWidth, targetHeight);
             slot.pts = record.ptsMicroseconds;

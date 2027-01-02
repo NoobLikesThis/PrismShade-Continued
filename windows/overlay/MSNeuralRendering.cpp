@@ -9,7 +9,7 @@
 
 struct ID3D11Resource;
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 namespace {
 
@@ -247,7 +247,7 @@ std::filesystem::path find_dlssnr_dll(const std::vector<std::filesystem::path> &
    wchar_t localApp[MAX_PATH]{};
    const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", localApp, MAX_PATH);
    if (len > 0 && len < MAX_PATH) {
-      const auto cand = std::filesystem::path(localApp) / L"PrismShade" / L"dlss5" / L"files" / L"nvngx_dlssnr.dll";
+      const auto cand = std::filesystem::path(localApp) / L"Dazed" / L"dlss5" / L"files" / L"nvngx_dlssnr.dll";
       if (std::filesystem::is_regular_file(cand, ec)) return cand;
    }
    return {};
@@ -405,11 +405,11 @@ bool NeuralRenderer::init_compute_pipelines(std::string *error)
        || !make_pso(kNeuralComposeDxil, kNeuralComposeDxilSize, psoCompose_, "ComposeDepthBilateral")
        || !make_pso(kNeuralEstimateLightDxil, kNeuralEstimateLightDxilSize, psoEstimateLight_, "EstimateSceneLighting")
        || !make_pso(kNeuralPyramidDxil, kNeuralPyramidDxilSize, psoBuildPyramid_, "BuildScenePyramid")
-       || !make_pso(kPrismNeuralLightFieldDxil, kPrismNeuralLightFieldDxilSize, psoLightField_, "PrismNeuralLightField")
-       || !make_pso(kPrismNeuralTemporalDxil, kPrismNeuralTemporalDxilSize, psoTemporal_, "PrismNeuralTemporal")
+       || !make_pso(kDazedNeuralLightFieldDxil, kDazedNeuralLightFieldDxilSize, psoLightField_, "DazedNeuralLightField")
+       || !make_pso(kDazedNeuralTemporalDxil, kDazedNeuralTemporalDxilSize, psoTemporal_, "DazedNeuralTemporal")
        || !make_pso(kNeuralBloomDownDxil, kNeuralBloomDownDxilSize, psoBloomDown_, "BloomDownsampleKaris")
        || !make_pso(kNeuralBloomUpDxil, kNeuralBloomUpDxilSize, psoBloomUp_, "BloomUpsampleTent")
-       || !make_pso(kPrismNeuralCompositeDxil, kPrismNeuralCompositeDxilSize, psoNeuralComposite_, "PrismNeuralComposite")) {
+       || !make_pso(kDazedNeuralCompositeDxil, kDazedNeuralCompositeDxilSize, psoNeuralComposite_, "DazedNeuralComposite")) {
       return false;
    }
 
@@ -457,7 +457,7 @@ bool NeuralRenderer::init_ngx_runtime(const std::vector<std::filesystem::path> &
 {
    dlssnrDllPath_ = find_dlssnr_dll(searchPaths);
    if (dlssnrDllPath_.empty()) {
-      if (detail != nullptr) *detail = "PrismNeural PBR ready (install signed nvngx_dlssnr.dll for DLSS 5)";
+      if (detail != nullptr) *detail = "DazedNeural PBR ready (install signed nvngx_dlssnr.dll for DLSS 5)";
       return false;
    }
 
@@ -470,12 +470,12 @@ bool NeuralRenderer::init_ngx_runtime(const std::vector<std::filesystem::path> &
    } else {
       const auto corePath = find_ngx_core_dll();
       if (corePath.empty()) {
-         if (detail != nullptr) *detail = "PrismNeural PBR ready (NVIDIA NGX driver not present)";
+         if (detail != nullptr) *detail = "DazedNeural PBR ready (NVIDIA NGX driver not present)";
          return false;
       }
       api->coreModule = LoadLibraryW(corePath.c_str());
       if (api->coreModule == nullptr) {
-         if (detail != nullptr) *detail = "PrismNeural PBR ready (failed to load _nvngx.dll)";
+         if (detail != nullptr) *detail = "DazedNeural PBR ready (failed to load _nvngx.dll)";
          return false;
       }
       api->ownsCoreModule = true;
@@ -493,7 +493,7 @@ bool NeuralRenderer::init_ngx_runtime(const std::vector<std::filesystem::path> &
        || !load_proc(api->createFeature, "NVSDK_NGX_D3D12_CreateFeature")
        || !load_proc(api->evalFeature, "NVSDK_NGX_D3D12_EvaluateFeature")
        || !load_proc(api->releaseFeature, "NVSDK_NGX_D3D12_ReleaseFeature")) {
-      if (detail != nullptr) *detail = "PrismNeural PBR ready (_nvngx.dll missing D3D12 exports)";
+      if (detail != nullptr) *detail = "DazedNeural PBR ready (_nvngx.dll missing D3D12 exports)";
       return false;
    }
    (void)load_proc(api->initProjectId, "NVSDK_NGX_D3D12_Init_ProjectID");
@@ -540,7 +540,7 @@ bool NeuralRenderer::init_ngx_runtime(const std::vector<std::filesystem::path> &
    }
    if (!ngx_ok(initRes)) {
       char msg[128]{};
-      std::snprintf(msg, sizeof(msg), "PrismNeural PBR ready (NGX init 0x%08x)", initRes);
+      std::snprintf(msg, sizeof(msg), "DazedNeural PBR ready (NGX init 0x%08x)", initRes);
       if (detail != nullptr) *detail = msg;
       return false;
    }
@@ -556,12 +556,12 @@ bool NeuralRenderer::init_ngx_runtime(const std::vector<std::filesystem::path> &
       api->ownsParams = false;
    }
    if (!ngx_ok(paramRes) || api->params == nullptr) {
-      if (detail != nullptr) *detail = "PrismNeural PBR ready (NGX params unavailable)";
+      if (detail != nullptr) *detail = "DazedNeural PBR ready (NGX params unavailable)";
       return false;
    }
 
    ngx_ = std::move(api);
-   if (detail != nullptr) *detail = "DLSS 5 NGX + PrismNeural PBR ready";
+   if (detail != nullptr) *detail = "DLSS 5 NGX + DazedNeural PBR ready";
    return true;
 }
 
@@ -589,7 +589,7 @@ bool NeuralRenderer::initialize(ID3D12Device *device,
    std::string ngxDetail;
    ngxReady_ = init_ngx_runtime(searchPaths_, &ngxDetail);
    status_ = ngxDetail;
-   activeBackend_ = ngxReady_ ? "dlss5-ngx" : "prism-neural-pbr";
+   activeBackend_ = ngxReady_ ? "dlss5-ngx" : "dazed-neural-pbr";
    if (statusOut != nullptr) *statusOut = status_;
    return true;
 }
@@ -842,9 +842,9 @@ bool NeuralRenderer::ensure_ngx_features(ID3D12GraphicsCommandList *list, UINT w
       char msg[160]{};
       if (r1 == 0xBAD0000Bu) {
          std::snprintf(msg, sizeof(msg),
-            "NGX rejected unsigned/incompatible nvngx_dlssnr.dll (0x%08x); using PrismNeural PBR", r1);
+            "NGX rejected unsigned/incompatible nvngx_dlssnr.dll (0x%08x); using DazedNeural PBR", r1);
       } else {
-         std::snprintf(msg, sizeof(msg), "DLSS 5 CreateFeature(18) returned 0x%08x; using PrismNeural PBR", r1);
+         std::snprintf(msg, sizeof(msg), "DLSS 5 CreateFeature(18) returned 0x%08x; using DazedNeural PBR", r1);
       }
       status_ = msg;
       ngx_->handlePass1 = nullptr;
@@ -1110,7 +1110,7 @@ bool NeuralRenderer::render_dlss5_ngx(ID3D12GraphicsCommandList *list, ID3D12Res
    return true;
 }
 
-bool NeuralRenderer::render_prism_neural_pbr(ID3D12GraphicsCommandList *list, ID3D12Resource *colour,
+bool NeuralRenderer::render_dazed_neural_pbr(ID3D12GraphicsCommandList *list, ID3D12Resource *colour,
    DXGI_FORMAT colourFormat, ID3D12Resource *depth, ID3D12Resource *motion, ID3D12Resource *output,
    const NeuralFrameParams &params, UINT halfW, UINT halfH,
    UINT passIndex, UINT totalPasses, UINT slot)
@@ -1358,7 +1358,7 @@ bool NeuralRenderer::render_prism_neural_pbr(ID3D12GraphicsCommandList *list, ID
    }
 
    // =========================================================================
-   // PASS 1: PrismNeuralLightField (Hierarchical Macro+Micro GI + True Relight)
+   // PASS 1: DazedNeuralLightField (Hierarchical Macro+Micro GI + True Relight)
    // =========================================================================
    {
       D3D12_RESOURCE_BARRIER b[7]{};
@@ -1400,7 +1400,7 @@ bool NeuralRenderer::render_prism_neural_pbr(ID3D12GraphicsCommandList *list, ID
    }
 
    // =========================================================================
-   // PASS 2: PrismNeuralTemporal (Half-Res Variance-Clamped Denoise + Bright Pass)
+   // PASS 2: DazedNeuralTemporal (Half-Res Variance-Clamped Denoise + Bright Pass)
    // =========================================================================
    {
       D3D12_RESOURCE_BARRIER b[8]{};
@@ -1531,7 +1531,7 @@ bool NeuralRenderer::render_prism_neural_pbr(ID3D12GraphicsCommandList *list, ID
    }
 
    // =========================================================================
-   // PASS 8: PrismNeuralComposite (Full-Res Depth-Bilateral PBR + AgX + RCAS)
+   // PASS 8: DazedNeuralComposite (Full-Res Depth-Bilateral PBR + AgX + RCAS)
    // =========================================================================
    {
       D3D12_RESOURCE_BARRIER b[3]{};
@@ -1571,7 +1571,7 @@ bool NeuralRenderer::render_prism_neural_pbr(ID3D12GraphicsCommandList *list, ID
    }
 
    relightHistValid_ = true;
-   activeBackend_ = "prism-neural-pbr";
+   activeBackend_ = "dazed-neural-pbr";
    lastUsedDlss5_ = false;
    return true;
 }
@@ -1605,7 +1605,7 @@ bool NeuralRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource *col
       }
    }
 
-   // Built-in AAA PrismNeural PBR (always available on every D3D12 GPU!)
+   // Built-in AAA DazedNeural PBR (always available on every D3D12 GPU!)
    // Leaner lighting-field scales keep GPU time ultra-low on mid/low GPUs while native 1080p
    // textures, concrete micro-aggregate, SSS & bilateral edges stay 100% full resolution.
    float lightScale = 0.46f;
@@ -1624,7 +1624,7 @@ bool NeuralRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource *col
    frameSlot_ = (frameSlot_ + 1u) % kUploadFrames;
 
    if (totalPasses == 1u) {
-      return render_prism_neural_pbr(list, colour, colourFormat, depth, motion, output, params,
+      return render_dazed_neural_pbr(list, colour, colourFormat, depth, motion, output, params,
          halfW, halfH, 0u, 1u, slot);
    }
 
@@ -1637,7 +1637,7 @@ bool NeuralRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource *col
       relightPingPongState_ = D3D12_RESOURCE_STATE_COMMON;
       if (!create_tex2d(device_, params.width, params.height, colourFormat,
              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, relightPingPong_)) {
-         return render_prism_neural_pbr(list, colour, colourFormat, depth, motion, output, params,
+         return render_dazed_neural_pbr(list, colour, colourFormat, depth, motion, output, params,
             halfW, halfH, 0u, 1u, slot);
       }
       relightPingPongW_ = params.width;
@@ -1670,7 +1670,7 @@ bool NeuralRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource *col
       }
       if (nb > 0u) list->ResourceBarrier(nb, b);
 
-      if (!render_prism_neural_pbr(list, curSrc, colourFormat, depth, motion, curDst, params,
+      if (!render_dazed_neural_pbr(list, curSrc, colourFormat, depth, motion, curDst, params,
              halfW, halfH, p, totalPasses, slot)) {
          // Ensure `output` returns in UNORDERED_ACCESS on early error.
          D3D12_RESOURCE_BARRIER fix[1]{};
@@ -1684,4 +1684,4 @@ bool NeuralRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource *col
    return true;
 }
 
-}  // namespace prismshade::windows
+}  // namespace dazed::windows

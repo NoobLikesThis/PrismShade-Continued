@@ -1,7 +1,7 @@
 param([int]$Settle = 35, [int]$Watch = 20)
 $root = 'C:\Users\Kai\Windows-prism-shade'
-$exe = Join-Path $root 'windows\build-msvc\artifacts\prismshade-injector.exe'
-$dll = Join-Path $root 'windows\build-msvc\artifacts\PrismShadeProducer.dll'
+$exe = Join-Path $root 'windows\build-msvc\artifacts\dazed-injector.exe'
+$dll = Join-Path $root 'windows\build-msvc\artifacts\DazedProducer.dll'
 
 Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 3

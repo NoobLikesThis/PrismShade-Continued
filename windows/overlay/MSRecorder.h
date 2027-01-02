@@ -12,7 +12,7 @@
 // The split is the macOS recorder's, and it is the reason a take is useful twice:
 // the video is what the person watches, the sidecar is what a tool re-processes
 // without needing the game again.
-namespace prismshade::windows {
+namespace dazed::windows {
 
 class Recorder {
 public:
@@ -76,4 +76,4 @@ private:
    std::int64_t lastPtsTick_ = -1;
 };
 
-} // namespace prismshade::windows
+} // namespace dazed::windows

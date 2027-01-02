@@ -25,7 +25,7 @@ NTSYSAPI NTSTATUS NTAPI RtlDecompressBuffer(USHORT format, PUCHAR uncompressed, 
    PUCHAR compressed, ULONG compressedBytes, PULONG finalBytes);
 }
 
-namespace prismshade::windows::depthcodec {
+namespace dazed::windows::depthcodec {
 namespace {
 
 constexpr USHORT kCompressionFormat = 0x0002;   // COMPRESSION_FORMAT_LZNT1
@@ -265,4 +265,4 @@ bool decode(const std::uint8_t *encoded, std::size_t size, std::uint32_t width, 
    return true;
 }
 
-} // namespace prismshade::windows::depthcodec
+} // namespace dazed::windows::depthcodec

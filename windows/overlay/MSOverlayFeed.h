@@ -15,7 +15,7 @@
 #include <vector>
 #include <atomic>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // The client publishes five words beside the depth handoff: handle, width,
 // height, frame, format.  Turning them into a frame is the one piece of the

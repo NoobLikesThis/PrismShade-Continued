@@ -38,8 +38,8 @@ pub struct Inputs<'a> {
 const MAX_EVIDENCE_LINES: usize = 8;
 const MAX_EVIDENCE_CHARS: usize = 240;
 
-const ADMIN_FIX: &str = "Fully close PrismShade (end any leftover injector.exe or overlay.exe in Task Manager). Right-click PrismShade and choose Run as administrator, accept the UAC prompt, and make sure Roblox is running under the same Windows account. Then start the session again.";
-const AV_FIX: &str = "Add the PrismShade kit folder and your Roblox folder to Windows Security/antivirus exclusions (including Controlled folder access and Exploit protection), run PrismShade as administrator under the same Windows account as Roblox, then fully close and restart Roblox and PrismShade.";
+const ADMIN_FIX: &str = "Fully close Dazed (end any leftover injector.exe or overlay.exe in Task Manager). Right-click Dazed and choose Run as administrator, accept the UAC prompt, and make sure Roblox is running under the same Windows account. Then start the session again.";
+const AV_FIX: &str = "Add the Dazed kit folder and your Roblox folder to Windows Security/antivirus exclusions (including Controlled folder access and Exploit protection), run Dazed as administrator under the same Windows account as Roblox, then fully close and restart Roblox and Dazed.";
 
 fn make_diag(
    state: &str,
@@ -105,7 +105,7 @@ pub fn diagnose(input: &Inputs<'_>) -> DepthDiagnosis {
    let logs = Logs::load(input);
    let bridge_path = input
       .roblox_pid
-      .map(|pid| input.temp_dir.join(format!("prismshade-bridge-{pid}.txt")));
+      .map(|pid| input.temp_dir.join(format!("dazed-bridge-{pid}.txt")));
 
    if let Some(diagnosis) = check_kit(input) {
       return diagnosis;
@@ -117,7 +117,7 @@ pub fn diagnose(input: &Inputs<'_>) -> DepthDiagnosis {
          "error",
          "offsets_client_unsupported",
          "Roblox client not found or not supported",
-         "PrismShade couldn't find a supported 64-bit Roblox client for this Windows account. Roblox may not be installed, or the detected client is 32-bit/unsupported, so there is no supported client for the depth host to arm.",
+         "Dazed couldn't find a supported 64-bit Roblox client for this Windows account. Roblox may not be installed, or the detected client is 32-bit/unsupported, so there is no supported client for the depth host to arm.",
          None,
          Some(
             "Roblox install detection returned no supported 64-bit client (offsets.installed=false).\n\
@@ -134,9 +134,9 @@ pub fn diagnose(input: &Inputs<'_>) -> DepthDiagnosis {
          "warning",
          "offsets_outdated",
          "Offsets are out of date for this Roblox build",
-         "PrismShade's cached offsets don't match the Roblox client installed on this PC, so the depth route can't be patched reliably for the current client build.",
+         "Dazed's cached offsets don't match the Roblox client installed on this PC, so the depth route can't be patched reliably for the current client build.",
          Some(
-            "Fully close Roblox, press Update offsets in PrismShade and wait for it to finish (it may reopen Roblox), then start the session again."
+            "Fully close Roblox, press Update offsets in Dazed and wait for it to finish (it may reopen Roblox), then start the session again."
                .to_string(),
          ),
          Some(
@@ -164,9 +164,9 @@ pub fn diagnose(input: &Inputs<'_>) -> DepthDiagnosis {
          "idle",
          "roblox_not_running",
          "Roblox isn't running",
-         "There is no Roblox client process to arm right now. PrismShade only provides depth while Roblox is open and rendering a 3D scene.",
+         "There is no Roblox client process to arm right now. Dazed only provides depth while Roblox is open and rendering a 3D scene.",
          Some(
-            "Open Roblox, join a 3D experience, then press Start in PrismShade (or let Start launch Roblox for you). Keep the Roblox window open, visible and not minimized."
+            "Open Roblox, join a 3D experience, then press Start in Dazed (or let Start launch Roblox for you). Keep the Roblox window open, visible and not minimized."
                .to_string(),
          ),
          None,
@@ -192,12 +192,12 @@ pub fn diagnose(input: &Inputs<'_>) -> DepthDiagnosis {
       return make_diag(
          "info",
          "session_not_started",
-         "PrismShade session isn't started",
+         "Dazed session isn't started",
          format!(
-            "Roblox is running ({pid_text}), but PrismShade's controller (injector.exe) isn't running, so depth hasn't been armed."
+            "Roblox is running ({pid_text}), but Dazed's controller (injector.exe) isn't running, so depth hasn't been armed."
          ),
          Some(
-            "Press Start in PrismShade and wait a few seconds for it to arm depth and open the overlay."
+            "Press Start in Dazed and wait a few seconds for it to arm depth and open the overlay."
                .to_string(),
          ),
          None,
@@ -239,7 +239,7 @@ pub fn diagnose(input: &Inputs<'_>) -> DepthDiagnosis {
             &logs,
             &sup,
             current_pid,
-            bridge_path.as_deref().unwrap_or_else(|| Path::new("prismshade-bridge.txt")),
+            bridge_path.as_deref().unwrap_or_else(|| Path::new("dazed-bridge.txt")),
          );
       }
       if !input.overlay_running {
@@ -276,14 +276,14 @@ fn check_kit(input: &Inputs<'_>) -> Option<DepthDiagnosis> {
       return Some(make_diag(
          "error",
          "kit_missing",
-         "PrismShade kit folder not found",
-         "PrismShade doesn't know where its kit folder is, so it has no depth host (prismshade-injector.exe) or graphics stub (graphics_cache.dll) to run.",
+         "Dazed kit folder not found",
+         "Dazed doesn't know where its kit folder is, so it has no depth host (dazed-injector.exe) or graphics stub (graphics_cache.dll) to run.",
          Some(
-            "Close PrismShade and reopen the downloaded PrismShade EXE so it extracts its kit, or use Choose kit folder and pick the folder you extracted the kit into. Add that folder to your antivirus exclusions."
+            "Close Dazed and reopen the downloaded Dazed EXE so it extracts its kit, or use Choose kit folder and pick the folder you extracted the kit into. Add that folder to your antivirus exclusions."
                .to_string(),
          ),
          Some(
-            "No kit folder was resolved (kit_dir=None). Reopening the downloaded EXE re-extracts the kit; manually selected folders must contain injector.exe, prismshade-injector.exe and graphics_cache.dll.\n\
+            "No kit folder was resolved (kit_dir=None). Reopening the downloaded EXE re-extracts the kit; manually selected folders must contain injector.exe, dazed-injector.exe and graphics_cache.dll.\n\
              If the folder is already set, send this report."
                .to_string(),
          ),
@@ -292,8 +292,8 @@ fn check_kit(input: &Inputs<'_>) -> Option<DepthDiagnosis> {
    };
 
    let mut missing = Vec::new();
-   if !kit.join("prismshade-injector.exe").is_file() {
-      missing.push("prismshade-injector.exe");
+   if !kit.join("dazed-injector.exe").is_file() {
+      missing.push("dazed-injector.exe");
    }
    if !kit.join("graphics_cache.dll").is_file() {
       missing.push("graphics_cache.dll");
@@ -310,17 +310,17 @@ fn check_kit(input: &Inputs<'_>) -> Option<DepthDiagnosis> {
    Some(make_diag(
       "error",
       "kit_incomplete",
-      "PrismShade kit files are missing",
+      "Dazed kit files are missing",
       format!(
-         "The kit folder `{}` is missing: {list}. PrismShade can't arm depth without these files.",
+         "The kit folder `{}` is missing: {list}. Dazed can't arm depth without these files.",
          kit.display()
       ),
       Some(
-         "Close PrismShade and reopen the downloaded PrismShade EXE so it repairs/re-extracts the kit. If you extracted the kit manually, re-extract the whole archive. Add the kit folder to your antivirus exclusions so files aren't quarantined, then start again."
+         "Close Dazed and reopen the downloaded Dazed EXE so it repairs/re-extracts the kit. If you extracted the kit manually, re-extract the whole archive. Add the kit folder to your antivirus exclusions so files aren't quarantined, then start again."
             .to_string(),
       ),
       Some(format!(
-         "Kit folder: {}\nMissing: {}\nPrismShade needs prismshade-injector.exe and graphics_cache.dll to arm depth.\nIf the files keep disappearing, check antivirus quarantine and send this report.",
+         "Kit folder: {}\nMissing: {}\nDazed needs dazed-injector.exe and graphics_cache.dll to arm depth.\nIf the files keep disappearing, check antivirus quarantine and send this report.",
          kit.display(),
          list
       )),
@@ -331,19 +331,19 @@ fn check_kit(input: &Inputs<'_>) -> Option<DepthDiagnosis> {
 fn not_elevated(logs: &Logs) -> DepthDiagnosis {
    let clues = elevation_clues(logs);
    let mut evidence = Evidence::new();
-   evidence.add("PrismShade elevated: false");
+   evidence.add("Dazed elevated: false");
    for clue in clues.iter().take(4) {
       evidence.add(clue);
    }
    let what = if let Some(clue) = clues.first() {
       format!(
-         "PrismShade was launched without administrator rights, and the depth log shows the failure: `{clue}`. Without an elevated token the depth host can't open Roblox and arm scene depth."
+         "Dazed was launched without administrator rights, and the depth log shows the failure: `{clue}`. Without an elevated token the depth host can't open Roblox and arm scene depth."
       )
    } else {
-      "PrismShade was launched without administrator rights. The depth host needs an elevated token to open Roblox and arm scene depth.".to_string()
+      "Dazed was launched without administrator rights. The depth host needs an elevated token to open Roblox and arm scene depth.".to_string()
    };
    let mut report = String::from(
-      "Depth requires PrismShade to run as administrator under the same Windows account as Roblox.\n\
+      "Depth requires Dazed to run as administrator under the same Windows account as Roblox.\n\
        State: elevated=false",
    );
    if let Some(pid) = logs.pid {
@@ -361,11 +361,11 @@ fn not_elevated(logs: &Logs) -> DepthDiagnosis {
          report.push_str(&format!("  {clue}\n"));
       }
    }
-   report.push_str("If depth still fails after starting PrismShade as administrator, send this report.");
+   report.push_str("If depth still fails after starting Dazed as administrator, send this report.");
    make_diag(
       "error",
       "not_elevated",
-      "PrismShade is not running as administrator",
+      "Dazed is not running as administrator",
       what,
       Some(ADMIN_FIX.to_string()),
       Some(report),
@@ -422,10 +422,10 @@ fn supervisor_not_started(input: &Inputs<'_>, logs: &Logs) -> DepthDiagnosis {
    }
    let what = match &logs.supervisor_path {
       Some(path) => format!(
-         "PrismShade's controller is running, but the depth supervisor hasn't written `supervisor: started` to `{}`. Nothing is mapping the depth stub into Roblox.",
+         "Dazed's controller is running, but the depth supervisor hasn't written `supervisor: started` to `{}`. Nothing is mapping the depth stub into Roblox.",
          path.display()
       ),
-      None => "PrismShade's controller is running, but no depth-supervisor.log exists in the kit or PrismShade log folders. The supervisor either never started or couldn't write its log, so nothing is mapping the depth stub into Roblox.".to_string(),
+      None => "Dazed's controller is running, but no depth-supervisor.log exists in the kit or Dazed log folders. The supervisor either never started or couldn't write its log, so nothing is mapping the depth stub into Roblox.".to_string(),
    };
    let mut report = String::from("Supervisor did not record `supervisor: started`.\n");
    report.push_str(&format!(
@@ -448,7 +448,7 @@ fn supervisor_not_started(input: &Inputs<'_>, logs: &Logs) -> DepthDiagnosis {
       "Depth supervisor never started",
       what,
       Some(
-         "Fully close PrismShade (end any leftover injector.exe or overlay.exe in Task Manager), right-click PrismShade and choose Run as administrator, then press Start again. If the kit is in a read-only folder such as Program Files, move the kit to a writable folder or allow PrismShade to write to its logs folder."
+         "Fully close Dazed (end any leftover injector.exe or overlay.exe in Task Manager), right-click Dazed and choose Run as administrator, then press Start again. If the kit is in a read-only folder such as Program Files, move the kit to a writable folder or allow Dazed to write to its logs folder."
             .to_string(),
       ),
       Some(report),
@@ -466,7 +466,7 @@ fn wrong_client(
 ) -> DepthDiagnosis {
    let what = if armed {
       format!(
-         "The depth supervisor armed Roblox PID {other_pid}, but the Roblox client PrismShade sees now is PID {current_pid}. This usually means an extra Roblox client is still running or a previous client is exiting, so depth was mapped into the wrong process."
+         "The depth supervisor armed Roblox PID {other_pid}, but the Roblox client Dazed sees now is PID {current_pid}. This usually means an extra Roblox client is still running or a previous client is exiting, so depth was mapped into the wrong process."
       )
    } else {
       format!(
@@ -496,10 +496,10 @@ fn wrong_client(
    make_diag(
       "error",
       "wrong_client",
-      "PrismShade is attached to a different Roblox process",
+      "Dazed is attached to a different Roblox process",
       what,
       Some(
-         "Close every Roblox window, then open Task Manager and end any extra RobloxPlayerBeta processes. Fully close PrismShade and start again with only one Roblox client running."
+         "Close every Roblox window, then open Task Manager and end any extra RobloxPlayerBeta processes. Fully close Dazed and start again with only one Roblox client running."
             .to_string(),
       ),
       Some(report),
@@ -536,10 +536,10 @@ fn arming(logs: &Logs, sup: &Supervisor, pid: u32) -> DepthDiagnosis {
    make_diag(
       "info",
       "arming",
-      "PrismShade is still arming depth",
+      "Dazed is still arming depth",
       what,
       Some(
-         "Wait a few seconds and run the diagnosis again. If it stays like this for more than 30 seconds, fully close Roblox and PrismShade, run PrismShade as administrator, then start again."
+         "Wait a few seconds and run the diagnosis again. If it stays like this for more than 30 seconds, fully close Roblox and Dazed, run Dazed as administrator, then start again."
             .to_string(),
       ),
       Some(report),
@@ -568,7 +568,7 @@ fn arming_pending(logs: &Logs, sup: &Supervisor, pid: u32) -> DepthDiagnosis {
       "Depth supervisor is still starting",
       what,
       Some(
-         "Wait a few seconds and run the diagnosis again. If it stays like this, close Roblox and PrismShade, run PrismShade as administrator, then start again."
+         "Wait a few seconds and run the diagnosis again. If it stays like this, close Roblox and Dazed, run Dazed as administrator, then start again."
             .to_string(),
       ),
       Some(report),
@@ -589,7 +589,7 @@ fn client_not_recognized(
       evidence.add(format!("supervisor log: {}", path.display()));
    }
    let what = format!(
-      "Roblox is running (PrismShade's scan sees PID {pid}), but the depth supervisor's log says no client. The supervisor only recognizes the standard 64-bit RobloxPlayerBeta.exe process (a bootstrapper rename counts only when RobloxPlayerBeta.dll sits beside it). A renamed, Microsoft Store, or third-party client won't be armed."
+      "Roblox is running (Dazed's scan sees PID {pid}), but the depth supervisor's log says no client. The supervisor only recognizes the standard 64-bit RobloxPlayerBeta.exe process (a bootstrapper rename counts only when RobloxPlayerBeta.dll sits beside it). A renamed, Microsoft Store, or third-party client won't be armed."
    );
    let mut report = format!(
       "Supervisor reports no client while the launcher process scan sees Roblox PID {pid}.\n\
@@ -608,7 +608,7 @@ fn client_not_recognized(
       "Depth supervisor doesn't see your Roblox client",
       what,
       Some(
-         "Use the standard 64-bit Roblox Player (RobloxPlayerBeta) from roblox.com, not a renamed, Microsoft Store, or third-party client. Close all Roblox processes and third-party bootstrappers, start Roblox, then run PrismShade as administrator and press Start."
+         "Use the standard 64-bit Roblox Player (RobloxPlayerBeta) from roblox.com, not a renamed, Microsoft Store, or third-party client. Close all Roblox processes and third-party bootstrappers, start Roblox, then run Dazed as administrator and press Start."
             .to_string(),
       ),
       Some(report),
@@ -650,7 +650,7 @@ fn bridge_missing(
       "Depth bridge file is missing or stale",
       what,
       Some(
-         "Fully close Roblox and PrismShade. Add the PrismShade kit folder and your Temp folder to your antivirus exclusions, delete the old prismshade-bridge file from Temp if present, run PrismShade as administrator, then start Roblox and PrismShade again."
+         "Fully close Roblox and Dazed. Add the Dazed kit folder and your Temp folder to your antivirus exclusions, delete the old dazed-bridge file from Temp if present, run Dazed as administrator, then start Roblox and Dazed again."
             .to_string(),
       ),
       Some(report),
@@ -687,7 +687,7 @@ fn overlay_not_running(
       "Overlay isn't running",
       what,
       Some(
-         "In PrismShade press Start again or Open overlay and wait a few seconds for the overlay to appear. If it closes immediately, run PrismShade as administrator and add the kit folder to your antivirus exclusions."
+         "In Dazed press Start again or Open overlay and wait a few seconds for the overlay to appear. If it closes immediately, run Dazed as administrator and add the kit folder to your antivirus exclusions."
             .to_string(),
       ),
       Some(report),
@@ -891,7 +891,7 @@ fn overlay_log_missing(
          "The overlay process is running, but its log file `{}` is empty. The overlay likely failed during graphics/engine startup before it could write anything.",
          path.display()
       ),
-      None => "The overlay process is running, but no overlay-*.log exists in the kit logs or %LOCALAPPDATA%/PrismShade/Logs. The overlay likely failed during graphics startup or couldn't write its log.".to_string(),
+      None => "The overlay process is running, but no overlay-*.log exists in the kit logs or %LOCALAPPDATA%/Dazed/Logs. The overlay likely failed during graphics startup or couldn't write its log.".to_string(),
    };
    let mut report = format!(
       "Overlay process is running but no usable overlay-*.log was found (PID {pid}).\n\
@@ -908,7 +908,7 @@ fn overlay_log_missing(
       "Overlay is running without a usable log",
       what,
       Some(
-         "Close PrismShade and end any leftover overlay/eurotrucks2 overlay processes in Task Manager. Add the PrismShade kit folder to your antivirus exclusions, update your GPU driver, run PrismShade as administrator, then press Start again. If it keeps closing, send this report."
+         "Close Dazed and end any leftover overlay/eurotrucks2 overlay processes in Task Manager. Add the Dazed kit folder to your antivirus exclusions, update your GPU driver, run Dazed as administrator, then press Start again. If it keeps closing, send this report."
             .to_string(),
       ),
       Some(report),
@@ -976,7 +976,7 @@ fn bridge_fallback(
       "Overlay D3D12 bridge initialization failed and fell back to D3D11.\n\
        Line: {line}\nError: {error}\n\
        Supervisor: {}\nBridge file: {}\nOverlay log: {}\n\
-       If updating the GPU driver and matching the GPU for Roblox and PrismShade doesn't fix D3D12 bridge startup, send this report.",
+       If updating the GPU driver and matching the GPU for Roblox and Dazed doesn't fix D3D12 bridge startup, send this report.",
       sup.armed_line.as_deref().unwrap_or("(no armed line)"),
       display_path(bridge_path),
       display_optional(&logs.overlay_path)
@@ -987,7 +987,7 @@ fn bridge_fallback(
       "D3D12 depth bridge failed (fell back to D3D11)",
       what,
       Some(
-         "Update your GPU driver (NVIDIA/AMD/Intel) and Windows, close other overlays/recording tools, then restart PrismShade. The bridge needs Direct3D 12 on the GPU PrismShade uses; on a hybrid-GPU laptop set Roblox and PrismShade to the same GPU in Windows Settings > System > Display > Graphics."
+         "Update your GPU driver (NVIDIA/AMD/Intel) and Windows, close other overlays/recording tools, then restart Dazed. The bridge needs Direct3D 12 on the GPU Dazed uses; on a hybrid-GPU laptop set Roblox and Dazed to the same GPU in Windows Settings > System > Display > Graphics."
             .to_string(),
       ),
       Some(report),
@@ -1024,7 +1024,7 @@ fn overlay_init_failed(
       "Overlay graphics initialization failed",
       what,
       Some(
-         "Update your GPU driver (NVIDIA/AMD/Intel) and Windows, close other overlays/recording tools, then restart PrismShade. On a hybrid-GPU laptop set Roblox and PrismShade to the same GPU in Windows Settings > System > Display > Graphics. Run PrismShade as administrator and start again."
+         "Update your GPU driver (NVIDIA/AMD/Intel) and Windows, close other overlays/recording tools, then restart Dazed. On a hybrid-GPU laptop set Roblox and Dazed to the same GPU in Windows Settings > System > Display > Graphics. Run Dazed as administrator and start again."
             .to_string(),
       ),
       Some(report),
@@ -1061,7 +1061,7 @@ fn overlay_present_failed(
       "Overlay failed while drawing or presenting",
       what,
       Some(
-         "Update your GPU driver, close other overlay/recording apps, and restart PrismShade. On hybrid-GPU laptops set Roblox and PrismShade to the same GPU in Windows Settings > System > Display > Graphics. If Roblox is fullscreen, switch it to windowed or borderless."
+         "Update your GPU driver, close other overlay/recording apps, and restart Dazed. On hybrid-GPU laptops set Roblox and Dazed to the same GPU in Windows Settings > System > Display > Graphics. If Roblox is fullscreen, switch it to windowed or borderless."
             .to_string(),
       ),
       Some(report),
@@ -1081,7 +1081,7 @@ fn underui_size_mismatch(
    evidence.add(line);
    evidence.add_opt(&sup.armed_line);
    let what = format!(
-      "The under-UI scene requested a {request} render size while the overlay swap chain is {swap}. PrismShade skips under-UI scene processing while those sizes differ, so effects can freeze or stop updating."
+      "The under-UI scene requested a {request} render size while the overlay swap chain is {swap}. Dazed skips under-UI scene processing while those sizes differ, so effects can freeze or stop updating."
    );
    let report = format!(
       "Under-UI scene size mismatch.\n\
@@ -1098,7 +1098,7 @@ fn underui_size_mismatch(
       "Under-UI render size mismatch",
       what,
       Some(
-         "Make Roblox and the PrismShade overlay the same size: run Roblox in windowed or borderless mode at your display resolution, turn off display scaling/DPI overrides for Roblox, or change the output height/scale in PrismShade Settings. Then restart Roblox and PrismShade."
+         "Make Roblox and the Dazed overlay the same size: run Roblox in windowed or borderless mode at your display resolution, turn off display scaling/DPI overrides for Roblox, or change the output height/scale in Dazed Settings. Then restart Roblox and Dazed."
             .to_string(),
       ),
       Some(report),
@@ -1126,13 +1126,13 @@ fn depth_source_rejected(
    evidence.add(format!("HRESULT {raw}: {meaning}"));
    evidence.add_opt(&sup.armed_line);
    let what = format!(
-      "The overlay found Roblox's shared depth texture (handle {handle}, size {size}) but couldn't open it on its own graphics device: HRESULT {raw} — {meaning}. This is usually different GPUs for Roblox and PrismShade, a GPU driver limitation, or an access problem between the two processes."
+      "The overlay found Roblox's shared depth texture (handle {handle}, size {size}) but couldn't open it on its own graphics device: HRESULT {raw} — {meaning}. This is usually different GPUs for Roblox and Dazed, a GPU driver limitation, or an access problem between the two processes."
    );
    let report = format!(
       "Overlay rejected the shared depth texture for Roblox PID {pid}.\n\
        Line: {line}\nHRESULT {raw}: {meaning}\nSize: {size}, handle: {handle}\n\
        Supervisor: {}\nBridge file: {}\nOverlay log: {}\n\
-       If matching the GPU for Roblox and PrismShade, running elevated under the same account, and updating the GPU driver doesn't fix it, send this report.",
+       If matching the GPU for Roblox and Dazed, running elevated under the same account, and updating the GPU driver doesn't fix it, send this report.",
       sup.armed_line.as_deref().unwrap_or("(no armed line)"),
       display_path(bridge_path),
       display_optional(&logs.overlay_path)
@@ -1143,7 +1143,7 @@ fn depth_source_rejected(
       "Overlay couldn't open Roblox's shared depth texture",
       what,
       Some(
-         "On laptops with two GPUs (hybrid graphics), set both Roblox and PrismShade to the same GPU: open Windows Settings > System > Display > Graphics, add RobloxPlayerBeta.exe and the PrismShade launcher/overlay, and choose the same GPU for both. Run PrismShade as administrator under the same Windows account as Roblox, update your GPU driver, then fully restart Roblox and PrismShade."
+         "On laptops with two GPUs (hybrid graphics), set both Roblox and Dazed to the same GPU: open Windows Settings > System > Display > Graphics, add RobloxPlayerBeta.exe and the Dazed launcher/overlay, and choose the same GPU for both. Run Dazed as administrator under the same Windows account as Roblox, update your GPU driver, then fully restart Roblox and Dazed."
             .to_string(),
       ),
       Some(report),
@@ -1206,7 +1206,7 @@ fn msaa_required(
 ) -> DepthDiagnosis {
    let mut evidence = Evidence::new();
    evidence.add(&status.line);
-   let what = "Roblox is rendering with MSAA (multisampled anti-aliasing), so its depth buffer is multisampled. PrismShade needs a validated resolve before it can use that depth, and none succeeded.".to_string();
+   let what = "Roblox is rendering with MSAA (multisampled anti-aliasing), so its depth buffer is multisampled. Dazed needs a validated resolve before it can use that depth, and none succeeded.".to_string();
    let report = format!(
       "Depth status reason: MSAA depth requires a validated resolve.\n\
        Line: {}\n{}\n\
@@ -1217,10 +1217,10 @@ fn msaa_required(
    make_diag(
       "warning",
       "msaa_depth_requires_resolve",
-      "MSAA depth needs a resolve PrismShade can't validate",
+      "MSAA depth needs a resolve Dazed can't validate",
       what,
       Some(
-         "In Roblox open Settings > Video, lower Graphics Quality or turn off MSAA/anti-aliasing (set it to 1x), then fully restart Roblox and PrismShade."
+         "In Roblox open Settings > Video, lower Graphics Quality or turn off MSAA/anti-aliasing (set it to 1x), then fully restart Roblox and Dazed."
             .to_string(),
       ),
       Some(report),
@@ -1254,7 +1254,7 @@ fn depth_format_unsupported(
       "Roblox's depth format isn't supported",
       what,
       Some(
-         "In Roblox open Settings > Video, lower Graphics Quality, turn off MSAA/anti-aliasing, and try windowed mode at a standard resolution such as 1920x1080 or 1280x720. Then restart Roblox and PrismShade."
+         "In Roblox open Settings > Video, lower Graphics Quality, turn off MSAA/anti-aliasing, and try windowed mode at a standard resolution such as 1920x1080 or 1280x720. Then restart Roblox and Dazed."
             .to_string(),
       ),
       Some(report),
@@ -1275,7 +1275,7 @@ fn depth_readback_failed(
    let report = format!(
       "Depth status reason: Depth readback failed.\n\
        Line: {}\n{}\n\
-       If it repeats after restarting Roblox and PrismShade, send this report.",
+       If it repeats after restarting Roblox and Dazed, send this report.",
       status.line,
       shared_report_tail(logs, sup, pid, bridge_path)
    );
@@ -1285,7 +1285,7 @@ fn depth_readback_failed(
       "Depth readback failed",
       what,
       Some(
-         "Fully restart Roblox and PrismShade. Lower Roblox Graphics Quality and turn off MSAA/anti-aliasing; close GPU overclocking or recording overlays, and update your GPU driver if it repeats."
+         "Fully restart Roblox and Dazed. Lower Roblox Graphics Quality and turn off MSAA/anti-aliasing; close GPU overclocking or recording overlays, and update your GPU driver if it repeats."
             .to_string(),
       ),
       Some(report),
@@ -1316,7 +1316,7 @@ fn depth_capture_stopped(
       "Depth capture stopped",
       what,
       Some(
-         "Wait for the experience to finish loading. If it stays stopped, leave and rejoin the experience, or fully restart Roblox and PrismShade."
+         "Wait for the experience to finish loading. If it stays stopped, leave and rejoin the experience, or fully restart Roblox and Dazed."
             .to_string(),
       ),
       Some(report),
@@ -1347,7 +1347,7 @@ fn depth_readback_pending(
       "Depth is still waiting on GPU readback",
       what,
       Some(
-         "Wait a few seconds in the 3D scene. If it stays pending, lower Roblox Graphics Quality, restart Roblox and PrismShade, or update your GPU driver."
+         "Wait a few seconds in the 3D scene. If it stays pending, lower Roblox Graphics Quality, restart Roblox and Dazed, or update your GPU driver."
             .to_string(),
       ),
       Some(report),
@@ -1378,7 +1378,7 @@ fn depth_readback_unvalidated(
       "Depth readback isn't validated yet",
       what,
       Some(
-         "Wait a few seconds in a 3D scene with the Roblox window visible. If it persists, lower Roblox Graphics Quality, fully restart Roblox and PrismShade, and update your GPU driver."
+         "Wait a few seconds in a 3D scene with the Roblox window visible. If it persists, lower Roblox Graphics Quality, fully restart Roblox and Dazed, and update your GPU driver."
             .to_string(),
       ),
       Some(report),
@@ -1407,10 +1407,10 @@ fn external_depth_candidate(
    make_diag(
       "warning",
       "external_depth_candidate",
-      "PrismShade is using unverified candidate depth",
+      "Dazed is using unverified candidate depth",
       what,
       Some(
-         "Join a 3D experience and keep the Roblox window visible and not minimized. Close extra Roblox clients, fully restart Roblox and PrismShade, and on hybrid-GPU laptops set both to the same GPU in Windows Settings > System > Display > Graphics. If you changed game settings, press Update offsets."
+         "Join a 3D experience and keep the Roblox window visible and not minimized. Close extra Roblox clients, fully restart Roblox and Dazed, and on hybrid-GPU laptops set both to the same GPU in Windows Settings > System > Display > Graphics. If you changed game settings, press Update offsets."
             .to_string(),
       ),
       Some(report),
@@ -1427,9 +1427,9 @@ fn depth_preview(ev: &OverlayEvents) -> DepthDiagnosis {
       "info",
       "depth_preview",
       "Depth preview mode is active",
-      "PrismShade/the overlay is in depth preview mode (DEPTHSTATUS value=3). Preview shows a depth view for inspection rather than live validated scene depth.",
+      "Dazed/the overlay is in depth preview mode (DEPTHSTATUS value=3). Preview shows a depth view for inspection rather than live validated scene depth.",
       Some(
-         "Open the PrismShade overlay menu and turn off depth preview (or restart PrismShade with preview disabled), then check the diagnosis again."
+         "Open the Dazed overlay menu and turn off depth preview (or restart Dazed with preview disabled), then check the diagnosis again."
             .to_string(),
       ),
       None,
@@ -1490,7 +1490,7 @@ fn no_shared_depth(
       "No shared depth is reaching the overlay",
       what,
       Some(
-         "Keep Roblox in a 3D experience with the window visible and not minimized. Run PrismShade as administrator under the same Windows account as Roblox. On a laptop with two GPUs, set both Roblox and PrismShade to the same GPU in Windows Settings > System > Display > Graphics. Then fully restart Roblox and PrismShade and start the session again."
+         "Keep Roblox in a 3D experience with the window visible and not minimized. Run Dazed as administrator under the same Windows account as Roblox. On a laptop with two GPUs, set both Roblox and Dazed to the same GPU in Windows Settings > System > Display > Graphics. Then fully restart Roblox and Dazed and start the session again."
             .to_string(),
       ),
       Some(report),
@@ -1573,7 +1573,7 @@ fn unknown_fallback(
       "Depth isn't confirmed and the cause is unknown",
       "Depth is not confirmed and logs didn't match a known cause.",
       Some(
-         "Copy the logs from Diagnostics. Fully close PrismShade and Roblox, restart PrismShade as administrator, then start Roblox and the session again. If depth still isn't working, send the copied logs and this report."
+         "Copy the logs from Diagnostics. Fully close Dazed and Roblox, restart Dazed as administrator, then start Roblox and the session again. If depth still isn't working, send the copied logs and this report."
             .to_string(),
       ),
       Some(report),
@@ -1613,7 +1613,7 @@ fn arm_failure(
          "A kit file required for depth is missing",
          format!("The depth host couldn't arm {pid_text} because a kit file is missing: {error}."),
          Some(
-            "Close PrismShade and reopen the downloaded PrismShade EXE so it repairs/re-extracts the kit (or re-extract the whole archive). Add the kit folder to your antivirus exclusions, then start again."
+            "Close Dazed and reopen the downloaded Dazed EXE so it repairs/re-extracts the kit (or re-extract the whole archive). Add the kit folder to your antivirus exclusions, then start again."
                .to_string(),
          ),
          Some(report),
@@ -1638,7 +1638,7 @@ fn arm_failure(
       for clue in elevation_clues(logs) {
          report.push_str(&format!("  {clue}\n"));
       }
-      report.push_str("If starting PrismShade as administrator under the same account as Roblox doesn't clear it, send this report.");
+      report.push_str("If starting Dazed as administrator under the same account as Roblox doesn't clear it, send this report.");
       return make_diag(
          "error",
          "not_elevated",
@@ -1678,10 +1678,10 @@ fn arm_failure(
          "arm_access_denied",
          "Windows denied the depth host access to Roblox",
          format!(
-            "The depth host was denied access to Roblox ({pid_text}): {error}. This is usually an elevation/account mismatch between PrismShade and Roblox or antivirus blocking the kit."
+            "The depth host was denied access to Roblox ({pid_text}): {error}. This is usually an elevation/account mismatch between Dazed and Roblox or antivirus blocking the kit."
          ),
          Some(format!(
-            "{ADMIN_FIX} Also add the PrismShade kit folder and your Roblox folder to Windows Security/antivirus exclusions, including Controlled folder access and Exploit protection."
+            "{ADMIN_FIX} Also add the Dazed kit folder and your Roblox folder to Windows Security/antivirus exclusions, including Controlled folder access and Exploit protection."
          )),
          Some(report),
          evidence.finish(),
@@ -1709,10 +1709,10 @@ fn arm_failure(
          "arm_timeout",
          "Depth host timed out while arming Roblox",
          format!(
-            "The depth host (prismshade-injector.exe) hung while arming {pid_text} and was stopped: {error}."
+            "The depth host (dazed-injector.exe) hung while arming {pid_text} and was stopped: {error}."
          ),
          Some(format!(
-            "Fully close Roblox and PrismShade. {AV_FIX} Then start Roblox and PrismShade again."
+            "Fully close Roblox and Dazed. {AV_FIX} Then start Roblox and Dazed again."
          )),
          Some(report),
          evidence.finish(),
@@ -1808,7 +1808,7 @@ fn arm_failure(
          "Depth host couldn't map into Roblox",
          what,
          Some(format!(
-            "Add the PrismShade kit folder and your Roblox folder to Windows Security/antivirus exclusions (including Controlled folder access and Exploit protection), close other overlays/anti-cheat tools, run PrismShade as administrator under the same Windows account as Roblox, then fully restart Roblox and PrismShade."
+            "Add the Dazed kit folder and your Roblox folder to Windows Security/antivirus exclusions (including Controlled folder access and Exploit protection), close other overlays/anti-cheat tools, run Dazed as administrator under the same Windows account as Roblox, then fully restart Roblox and Dazed."
          )),
          Some(report),
          evidence.finish(),
@@ -1848,7 +1848,7 @@ fn arm_failure(
             "The stub was mapped into {pid_text}, but writing the depth context slot (patchom 33) failed: {error}. This usually means Roblox updated, the context table scan raced startup, or the cached offsets need refreshing."
          ),
          Some(
-            "Fully close Roblox, press Update offsets in PrismShade and wait for it to finish, then start Roblox and PrismShade again. If it still fails, send this report — the context patch needs a developer update."
+            "Fully close Roblox, press Update offsets in Dazed and wait for it to finish, then start Roblox and Dazed again. If it still fails, send this report — the context patch needs a developer update."
                .to_string(),
          ),
          Some(report),
@@ -1882,10 +1882,10 @@ fn arm_failure(
       "arm_failed",
       "Depth host failed to arm Roblox",
       format!(
-         "The depth supervisor tried to arm {pid_text} but prismshade-injector.exe failed: {error}."
+         "The depth supervisor tried to arm {pid_text} but dazed-injector.exe failed: {error}."
       ),
       Some(format!(
-         "Fully close Roblox and PrismShade, run PrismShade as administrator under the same Windows account as Roblox, check antivirus isn't blocking the kit folder, then start again."
+         "Fully close Roblox and Dazed, run Dazed as administrator under the same Windows account as Roblox, check antivirus isn't blocking the kit folder, then start again."
       )),
       Some(report),
       evidence.finish(),
@@ -2370,7 +2370,7 @@ mod tests {
    impl Scratch {
       fn new(name: &str) -> Self {
          let root = std::env::temp_dir().join(format!(
-            "prismshade-depth-diag-test-{name}-{}",
+            "dazed-depth-diag-test-{name}-{}",
             std::process::id()
          ));
          let _ = fs::remove_dir_all(&root);
@@ -2379,7 +2379,7 @@ mod tests {
          let temp = root.join("temp");
          fs::create_dir_all(&logs).unwrap();
          fs::create_dir_all(&temp).unwrap();
-         fs::write(kit.join("prismshade-injector.exe"), b"x").unwrap();
+         fs::write(kit.join("dazed-injector.exe"), b"x").unwrap();
          fs::write(kit.join("graphics_cache.dll"), b"x").unwrap();
          Self { root, kit, logs, temp }
       }
@@ -2454,14 +2454,14 @@ mod tests {
    #[test]
    fn missing_kit_files_are_named() {
       let scratch = Scratch::new("kit-missing");
-      fs::remove_file(scratch.kit.join("prismshade-injector.exe")).unwrap();
+      fs::remove_file(scratch.kit.join("dazed-injector.exe")).unwrap();
       let d = diagnose_with(&scratch, |_| {});
       assert_eq!(d.code, "kit_incomplete");
       assert_eq!(d.state, "error");
-      assert!(d.what.contains("prismshade-injector.exe"), "{}", d.what);
+      assert!(d.what.contains("dazed-injector.exe"), "{}", d.what);
       assert!(!d.what.contains("graphics_cache.dll"));
       assert!(d.self_fix.as_deref().unwrap_or("").contains("re-extract"));
-      assert!(d.report.as_deref().unwrap_or("").contains("prismshade-injector.exe"));
+      assert!(d.report.as_deref().unwrap_or("").contains("dazed-injector.exe"));
 
       let scratch = Scratch::new("kit-missing-stub");
       fs::remove_file(scratch.kit.join("graphics_cache.dll")).unwrap();
@@ -2476,7 +2476,7 @@ mod tests {
       let scratch = Scratch::new("not-elevated");
       scratch.write_log(
          "depth-supervisor.log",
-         "supervisor: started\nsupervisor: arm failed: could not start prismshade-injector.exe: The requested operation requires elevation. (os error 740) (the depth host needs administrator; the launcher must run elevated); retrying in 5s\n",
+         "supervisor: started\nsupervisor: arm failed: could not start dazed-injector.exe: The requested operation requires elevation. (os error 740) (the depth host needs administrator; the launcher must run elevated); retrying in 5s\n",
       );
       let d = diagnose_with(&scratch, |input| input.elevated = false);
       assert_eq!(d.code, "not_elevated");
@@ -2559,7 +2559,7 @@ mod tests {
    fn arm_failed_os_error_740_is_elevation_failure() {
       let scratch = Scratch::new("arm-740");
       scratch.arm_failed_log(
-         "could not start prismshade-injector.exe: The requested operation requires elevation. (os error 740) (the depth host needs administrator; the launcher must run elevated)",
+         "could not start dazed-injector.exe: The requested operation requires elevation. (os error 740) (the depth host needs administrator; the launcher must run elevated)",
       );
       let d = diagnose_with(&scratch, |_| {});
       assert_eq!(d.code, "not_elevated");
@@ -2571,7 +2571,7 @@ mod tests {
    #[test]
    fn arm_failed_access_denied_is_specific() {
       let scratch = Scratch::new("arm-access-denied");
-      scratch.arm_failed_log("could not start prismshade-injector.exe: Access is denied. (os error 5)");
+      scratch.arm_failed_log("could not start dazed-injector.exe: Access is denied. (os error 5)");
       let d = diagnose_with(&scratch, |_| {});
       assert_eq!(d.code, "arm_access_denied");
       assert!(d.what.contains("Access is denied") || d.what.contains("access"));
@@ -2639,7 +2639,7 @@ mod tests {
    #[test]
    fn arm_timeout_reports_hung_host() {
       let scratch = Scratch::new("arm-timeout");
-      scratch.arm_failed_log("prismshade-injector.exe mapdisguised: timed out after 120s");
+      scratch.arm_failed_log("dazed-injector.exe mapdisguised: timed out after 120s");
       let d = diagnose_with(&scratch, |_| {});
       assert_eq!(d.code, "arm_timeout");
       assert!(d.what.contains("120s"), "{}", d.what);
@@ -2705,10 +2705,10 @@ mod tests {
       scratch.armed_logs();
       let d = diagnose_with(&scratch, |input| input.bridge_live = false);
       assert_eq!(d.code, "bridge_missing");
-      assert!(d.what.contains("prismshade-bridge-4321.txt"), "{}", d.what);
+      assert!(d.what.contains("dazed-bridge-4321.txt"), "{}", d.what);
       assert!(d.what.contains("missing"));
       let report = d.report.as_deref().unwrap_or("");
-      assert!(report.contains("prismshade-bridge-4321.txt"), "{report}");
+      assert!(report.contains("dazed-bridge-4321.txt"), "{report}");
       assert!(d.self_fix.as_deref().unwrap_or("").contains("Temp"));
    }
 

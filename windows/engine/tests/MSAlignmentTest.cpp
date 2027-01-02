@@ -337,7 +337,7 @@ void write_preset(const char *name, const char *techniques) {
 
 int main(int argc, char **argv) {
    if (argc < 2) {
-      std::printf("usage: prismfx-alignment-test <alignment effects directory>\n");
+      std::printf("usage: dazedfx-alignment-test <alignment effects directory>\n");
       return 1;
    }
 

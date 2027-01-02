@@ -5,10 +5,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$runtime = Join-Path $PSScriptRoot "PrismShadeRuntime.dll"
-$injector = Join-Path $PSScriptRoot "prismshade-injector.exe"
-$viewer = Join-Path $PSScriptRoot "prismshade-depth.exe"
-$hostExecutable = Join-Path $PSScriptRoot "prismshade-depth-host.exe"
+$runtime = Join-Path $PSScriptRoot "DazedRuntime.dll"
+$injector = Join-Path $PSScriptRoot "dazed-injector.exe"
+$viewer = Join-Path $PSScriptRoot "dazed-depth.exe"
+$hostExecutable = Join-Path $PSScriptRoot "dazed-depth-host.exe"
 $logs = Join-Path $PSScriptRoot "logs"
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
 
@@ -46,7 +46,7 @@ try {
    if ($started) {
       & $injector stop $TargetPid $runtime
       if ($LASTEXITCODE -ne 0) { Write-Warning "Capture stop was not confirmed; close the test process." }
-      $runtimeLog = Join-Path $env:TEMP "PrismShadeWindows-$TargetPid.log"
+      $runtimeLog = Join-Path $env:TEMP "DazedWindows-$TargetPid.log"
       $viewerLog = Join-Path $PSScriptRoot "depth-viewer-$TargetPid.log"
       foreach ($file in @($runtimeLog, $viewerLog)) {
          if (Test-Path $file) { Copy-Item $file $logs -Force }

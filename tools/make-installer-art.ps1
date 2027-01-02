@@ -95,7 +95,7 @@ $hg.Clear($ground)
 DrawMark $hg 22 28.5 30
 $font = New-Object System.Drawing.Font "Segoe UI Semibold", 11, ([System.Drawing.FontStyle]::Regular), ([System.Drawing.GraphicsUnit]::Pixel)
 $brushInk = New-Object System.Drawing.SolidBrush $ink
-$hg.DrawString("PrismShade", $font, $brushInk, 42, 14)
+$hg.DrawString("Dazed", $font, $brushInk, 42, 14)
 $fontSmall = New-Object System.Drawing.Font "Segoe UI", 9, ([System.Drawing.FontStyle]::Regular), ([System.Drawing.GraphicsUnit]::Pixel)
 $brushMuted = New-Object System.Drawing.SolidBrush $muted
 $hg.DrawString("setup", $fontSmall, $brushMuted, 43, 30)
@@ -111,7 +111,7 @@ $wg.Clear($ground)
 DrawMark $wg 82 96 74
 $fontName = New-Object System.Drawing.Font "Segoe UI Semibold", 17, ([System.Drawing.FontStyle]::Regular), ([System.Drawing.GraphicsUnit]::Pixel)
 $inkBrush = New-Object System.Drawing.SolidBrush $ink
-$wg.DrawString("PrismShade", $fontName, $inkBrush, 22, 156)
+$wg.DrawString("Dazed", $fontName, $inkBrush, 22, 156)
 $fontTag = New-Object System.Drawing.Font "Segoe UI", 11, ([System.Drawing.FontStyle]::Regular), ([System.Drawing.GraphicsUnit]::Pixel)
 $mutedBrush = New-Object System.Drawing.SolidBrush $muted
 $wg.DrawString("shader overlay for Roblox", $fontTag, $mutedBrush, 23, 180)

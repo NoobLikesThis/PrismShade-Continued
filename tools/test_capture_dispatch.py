@@ -12,7 +12,7 @@ import tempfile
 
 
 def check_capture_dispatch(compiler, nm, source):
-   with tempfile.TemporaryDirectory(prefix="prismshade-capture-abi-") as temporary:
+   with tempfile.TemporaryDirectory(prefix="dazed-capture-abi-") as temporary:
       output = Path(temporary) / "capture.obj"
       subprocess.run([
          compiler, "-std=c++17", "-O3", "-DNDEBUG", "-DUNICODE", "-D_UNICODE",

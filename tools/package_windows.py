@@ -1,4 +1,4 @@
-"""Package the Windows PrismShade overlay and diagnostic controls under out/."""
+"""Package the Windows Dazed overlay and diagnostic controls under out/."""
 
 import argparse
 import hashlib
@@ -28,15 +28,15 @@ def package_windows(root, build):
    if overlay not in ("overlay.exe", "eurotrucks2.exe"):
       raise ValueError("Unexpected Windows overlay filename")
    nvidia = overlay == "eurotrucks2.exe"
-   kit_name = "PrismShade-Windows-NVIDIA-Test-x64" if nvidia else "PrismShade-Windows-Test-x64"
-   names = ("injector.exe", overlay, "PrismShadeRuntime.dll",
-      "prismshade-injector.exe", "prismshade-depth.exe", "prismshade-depth-host.exe",
-      "PrismShadeLoaderControl.dll", "PrismShadeLoaderReject.dll", "PrismShade.addon",
-      "PrismShadeEngine.dll")
+   kit_name = "Dazed-Windows-NVIDIA-Test-x64" if nvidia else "Dazed-Windows-Test-x64"
+   names = ("injector.exe", overlay, "DazedRuntime.dll",
+      "dazed-injector.exe", "dazed-depth.exe", "dazed-depth-host.exe",
+      "DazedLoaderControl.dll", "DazedLoaderReject.dll", "Dazed.addon",
+      "DazedEngine.dll")
    # The stub the depth supervisor maps, the producer the mapper delivers and
    # the offline renderer the Captures page runs. They are optional in fixture
    # kits; a real build produces all three in the artifacts folder.
-   for extra in ("PrismShadeDepthStub.dll", "PrismShadeProducer.dll", "prismshade-render.exe"):
+   for extra in ("DazedDepthStub.dll", "DazedProducer.dll", "dazed-render.exe"):
       if (build / extra).is_file():
          names = names + (extra,)
    for name in names:
@@ -75,7 +75,7 @@ The current log folder is printed in the injector console.
    packaged = (*names, "test-depth.ps1", "observe-roblox.cmd", "test-manual.cmd", "test-loader.cmd", "README.md", "LICENSE",
       "MinHook-LICENSE.txt", "FX-Compiler-LICENSE.md", "ImGui-LICENSE.txt")
    manifest = {
-      "name": "PrismShade Windows NVIDIA filename test kit" if nvidia else "PrismShade Windows test kit",
+      "name": "Dazed Windows NVIDIA filename test kit" if nvidia else "Dazed Windows test kit",
       "architecture": "AMD64",
       "build": "2026-10-09-bootstrap-clients",
       "overlay_executable": overlay,
@@ -85,11 +85,11 @@ The current log folder is printed in the injector console.
       "quit_diagnostics": "observe-roblox.cmd uses injector.exe --observe with no loading or startup registration; target exit codes and capture setup stages are logged.",
       "fixture_diagnostics": "Double-click test-manual.cmd after closing other sessions. Timestamped depth-host logs identify stage, graphics/Windows failures, child PIDs, the targeted status-window shutdown request and decimal/hex exit codes. Injector logs record observed console-control events.",
       "control_protocol": "PSC1 v1: fixed 72-byte account/session-local control packets; creation identities and peer image checks.",
-      "setup": f"The tray Configure PrismShade action opens {overlay} --setup; ordinary launches never open the colored preview.",
+      "setup": f"The tray Configure Dazed action opens {overlay} --setup; ordinary launches never open the colored preview.",
       "runtime_validation": "Consult tester logs; cross-compilation does not verify Windows execution.",
       "minhook_revision": "c3fcafdc10146beb5919319d0683e44e3c30d537",
-      "engine": "PrismShadeEngine.dll",
-      "menu_addon": "PrismShade.addon is loaded by the PrismShade engine inside the overlay process.",
+      "engine": "DazedEngine.dll",
+      "menu_addon": "Dazed.addon is loaded by the Dazed engine inside the overlay process.",
       "sha256": {name: hashlib.sha256((output / name).read_bytes()).hexdigest() for name in packaged},
    }
    (output / "manifest.json").write_text(json.dumps(manifest, indent=3) + "\n", encoding="utf-8")

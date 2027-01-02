@@ -26,8 +26,8 @@
 #include "../loaders/MSApiResolve.h"
 
 // Declared here, defined with the other process helpers further down (inside
-// prismshade::windows, so the declaration names the same unnamed namespace).
-namespace prismshade::windows {
+// dazed::windows, so the declaration names the same unnamed namespace).
+namespace dazed::windows {
 namespace {
 std::uint64_t target_creation(std::uint32_t pid);
 }
@@ -42,7 +42,7 @@ static bool load_proxy_module(DWORD pid, const wchar_t *path, std::uint64_t swap
    wchar_t attachPath[MAX_PATH]{};
    wchar_t folder[MAX_PATH]{};
    if (GetTempPathW(MAX_PATH, folder) != 0) {
-      swprintf_s(attachPath, L"%lsprismshade-attach-%lu.txt", folder,
+      swprintf_s(attachPath, L"%lsdazed-attach-%lu.txt", folder,
          static_cast<unsigned long>(pid));
       HANDLE file = CreateFileW(attachPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
          CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -55,19 +55,19 @@ static bool load_proxy_module(DWORD pid, const wchar_t *path, std::uint64_t swap
          const int length = std::snprintf(text, sizeof(text), "%llx %lu %llx",
             static_cast<unsigned long long>(swapchain),
             static_cast<unsigned long>(pid),
-            static_cast<unsigned long long>(prismshade::windows::target_creation(pid)));
+            static_cast<unsigned long long>(dazed::windows::target_creation(pid)));
          DWORD wrote = 0;
          if (length > 0) WriteFile(file, text, static_cast<DWORD>(length), &wrote, nullptr);
          CloseHandle(file);
       }
    }
-   return prismshade::windows::manual_map_pid(pid, std::filesystem::path(path), true, 0, true);
+   return dazed::windows::manual_map_pid(pid, std::filesystem::path(path), true, 0, true);
 }
 // The producer goes in through the mapper, carrying a swapchain pointer it was
 
 
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 ExternalDepthServer::~ExternalDepthServer()
 {
@@ -613,13 +613,13 @@ std::filesystem::path offsets_cache_root()
    wchar_t local[MAX_PATH]{};
    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
    if (length != 0 && length < MAX_PATH)
-      return std::filesystem::path(local) / L"PrismShade" / L"offsets";
+      return std::filesystem::path(local) / L"Dazed" / L"offsets";
    // Without a profile folder a cache is still better than re-dumping per launch;
    // temp is per-user in a normal session.
    std::error_code ignored;
    const std::filesystem::path temp = std::filesystem::temp_directory_path(ignored);
    if (ignored || temp.empty()) return {};
-   return temp / L"PrismShade-offsets";
+   return temp / L"Dazed-offsets";
 }
 
 std::wstring build_key(std::uint64_t size, std::uint32_t stamp)
@@ -720,7 +720,7 @@ static void perform_flip(DWORD pid, unsigned waitMilliseconds)
    wchar_t folder[MAX_PATH]{};
    wchar_t path[MAX_PATH]{};
    if (GetTempPathW(MAX_PATH, folder) == 0) return;
-   swprintf_s(path, L"%lsprismshade-flip-%lu.txt", folder,
+   swprintf_s(path, L"%lsdazed-flip-%lu.txt", folder,
       static_cast<unsigned long>(pid));
    for (unsigned attempt = 0; attempt < 40; ++attempt) {
       Sleep(waitMilliseconds > 0 ? waitMilliseconds : 250);
@@ -748,7 +748,7 @@ static void perform_flip(DWORD pid, unsigned waitMilliseconds)
       // ends the session, the trigger is the write to the object's page and not
       // the table the object is pointed at.
       unsigned long long value = clone;
-      if (flag_file_present(L"prismshade-flip-noop.flag")) {
+      if (flag_file_present(L"dazed-flip-noop.flag")) {
          if (ReadProcessMemory(process, reinterpret_cast<void *>(object), &value,
                sizeof(value), nullptr) == FALSE) value = clone;
       }
@@ -771,7 +771,7 @@ static void perform_flip(DWORD pid, unsigned waitMilliseconds)
 static HANDLE create_hit_event(DWORD pid)
 {
    wchar_t name[64]{};
-   swprintf_s(name, L"Local\\PrismShadeHit-%lu", static_cast<unsigned long>(pid));
+   swprintf_s(name, L"Local\\DazedHit-%lu", static_cast<unsigned long>(pid));
    return CreateEventW(nullptr, TRUE, FALSE, name);
 }
 
@@ -836,7 +836,7 @@ bool deliver_producer(std::uint32_t target)
 {
    wchar_t *proxy = nullptr;
    std::size_t proxyLength = 0;
-   if (_wdupenv_s(&proxy, &proxyLength, L"PRISMSHADE_LOAD_PROXY") != 0
+   if (_wdupenv_s(&proxy, &proxyLength, L"DAZED_LOAD_PROXY") != 0
        || proxy == nullptr || *proxy == 0) {
       std::free(proxy);
       return false;
@@ -846,10 +846,10 @@ bool deliver_producer(std::uint32_t target)
    // loaded until the renderer builds its device: a single look found no module,
    // no scan ran at all, and the session published nothing.  Wait for the
    // swapchain instead of spending the one map attempt on an empty client.
-   bool found = prismshade::windows::manual_map_find_swapchain(target, &object);
+   bool found = dazed::windows::manual_map_find_swapchain(target, &object);
    for (int attempt = 0; attempt < 120 && !found; ++attempt) {
       Sleep(500);
-      found = prismshade::windows::manual_map_find_swapchain(target, &object);
+      found = dazed::windows::manual_map_find_swapchain(target, &object);
       if (!found && attempt % 20 == 19)
          std::printf("EXTERNAL load swapchain-wait attempts=%d\n", attempt + 1);
    }
@@ -898,7 +898,7 @@ bool map_stub(std::uint32_t target)
    wchar_t tempPath[MAX_PATH]{};
    const DWORD tempLength = GetTempPathW(MAX_PATH, tempPath);
    const std::filesystem::path record = tempLength > 0
-      ? std::filesystem::path(tempPath) / (L"prismshade-stub-" + std::to_wstring(target) + L".map")
+      ? std::filesystem::path(tempPath) / (L"dazed-stub-" + std::to_wstring(target) + L".map")
       : beside.parent_path() / L"stub-map.txt";
    const std::uint64_t creation = target_creation(target);
    if (creation != 0) {
@@ -935,16 +935,16 @@ bool map_stub(std::uint32_t target)
    // map-only.txt beside the host maps the image and never calls into it, which
    // is how a fatal map is told apart from a fatal entry call.
    if (std::filesystem::exists(beside.parent_path() / L"map-only.txt"))
-      SetEnvironmentVariableW(L"PRISMSHADE_NO_ENTRY", L"1");
+      SetEnvironmentVariableW(L"DAZED_NO_ENTRY", L"1");
    // keep-headers.txt leaves the mapped image's PE header page intact, the one
    // write the mapper still makes after the entry has returned.
    if (std::filesystem::exists(beside.parent_path() / L"keep-headers.txt"))
-      SetEnvironmentVariableW(L"PRISMSHADE_KEEP_HEADERS", L"1");
+      SetEnvironmentVariableW(L"DAZED_KEEP_HEADERS", L"1");
    // no-crt.txt skips the image's CRT entry and calls the capture export
    // directly.  Every run that ran the CRT init died; the one that never called
    // into the image at all survived six minutes.
    if (std::filesystem::exists(beside.parent_path() / L"no-crt.txt"))
-      SetEnvironmentVariableW(L"PRISMSHADE_NO_CRT", L"1");
+      SetEnvironmentVariableW(L"DAZED_NO_CRT", L"1");
 
    // A visible window is not a swapchain: Roblox shows its loading window before
    // it creates the D3D device, and mapping on that window left the stub with no
@@ -967,11 +967,11 @@ bool map_stub(std::uint32_t target)
       }
    }
 
-   // One image, mapped, nothing else.  PrismShade cannot be a proxy here: the
+   // One image, mapped, nothing else.  Dazed cannot be a proxy here: the
    // client validates its own folder and refuses a replaced dxgi.dll outright.
    // The stub therefore travels the only route that has ever put a module inside
    // this process - the mapper - and it samples the client's own OM calls in its
-   // own copy of the tables.  The tail was cut when the PrismShade route landed; it
+   // own copy of the tables.  The tail was cut when the Dazed route landed; it
    // is restored because the stub is the only producer that ever published real
    // depth here (session 34060: om33=12798 samples=109 ok=109 sent=3481).
    const bool mapped = manual_map_pid(target, beside, true, 0, true);
@@ -1008,7 +1008,7 @@ int external_command(int count, wchar_t **arguments)
 {
    if (count >= 3 && wcscmp(arguments[2], L"--self-test") == 0) return run_self_test();
    if (count < 3) {
-      std::fputs("usage: prismshade-injector.exe external <PID> [frames] | external --self-test\n"
+      std::fputs("usage: dazed-injector.exe external <PID> [frames] | external --self-test\n"
          "       frames 0 (default 180) runs until the game exits\n", stderr);
       return 2;
    }
@@ -1032,7 +1032,7 @@ int external_command(int count, wchar_t **arguments)
    // menu-screen scene is told apart from a real place.
    const bool dumpPoints = count >= 5 && wcscmp(arguments[4], L"--points") == 0;
    // `--image <path>` writes the last frame as a BMP so the geometry can be
-   // looked at without going through PrismShade and the game first.
+   // looked at without going through Dazed and the game first.
    const wchar_t *imagePath = count >= 6 && wcscmp(arguments[4], L"--image") == 0 ? arguments[5] : nullptr;
 
    ExternalReader reader;
@@ -1069,21 +1069,21 @@ int external_command(int count, wchar_t **arguments)
       std::printf("EXTERNAL window not-ready after 20s\n");
       std::fflush(stdout);
    }
-   // Resolved before the map: the mapper reads PRISMSHADE_OFFSETS from its own
+   // Resolved before the map: the mapper reads DAZED_OFFSETS from its own
    // environment, so a variable set after the map call is a variable it never
    // sees.  This is the whole release treadmill: a build the cache has not got
    // yet is dumped here, once, on the user's machine.
    if (windowReady && auto_offsets_armed()) {
       const std::filesystem::path buildOffsets = resolve_build_offsets(target, true);
       if (!buildOffsets.empty())
-         SetEnvironmentVariableW(L"PRISMSHADE_OFFSETS", buildOffsets.c_str());
+         SetEnvironmentVariableW(L"DAZED_OFFSETS", buildOffsets.c_str());
    }
    // Armed by environment, not compiled off: the OM-sample route is the one that
    // reads the client's depth without writing a single client page, and a
    // measurement needs it switchable per run rather than per build.
    const bool stubArmed = [] {
       wchar_t text[8]{};
-      const DWORD got = GetEnvironmentVariableW(L"PRISMSHADE_ARM_STUB", text, 8);
+      const DWORD got = GetEnvironmentVariableW(L"DAZED_ARM_STUB", text, 8);
       return got > 0 && text[0] == L'1';
    }();
    bool stubMapped = false;
@@ -1311,7 +1311,7 @@ int external_command(int count, wchar_t **arguments)
          std::vector<float> none;
          server.submit(sharedHeader, none);
          // Window mode keeps the depth coming after the mapper's own cycle budget
-         // ends: the mapper re-arms for PRISMSHADE_CYCLES windows, and this clock
+         // ends: the mapper re-arms for DAZED_CYCLES windows, and this clock
          // takes over for the rest of the session.  One window, restored, re-armed
          // from nothing each time - the entry is never left standing, which is the
          // rule the "rearm=disabled" line was protecting in the standing-patch era.
@@ -1321,12 +1321,12 @@ int external_command(int count, wchar_t **arguments)
             static ULONGLONG lastRearm = 0;
             static std::uint64_t lastSeq = 0;            wchar_t holdText[16]{};
             const DWORD holdMs =
-               GetEnvironmentVariableW(L"PRISMSHADE_RESTORE_MS", holdText, 16) > 0
+               GetEnvironmentVariableW(L"DAZED_RESTORE_MS", holdText, 16) > 0
                   ? static_cast<DWORD>(_wtoi(holdText)) : 0;
             if (holdMs > 0) {
                wchar_t idleText[16]{};
                const DWORD idleMs =
-                  GetEnvironmentVariableW(L"PRISMSHADE_CYCLE_IDLE_MS", idleText, 16) > 0
+                  GetEnvironmentVariableW(L"DAZED_CYCLE_IDLE_MS", idleText, 16) > 0
                      ? static_cast<DWORD>(_wtoi(idleText)) : 1500;
                const ULONGLONG nowTick = GetTickCount64();
                if (sharedHeader.frame != lastSeq) {
@@ -1642,10 +1642,10 @@ int external_command(int count, wchar_t **arguments)
       // one flat surface at a chosen depth covers the whole picture and keeps the
       // stream running instead of gating every test on a capture landing.  0 is
       // far everywhere (black), 0.5 is the half-coverage surface other builds
-      // ship; PRISMSHADE_FLAT_DEPTH takes either, in 0..1.
+      // ship; DAZED_FLAT_DEPTH takes either, in 0..1.
       static const float flatDepth = [] {
          wchar_t text[32]{};
-         const DWORD len = GetEnvironmentVariableW(L"PRISMSHADE_FLAT_DEPTH", text, 32);
+         const DWORD len = GetEnvironmentVariableW(L"DAZED_FLAT_DEPTH", text, 32);
          if (len == 0 || len >= 32) return 0.5f;
          const double parsed = _wtof(text);
          if (parsed < 0.0) return 0.0f;
@@ -1661,9 +1661,9 @@ int external_command(int count, wchar_t **arguments)
          for (float &value : pixels) value = flatDepth;
       }
       // The overlay writes these straight into a D32 target as SV_Depth and
-      // PrismShade hands that buffer to effects as normalised device depth. Metres
+      // Dazed hands that buffer to effects as normalised device depth. Metres
       // would clamp to 1 across the whole frame, which is why depth readers saw
-      // a flat surface. Emit reversed-Z, the D3D11 assumption PrismShade uses by
+      // a flat surface. Emit reversed-Z, the D3D11 assumption Dazed uses by
       // default: near maps to 1, far to 0.
       constexpr float kDepthNearMetres = 0.1f;
       for (float &value : pixels) {

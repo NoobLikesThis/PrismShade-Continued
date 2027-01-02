@@ -39,7 +39,7 @@ void test_constant_field_survives_both_directions()
 {
    const auto up = solid(4, 4, 128);
    std::vector<std::uint8_t> grown(16 * 16 * 4, 0);
-   prismshade::windows::colorscale::resize(up.data(), 4, 4, grown.data(), 16, 16);
+   dazed::windows::colorscale::resize(up.data(), 4, 4, grown.data(), 16, 16);
 
    bool flat = true;
    for (std::uint32_t y = 0; y < 16; ++y) {
@@ -49,7 +49,7 @@ void test_constant_field_survives_both_directions()
 
    const auto down = solid(16, 16, 200);
    std::vector<std::uint8_t> shrunk(4 * 4 * 4, 0);
-   prismshade::windows::colorscale::resize(down.data(), 16, 16, shrunk.data(), 4, 4);
+   dazed::windows::colorscale::resize(down.data(), 16, 16, shrunk.data(), 4, 4);
 
    flat = true;
    for (std::uint32_t y = 0; y < 4; ++y) {
@@ -75,7 +75,7 @@ void test_shrink_averages_instead_of_picking()
    }
 
    std::vector<std::uint8_t> target(2 * 1 * 4, 0);
-   prismshade::windows::colorscale::resize(source.data(), 4, 2, target.data(), 2, 1);
+   dazed::windows::colorscale::resize(source.data(), 4, 2, target.data(), 2, 1);
 
    const std::uint8_t left = channel(target, 2, 0, 0);
    const std::uint8_t right = channel(target, 2, 1, 0);
@@ -84,7 +84,7 @@ void test_shrink_averages_instead_of_picking()
 
    // One target pixel over the whole four-wide row must average to the midpoint.
    std::vector<std::uint8_t> single(1 * 1 * 4, 0);
-   prismshade::windows::colorscale::resize(source.data(), 4, 2, single.data(), 1, 1);
+   dazed::windows::colorscale::resize(source.data(), 4, 2, single.data(), 1, 1);
    const std::uint8_t middle = channel(single, 1, 0, 0);
    expect(middle >= 120 && middle <= 135, "a shrink averages the area it covers");
 }
@@ -100,7 +100,7 @@ void test_grow_keeps_an_edge_and_stays_in_range()
    }
 
    std::vector<std::uint8_t> target(8 * 4 * 4, 0);
-   prismshade::windows::colorscale::resize(source.data(), 2, 1, target.data(), 8, 4);
+   dazed::windows::colorscale::resize(source.data(), 2, 1, target.data(), 8, 4);
 
    // The shader's unsharp deliberately overshoots a hard edge - that is what puts
    // the edge back - so the check is that the edge is still an edge and nothing
@@ -121,7 +121,7 @@ void test_same_size_is_a_copy()
    for (std::size_t at = 0; at < source.size(); ++at) source[at] = static_cast<std::uint8_t>(at % 251);
 
    std::vector<std::uint8_t> target(source.size(), 0);
-   prismshade::windows::colorscale::resize(source.data(), 3, 3, target.data(), 3, 3);
+   dazed::windows::colorscale::resize(source.data(), 3, 3, target.data(), 3, 3);
 
    bool same = true;
    for (std::size_t at = 0; at + 3 < source.size(); at += 4) {

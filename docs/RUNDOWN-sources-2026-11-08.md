@@ -1,7 +1,7 @@
 # Sources rundown — 2026-11-08
 
 Three trees were reviewed at the user's request. None of their code is copied;
-what follows is what each one does, which ideas apply to PrismShade's depth
+what follows is what each one does, which ideas apply to Dazed's depth
 problem, what was rewritten in our own code, and what is blocked.
 
 ## 1. `baserobloxexternal` (CLAUDEAI)
@@ -107,10 +107,10 @@ base's two good ideas, not its code:
 
 ## Loader delivery test, same day (for the record)
 
-- notepad + `PrismShadeRuntime.dll` via `LoadLibraryA` from the thread pool:
+- notepad + `DazedRuntime.dll` via `LoadLibraryA` from the thread pool:
   module loaded, process alive.
-- Roblox + `PrismShadeLoaderControl.dll` (benign): module loaded, dead < 8 s.
-- Roblox + `PrismShadeRuntime.dll`: module loaded, dead between 16 and 24 s.
+- Roblox + `DazedLoaderControl.dll` (benign): module loaded, dead < 8 s.
+- Roblox + `DazedRuntime.dll`: module loaded, dead between 16 and 24 s.
 - Roblox + no injection: alive at 32 s.
 
 The reference `rlbxldr` technique (unlink `LdrRegisterDllNotification` entries,

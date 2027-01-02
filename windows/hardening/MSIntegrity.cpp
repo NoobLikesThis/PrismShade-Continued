@@ -11,9 +11,9 @@
 #endif
 #include <windows.h>
 
-#if defined(PRISMSHADE_SPOOF) && PRISMSHADE_SPOOF
+#if defined(DAZED_SPOOF) && DAZED_SPOOF
 
-namespace prismshade::windows::spoof::integrity {
+namespace dazed::windows::spoof::integrity {
 namespace {
 
 constexpr std::uint8_t kMagic[16] = {'P', 'S', 'G', 'U', 'A', 'R', 'D', '0', '0', '1', 0, 0, 0, 0, 0, 0};
@@ -184,11 +184,11 @@ bool intact()
    return std::memcmp(base + value.virtualAddress, value.expected.data(), value.size) == 0;
 }
 
-} // namespace prismshade::windows::spoof::integrity
+} // namespace dazed::windows::spoof::integrity
 
 #else
 
-namespace prismshade::windows::spoof::integrity {
+namespace dazed::windows::spoof::integrity {
 
 bool arm() { return true; }
 
@@ -198,6 +198,6 @@ std::uint32_t expected_checksum() { return 0; }
 
 bool armed() { return false; }
 
-} // namespace prismshade::windows::spoof::integrity
+} // namespace dazed::windows::spoof::integrity
 
 #endif

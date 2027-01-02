@@ -23,7 +23,7 @@
 #include <vector>
 #include "MSApiResolve.h"
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 void probe_worker_factories(DWORD pid);
 bool dispatch_via_direct_tp(HANDLE process, DWORD pid, void *stub,
@@ -820,4 +820,4 @@ bool dispatch_via_direct_tp(HANDLE process, DWORD pid, void *stub,
    return posted != 0 || ran != 0;
 }
 
-} // namespace prismshade::windows
+} // namespace dazed::windows

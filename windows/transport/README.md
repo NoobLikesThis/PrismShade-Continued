@@ -1,7 +1,7 @@
 # Windows frame transport contract
 
 > **Current note (2026-12-20).** The PSWF/PSDP named-pipe contract below is the legacy
-> transport still used by `PrismShadeRuntime.dll` and the capture fallback. The client stub
+> transport still used by `DazedRuntime.dll` and the capture fallback. The client stub
 > does not use it: it publishes 8-slot colour/depth rings, the under-UI block and the
 > measured camera through the bridge page (`windows/bridge/MSBridgeLayout.h`). PSWF version
 > 1 carries no camera; the bridge page does (`kCamera`).
@@ -101,7 +101,7 @@ must equal one. Camera and depth direction are intentionally not inferred.
 
 `MSWindowsPipe.cpp` assembles partial byte transfers with overlapped I/O, bounded waits
 and cancellation that completes before temporary OVERLAPPED storage is released. The pipe
-name is `PrismShadeDepth-<PID>` under the local named-pipe namespace; the server rejects
+name is `DazedDepth-<PID>` under the local named-pipe namespace; the server rejects
 remote clients and permits one local viewer. The latest-frame publisher keeps pipe waits
 outside graphics callbacks. The viewer rejects stale or out-of-order capture frames.
 
@@ -113,7 +113,7 @@ not prove scene classification, viewport matching, camera validity or effect com
 
 `MSColorPacket.h` wraps the fixed 128-byte PSWF color-only metadata with an eight-byte
 little-endian GetTickCount64 capture time, giving a fixed 136-byte record on the separate
-`PrismShadeColor-<PID>` local pipe. The metadata codec's version/size/layout remain unchanged.
+`DazedColor-<PID>` local pipe. The metadata codec's version/size/layout remain unchanged.
 The wrapper requires color validity and rejects depth validity; raw depth remains on PSDP.
 Freshness uses the producer capture time, not delayed receive time. The receiver also checks
 session/frame/generation order with the existing Receiver.

@@ -16,7 +16,7 @@
 #include <cstdint>
 #include <string>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // Per-frame camera inputs for the DXR pass.  Matrices are row-major, matching
 // CameraState.view_proj / inv_view_proj (column-vector: clip = M * world).
@@ -204,4 +204,4 @@ private:
    std::string status_ = "unavailable";
 };
 
-}  // namespace prismshade::windows
+}  // namespace dazed::windows

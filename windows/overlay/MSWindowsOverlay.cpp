@@ -29,7 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 
-using namespace prismshade::windows;
+using namespace dazed::windows;
 
 // Whether the window currently takes input, and whether the person asked for
 // it. They differ while the overlay is hidden: the window must go back to
@@ -69,7 +69,7 @@ static OverlayWeatherSettings liveWeatherSettings{};
 static OverlayNeuralSettings liveNeuralSettings{};
 static bool lastNeuralRan = false;
 static HWND targetWindow = nullptr;
-// The input switch's chord: Ctrl+Home until the PrismShade add-on sends the
+// The input switch's chord: Ctrl+Home until the Dazed add-on sends the
 // one chosen in its Keybinds card, or none for its on-screen button.
 static UINT inputKey = VK_HOME;
 static UINT inputModifiers = MOD_CONTROL;
@@ -101,10 +101,10 @@ static unsigned pacingMode = OverlayPacingDisplay;
 static unsigned pacingRate = 0;
 static bool pacingChanged = false;
 // The output height the overlay presents at, when the game's window is smaller.
-// Set once at start-up from PRISMSHADE_OUTPUT.
+// Set once at start-up from DAZED_OUTPUT.
 static UINT outputHeight = 0;
 // Whether the frame's depth attachment is offered to the driver's own
-// post-processing. PrismShade's effects and the driver's filters are both
+// post-processing. Dazed's effects and the driver's filters are both
 // full-screen chains on this swapchain, so only one of them runs at a time.
 static bool driverDepthExposed = true;
 // One notice per process, not one per frame.
@@ -363,7 +363,7 @@ static bool attach_manual(HWND window, const std::filesystem::path &directory, F
          if (GetTickCount64() - unavailableSince > 20000) {
             std::fprintf(log, "ERROR controller unavailable error=%lu\n", GetLastError());
             MessageBoxW(nullptr, L"Open injector.exe from this same kit and keep its console open, then reopen the overlay. See the overlay log for details.",
-               L"PrismShade controller unavailable", MB_OK | MB_ICONERROR);
+               L"Dazed controller unavailable", MB_OK | MB_ICONERROR);
             return false;
          }
       } else {
@@ -396,7 +396,7 @@ static bool attach_manual(HWND window, const std::filesystem::path &directory, F
          if (session.stage == ControlStage::Stopping) { controllerStopped = true; return false; }
          if (session.stage == ControlStage::Failed) {
             MessageBoxW(nullptr, L"Capture is unavailable. Read the injector console for the failure and active log folder.",
-               L"PrismShade capture unavailable", MB_OK | MB_ICONERROR);
+               L"Dazed capture unavailable", MB_OK | MB_ICONERROR);
             return false;
          }
       }
@@ -435,12 +435,12 @@ static bool capture_region(HWND target, UINT frameWidth, UINT frameHeight, Captu
    return region.width > 0 && region.height > 0;
 }
 
-// PRISMSHADE_CAPTURE picks the capture mechanism: "window" or "desktop". Left
+// DAZED_CAPTURE picks the capture mechanism: "window" or "desktop". Left
 // unset, the overlay chooses (ADR 0040).
 static CaptureMode requested_capture_mode()
 {
    wchar_t value[16]{};
-   const DWORD length = GetEnvironmentVariableW(MS_WSTR(0x0101, L"PRISMSHADE_CAPTURE"), value, static_cast<DWORD>(sizeof(value) / sizeof(value[0])));
+   const DWORD length = GetEnvironmentVariableW(MS_WSTR(0x0101, L"DAZED_CAPTURE"), value, static_cast<DWORD>(sizeof(value) / sizeof(value[0])));
    const bool fits = length > 0 && length < sizeof(value) / sizeof(value[0]);
    return fits ? capture_mode(value) : CaptureMode::Automatic;
 }
@@ -451,26 +451,26 @@ static bool client_area_region(UINT frameWidth, UINT frameHeight, CaptureRegion 
    return frameWidth > 0 && frameHeight > 0;
 }
 
-// PRISMSHADE_OUTPUT picks an output height the overlay presents at, larger than
+// DAZED_OUTPUT picks an output height the overlay presents at, larger than
 // the game's own window: 1080 for a 720p client, 1440 for a 1080p one. The frame
 // still comes from the capture; the draw scales it and sharpens in source pixels.
 static UINT requested_output_height()
 {
    wchar_t value[16]{};
-   const DWORD length = GetEnvironmentVariableW(MS_WSTR(0x0102, L"PRISMSHADE_OUTPUT"), value,
+   const DWORD length = GetEnvironmentVariableW(MS_WSTR(0x0102, L"DAZED_OUTPUT"), value,
       static_cast<DWORD>(sizeof(value) / sizeof(value[0])));
    if (length == 0 || length >= sizeof(value) / sizeof(value[0])) return 0;
    const UINT height = static_cast<UINT>(_wtoi(value));
    return height >= 480 && height <= 4320 ? height : 0;
 }
 
-// PRISMSHADE_BRIDGE=0 forces the old D3D11 bitblt swapchain (the fallback that
+// DAZED_BRIDGE=0 forces the old D3D11 bitblt swapchain (the fallback that
 // stays in the build); anything else tries the D3D12 passthrough presenter and
 // falls back to that bitblt path if any prerequisite is missing.
 static bool bridge_requested()
 {
    wchar_t value[16]{};
-   const DWORD length = GetEnvironmentVariableW(L"PRISMSHADE_BRIDGE", value,
+   const DWORD length = GetEnvironmentVariableW(L"DAZED_BRIDGE", value,
       static_cast<DWORD>(sizeof(value) / sizeof(value[0])));
    if (length == 0 || length >= sizeof(value) / sizeof(value[0])) return true;
    return !(value[0] == L'0' || value[0] == L'o' || value[0] == L'O'
@@ -675,7 +675,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
          pacer.configure(pacing, pacer_rate(pacingRate));
          pacingChanged = true;
       } else if (key == OverlayDriverDepth) {
-         // The add-on re-states this whenever PrismShade's effect state is set. Writing
+         // The add-on re-states this whenever Dazed's effect state is set. Writing
          // the same line every time buried the one line a failed depth session needs,
          // so the log only moves when the answer does.
          const bool expose = data != 0;
@@ -696,7 +696,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
                // A truncated path would create a folder under a bogus name and
                // record somewhere the Captures page never lists.
                const bool haveFolder = folderLength > 0 && folderLength < MAX_PATH
-                  && _snwprintf_s(captures, MAX_PATH, _TRUNCATE, L"%ls\\Videos\\PrismShade Captures", folder) > 0;
+                  && _snwprintf_s(captures, MAX_PATH, _TRUNCATE, L"%ls\\Videos\\Dazed Captures", folder) > 0;
                if (haveFolder) {
                   std::filesystem::path take = captures;
                   SYSTEMTIME stamp{};
@@ -715,7 +715,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
                   std::uint32_t fps = 30;
                   {
                      wchar_t rate[16]{};
-                     if (GetEnvironmentVariableW(MS_WSTR(0x0103, L"PRISMSHADE_RECORD_FPS"), rate, 16) > 0) {
+                     if (GetEnvironmentVariableW(MS_WSTR(0x0103, L"DAZED_RECORD_FPS"), rate, 16) > 0) {
                         const long asked = wcstol(rate, nullptr, 10);
                         if (asked >= 90) fps = 120;
                         else if (asked >= 45) fps = 60;
@@ -807,7 +807,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
    return DefWindowProcW(window, message, key, data);
 }
 
-// The built-in PrismShadeColor look from the kit's saved preset, sent to the
+// The built-in DazedColor look from the kit's saved preset, sent to the
 // client stub so the under-UI pass matches the over-UI effect chain. Missing
 // or malformed values keep the built-in defaults.
 static OverlayFeed::UnderUiParams read_under_ui_params(const wchar_t *preset_path)
@@ -819,7 +819,7 @@ static OverlayFeed::UnderUiParams read_under_ui_params(const wchar_t *preset_pat
       wchar_t exePath[MAX_PATH]{};
       if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return OverlayFeed::UnderUiParams{};
       path = exePath;
-      path.replace_filename(L"PrismShadePreset.ini");
+      path.replace_filename(L"DazedPreset.ini");
    }
    // Cache parsed params keyed on (path, file size, last write time) so the
    // 500 ms poll only does a single Win32 GetFileAttributesExW stat when unchanged.
@@ -852,7 +852,7 @@ static OverlayFeed::UnderUiParams read_under_ui_params(const wchar_t *preset_pat
       char *p = line;
       while (*p == ' ' || *p == '\t') ++p;
       if (*p == '[') {
-         inColour = std::strncmp(p, "[PrismShadeColor.fx]", 20) == 0;
+         inColour = std::strncmp(p, "[DazedColor.fx]", 20) == 0;
          continue;
       }
       if (!inColour) continue;
@@ -902,13 +902,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       (void)SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
    }
    ProcessLog processLog(directory, L"overlay");
-   // The overlay hosts PrismShade and the frame generation; it gets the same refusal
-   // checks as the controller, without the header wipe (PrismShade reads them).
-   prismshade::windows::spoof::attach_log(processLog.file());
-   prismshade::windows::spoof::apply("overlay", false);
+   // The overlay hosts Dazed and the frame generation; it gets the same refusal
+   // checks as the controller, without the header wipe (Dazed reads them).
+   dazed::windows::spoof::attach_log(processLog.file());
+   dazed::windows::spoof::apply("overlay", false);
    FILE *log = processLog.file();
    if (!log) {
-      MessageBoxW(nullptr, L"Cannot create a log in the kit folder or LOCALAPPDATA\\PrismShade\\Logs.", L"PrismShade log failure", MB_OK | MB_ICONERROR);
+      MessageBoxW(nullptr, L"Cannot create a log in the kit folder or LOCALAPPDATA\\Dazed\\Logs.", L"Dazed log failure", MB_OK | MB_ICONERROR);
       return 1;
    }
    g_crashLog = log;
@@ -930,12 +930,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    outputHeight = requested_output_height();
    const bool frameGeneration = [] {
       wchar_t value[8]{};
-      return GetEnvironmentVariableW(MS_WSTR(0x0104, L"PRISMSHADE_FRAMEGEN"), value,
+      return GetEnvironmentVariableW(MS_WSTR(0x0104, L"DAZED_FRAMEGEN"), value,
          static_cast<DWORD>(sizeof(value) / sizeof(value[0]))) > 0 && value[0] != L'0';
    }();
    const FrameGenMode frameGenMode = [&] {
       wchar_t value[32]{};
-      const DWORD length = GetEnvironmentVariableW(L"PRISMSHADE_FRAMEGEN_MODE", value,
+      const DWORD length = GetEnvironmentVariableW(L"DAZED_FRAMEGEN_MODE", value,
          static_cast<DWORD>(std::size(value)));
       if (length > 0 && length < std::size(value)) {
          return parse_framegen_mode(value);
@@ -945,7 +945,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    const bool frameGenRequested = frameGeneration || frameGenMode != FrameGenMode::Off;
    const bool mvDebug = [] {
       wchar_t value[8]{};
-      return GetEnvironmentVariableW(L"PRISMSHADE_MV_DEBUG", value,
+      return GetEnvironmentVariableW(L"DAZED_MV_DEBUG", value,
          static_cast<DWORD>(sizeof(value) / sizeof(value[0]))) > 0 && value[0] != L'0';
    }();
    frameGenerationEnabled = frameGeneration;
@@ -959,7 +959,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    const DWORD extended = preview ? 0 : OverlayExtendedStyle;
    const DWORD style = preview ? WS_OVERLAPPEDWINDOW : OverlayWindowStyle;
    HWND window = CreateWindowExW(extended, windowClass.lpszClassName,
-      captureCheck ? L"PrismShade window capture control" : preview ? L"PrismShade PrismShade setup preview - Home opens PrismShade" : L"PrismShade overlay",
+      captureCheck ? L"Dazed window capture control" : preview ? L"Dazed Dazed setup preview - Home opens Dazed" : L"Dazed overlay",
       style, 100, 100, 960, 600, nullptr, nullptr, instance, nullptr);
    if (!window) { std::fprintf(log, "ERROR CreateWindowEx error=%lu\n", GetLastError()); return 1; }
 
@@ -1005,10 +1005,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // Client colour is preferred (paired 1:1 with scene depth, no WGC border),
    // but window capture stays available as the fallback colour source when the
    // client bridge is late or absent. The loop pauses capture as soon as client
-   // colour is live. PRISMSHADE_ALLOW_WGC=0 opts out explicitly.
+   // colour is live. DAZED_ALLOW_WGC=0 opts out explicitly.
    const bool allowWindowCapture = [] {
       wchar_t value[8]{};
-      const DWORD length = GetEnvironmentVariableW(L"PRISMSHADE_ALLOW_WGC", value, 8);
+      const DWORD length = GetEnvironmentVariableW(L"DAZED_ALLOW_WGC", value, 8);
       return !(length == 1 && value[0] == L'0');
    }();
    bool windowCapture = allowWindowCapture && manual && (session.flags & ControlWindowCapture) != 0;
@@ -1041,7 +1041,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          captureDeclined = true;
          control.report(ControlStage::Failed, static_cast<DWORD>(support));
          MessageBoxW(nullptr, L"This Windows does not offer window capture (Windows 10 version 1903 or later is needed). See the overlay log.",
-            L"PrismShade capture unavailable", MB_OK | MB_ICONERROR);
+            L"Dazed capture unavailable", MB_OK | MB_ICONERROR);
          return false;
       }
       return true;
@@ -1103,7 +1103,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       if (engineModule == nullptr) return;
       using ShutdownFn = void (*)();
       const auto shutdown = reinterpret_cast<ShutdownFn>(reinterpret_cast<void *>(
-         GetProcAddress(engineModule, "PrismShadeShutdownEngine")));
+         GetProcAddress(engineModule, "DazedShutdownEngine")));
       if (shutdown != nullptr) shutdown();
    };
    std::uint64_t sceneLastServicedFrame = 0;
@@ -1131,7 +1131,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    };
    ColorFrame color{};
    // The recorder reads the overlay's own window while a take runs: it is the
-   // only surface PrismShade's effects are already on. Falls back to the captured
+   // only surface Dazed's effects are already on. Falls back to the captured
    // game frame when the capture cannot start.
    std::unique_ptr<WindowCapture> recordWindow;
    bool recordSelfTried = false;
@@ -1145,7 +1145,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    bool depthRenderControl = false;
    Handle positiveDepth;
    if (check) {
-      const auto name = L"Local\\PrismShadePositiveDepth-" + std::to_wstring(targetPid);
+      const auto name = L"Local\\DazedPositiveDepth-" + std::to_wstring(targetPid);
       positiveDepth.reset(OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str()));
    }
    bool hideLogged = false;
@@ -1372,12 +1372,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          cameraInvalidSent = false;
          const std::uint64_t adapter = preview || windowCapture ? 0 : color.frame.adapter;
          // Own engine in the overlay process: the add-on binds the depth the
-         // renderer publishes through PrismShadeOverlayDepthView.
+         // renderer publishes through DazedOverlayDepthView.
          const bool hostEngine = launch.mode == OverlayMode::Setup || (!preview && !check);
          if (hostEngine && !engineLoadTried) {
             engineLoadTried = true;
             HMODULE loaded = GetModuleHandleW(L"dxgi.dll");
-            if (loaded != nullptr && GetProcAddress(loaded, "PrismShadeInitEngine") != nullptr) {
+            if (loaded != nullptr && GetProcAddress(loaded, "DazedInitEngine") != nullptr) {
                engineModule = loaded;
                std::fputs("ENGINE overlay-process module=dxgi.dll\n", log);
             } else {
@@ -1385,14 +1385,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                const DWORD exeLength = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
                if (exeLength > 0 && exeLength < MAX_PATH) {
                   std::filesystem::path beside(exePath);
-                  beside.replace_filename(L"PrismShadeEngine.dll");
+                  beside.replace_filename(L"DazedEngine.dll");
                   if (std::filesystem::exists(beside)) {
                      engineModule = LoadLibraryW(beside.c_str());
                      std::fprintf(log, "ENGINE overlay-process load=%u path=%ls err=%lu\n",
                         engineModule != nullptr ? 1U : 0U, beside.c_str(),
                         engineModule != nullptr ? 0UL : GetLastError());
                   } else {
-                     std::fputs("ENGINE overlay-process: PrismShadeEngine.dll is not beside overlay.exe\n", log);
+                     std::fputs("ENGINE overlay-process: DazedEngine.dll is not beside overlay.exe\n", log);
                   }
                }
             }
@@ -1401,11 +1401,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const bool bridgeAllow = hostEngine && !preview && !check && bridge_requested();
          // Keep WS_EX_LAYERED on by default so Windows' native cross-process
          // click-through (WS_EX_LAYERED | WS_EX_TRANSPARENT) works for raw
-         // input, mouse capture, and camera drag. Set PRISMSHADE_BRIDGE_LAYERED=0
+         // input, mouse capture, and camera drag. Set DAZED_BRIDGE_LAYERED=0
          // to opt into non-layered forwarded input for driver diagnostics.
          const bool bridgeLayered = [] {
             wchar_t value[16]{};
-            const DWORD length = GetEnvironmentVariableW(L"PRISMSHADE_BRIDGE_LAYERED", value,
+            const DWORD length = GetEnvironmentVariableW(L"DAZED_BRIDGE_LAYERED", value,
                static_cast<DWORD>(std::size(value)));
             return !(length == 1 && value[0] == L'0');
          }();
@@ -1439,17 +1439,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             using InitWindowFn = int (*)(void *, void *, void *, unsigned, unsigned);
             using DrawFn = int (*)(void *, void *, void *, void *, unsigned long long);
             const auto init = reinterpret_cast<InitFn>(reinterpret_cast<void *>(
-               GetProcAddress(engineModule, "PrismShadeInitEngine")));
+               GetProcAddress(engineModule, "DazedInitEngine")));
             const auto init_window = reinterpret_cast<InitWindowFn>(reinterpret_cast<void *>(
-               GetProcAddress(engineModule, "PrismShadeInitEngineEx")));
+               GetProcAddress(engineModule, "DazedInitEngineEx")));
             const auto draw_frame = reinterpret_cast<DrawFn>(reinterpret_cast<void *>(
-               GetProcAddress(engineModule, "PrismShadeDrawFrame")));
+               GetProcAddress(engineModule, "DazedDrawFrame")));
             using DrawToFn = int (*)(void *, void *, unsigned long long);
             const auto draw_frame_to = reinterpret_cast<DrawToFn>(reinterpret_cast<void *>(
-               GetProcAddress(engineModule, "PrismShadeDrawFrameTo")));
+               GetProcAddress(engineModule, "DazedDrawFrameTo")));
             using UsesDepthFn = int (*)();
             const auto uses_depth = reinterpret_cast<UsesDepthFn>(reinterpret_cast<void *>(
-               GetProcAddress(engineModule, "PrismShadeUsesDepth")));
+               GetProcAddress(engineModule, "DazedUsesDepth")));
             const bool engineSurfaceReady = renderer->interop_active()
                ? (init_window != nullptr) : (init != nullptr && draw_frame != nullptr);
             if (engineSurfaceReady) {
@@ -1472,85 +1472,85 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                }
                using MenuFn = void (*)(ID3D11Texture2D *);
                const auto draw_menu = reinterpret_cast<MenuFn>(reinterpret_cast<void *>(
-                  GetProcAddress(engineModule, "PrismShadeDrawMenu")));
+                  GetProcAddress(engineModule, "DazedDrawMenu")));
                if (draw_menu != nullptr) {
                   renderer->set_draw_menu(draw_menu);
                }
                using MenuHasContentFn = int (*)();
                const auto menu_has_content = reinterpret_cast<MenuHasContentFn>(reinterpret_cast<void *>(
-                  GetProcAddress(engineModule, "PrismShadeHasMenuContent")));
+                  GetProcAddress(engineModule, "DazedHasMenuContent")));
                if (menu_has_content != nullptr) {
                   renderer->set_menu_has_content(menu_has_content);
                }
                using ReleaseFn = void (*)();
                const auto release_targets = reinterpret_cast<ReleaseFn>(reinterpret_cast<void *>(
-                  GetProcAddress(engineModule, "PrismShadeReleaseTargets")));
+                  GetProcAddress(engineModule, "DazedReleaseTargets")));
                if (release_targets != nullptr) {
                   renderer->set_release_targets(release_targets);
                }
                // Optional: under-UI presentation follows the add-on preference.
                const auto under_ui = reinterpret_cast<UnderUiFn>(reinterpret_cast<void *>(
-                  GetProcAddress(engineModule, "PrismShadeUnderUiEnabled")));
+                  GetProcAddress(engineModule, "DazedUnderUiEnabled")));
                if (under_ui != nullptr) {
                   underUiFn = under_ui;
                }
                const auto preset_path = reinterpret_cast<PresetPathFn>(reinterpret_cast<void *>(
-                  GetProcAddress(engineModule, "PrismShadeActivePresetPath")));
+                  GetProcAddress(engineModule, "DazedActivePresetPath")));
                if (preset_path != nullptr) {
                   presetPathFn = preset_path;
                }
                const auto render_scene = reinterpret_cast<RenderSceneFn>(reinterpret_cast<void *>(
-                  GetProcAddress(engineModule, "PrismShadeRenderScene")));
+                  GetProcAddress(engineModule, "DazedRenderScene")));
                if (render_scene != nullptr) {
                   renderSceneFn = render_scene;
                }
                const auto render_scene_ex = reinterpret_cast<RenderSceneExFn>(reinterpret_cast<void *>(
-                  GetProcAddress(engineModule, "PrismShadeRenderSceneEx")));
+                  GetProcAddress(engineModule, "DazedRenderSceneEx")));
                if (render_scene_ex != nullptr) {
                   renderSceneExFn = render_scene_ex;
                }
                const auto scene_ready = reinterpret_cast<SceneReadyFn>(reinterpret_cast<void *>(
-                  GetProcAddress(engineModule, "PrismShadeSceneReady")));
+                  GetProcAddress(engineModule, "DazedSceneReady")));
                if (scene_ready != nullptr) {
                   sceneReadyFn = scene_ready;
                }
                const auto set_active = reinterpret_cast<SetUnderUiActiveFn>(reinterpret_cast<void *>(
-                  GetProcAddress(engineModule, "PrismShadeSetUnderUiActive")));
+                  GetProcAddress(engineModule, "DazedSetUnderUiActive")));
                if (set_active != nullptr) {
                   setUnderUiActiveFn = set_active;
                }
                // Optional: camera consumers and the frame camera handoff.
                const auto camera_wanted = reinterpret_cast<CameraWantedFn>(reinterpret_cast<void *>(
-                  GetProcAddress(engineModule, "PrismShadeCameraWanted")));
+                  GetProcAddress(engineModule, "DazedCameraWanted")));
                if (camera_wanted != nullptr) {
                   cameraWantedFn = camera_wanted;
                }
                const auto set_frame_camera = reinterpret_cast<SetFrameCameraFn>(reinterpret_cast<void *>(
-                  GetProcAddress(engineModule, "PrismShadeSetFrameCamera")));
+                  GetProcAddress(engineModule, "DazedSetFrameCamera")));
                if (set_frame_camera != nullptr) {
                   setFrameCameraFn = set_frame_camera;
                }
                const auto uses_motion = reinterpret_cast<UsesMotionFn>(reinterpret_cast<void *>(
-                  GetProcAddress(engineModule, "PrismShadeUsesMotion")));
+                  GetProcAddress(engineModule, "DazedUsesMotion")));
                if (uses_motion != nullptr) {
                   usesMotionFn = uses_motion;
                }
                const auto uses_raytrace_mask = reinterpret_cast<UsesRayTraceFn>(reinterpret_cast<void *>(
-                  GetProcAddress(engineModule, "PrismShadeUsesRayTraceMask")));
+                  GetProcAddress(engineModule, "DazedUsesRayTraceMask")));
                if (uses_raytrace_mask != nullptr) {
                   usesRayTraceMaskFn = uses_raytrace_mask;
                } else {
                   const auto uses_raytrace = reinterpret_cast<UsesRayTraceFn>(reinterpret_cast<void *>(
-                     GetProcAddress(engineModule, "PrismShadeUsesRayTrace")));
+                     GetProcAddress(engineModule, "DazedUsesRayTrace")));
                   if (uses_raytrace != nullptr) usesRayTraceMaskFn = uses_raytrace;
                }
                const auto set_rt_tex = reinterpret_cast<SetRayTraceTextureFn>(reinterpret_cast<void *>(
-                  GetProcAddress(engineModule, "PrismShadeSetRayTraceTexture")));
+                  GetProcAddress(engineModule, "DazedSetRayTraceTexture")));
                if (set_rt_tex != nullptr) {
                   setRayTraceTextureFn = set_rt_tex;
                }
                const auto set_rt_gi_tex = reinterpret_cast<SetRayTraceTextureFn>(reinterpret_cast<void *>(
-                  GetProcAddress(engineModule, "PrismShadeSetRayTraceGiTexture")));
+                  GetProcAddress(engineModule, "DazedSetRayTraceGiTexture")));
                if (set_rt_gi_tex != nullptr) {
                   setRayTraceGiTextureFn = set_rt_gi_tex;
                }
@@ -1560,9 +1560,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                   camera_wanted != nullptr && set_frame_camera != nullptr ? 1 : 0,
                   usesRayTraceMaskFn != nullptr && setRayTraceTextureFn != nullptr ? 1 : 0);
             } else if (renderer->interop_active()) {
-               std::fputs("ENGINE init: PrismShadeInitEngineEx missing for the bridge\n", log);
+               std::fputs("ENGINE init: DazedInitEngineEx missing for the bridge\n", log);
             } else {
-               std::fputs("ENGINE init: PrismShadeInitEngine/PrismShadeDrawFrame missing\n", log);
+               std::fputs("ENGINE init: DazedInitEngine/DazedDrawFrame missing\n", log);
             }
             std::fflush(log);
          }
@@ -2666,7 +2666,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                std::fprintf(log, "ERROR swapchain resize HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
                control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
             }
-            // PrismShade draws in swap-chain pixels. The swap chain now stays at the
+            // Dazed draws in swap-chain pixels. The swap chain now stays at the
             // window's own size, so this is normally 1 and the env var is cleared;
             // derive it from the actual chain size in case that ever changes.
             {
@@ -2679,7 +2679,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                      static_cast<double>(presentHeight) / static_cast<double>(height));
                }
                if (!uiScaleInitialized || std::strcmp(ratio, uiScaleValue) != 0) {
-                  SetEnvironmentVariableA("PRISMSHADE_UI_SCALE", ratio[0] != '\0' ? ratio : nullptr);
+                  SetEnvironmentVariableA("DAZED_UI_SCALE", ratio[0] != '\0' ? ratio : nullptr);
                   std::memcpy(uiScaleValue, ratio, sizeof(uiScaleValue));
                   uiScaleInitialized = true;
                }
@@ -2710,7 +2710,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       const bool menuActive = editing || menuOpen;
       static double menuDrawAt = 0.0;
       // An open menu stays responsive without forcing every pass to run the
-      // whole PrismShade chain: arrivals still draw every client frame, and with
+      // whole Dazed chain: arrivals still draw every client frame, and with
       // no new game frame the menu refreshes at most at 30 Hz.
       const bool menuIdleDue = menuActive && passTime - menuDrawAt >= (1.0 / 30.0);
       const bool drawRegardless = preview || check || revealing || menuIdleDue;
@@ -2726,9 +2726,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          drawsThisPass = pacer.should_draw(passTime, freshFrame, gameFramePending);
       }
       // A hidden overlay has no surface the display reads; rendering it would
-      // run the whole PrismShade chain for frames nobody sees. Idle redraws now
+      // run the whole Dazed chain for frames nobody sees. Idle redraws now
       // happen only through drawRegardless (menu, reveal, preview, check), so
-      // stale frames never re-run PrismShade on either colour path. A record_draw
+      // stale frames never re-run Dazed on either colour path. A record_draw
       // for a pass that did not draw would also shift the pacer's clock.
       if (freshFrame && !drawsThisPass) ++clientFramesVetoed;
       if (drawsThisPass && menuActive) menuDrawAt = passTime;
@@ -3100,6 +3100,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    catch (...) { std::fputs("ERROR overlay unknown exception\n", log); }
    if (veh) RemoveVectoredExceptionHandler(veh);
    g_crashLog = nullptr;
-   MessageBoxW(nullptr, L"Overlay startup or rendering failed. Send the devs the current overlay log.", L"PrismShade", MB_OK | MB_ICONERROR);
+   MessageBoxW(nullptr, L"Overlay startup or rendering failed. Send the devs the current overlay log.", L"Dazed", MB_OK | MB_ICONERROR);
    return 1;
 }

@@ -2,7 +2,7 @@
 
 // Sealed payload support for the manual mapper.
 //
-// The shipped PrismShadeRuntime.dll is not a PE file on disk: `tools/harden/
+// The shipped DazedRuntime.dll is not a PE file on disk: `tools/harden/
 // seal.py` writes "PSLD" + version + nonce + length + the image xored with a
 // xorshift64 keystream seeded from the key below and the nonce.  A reader with
 // the kit has no PE to parse, no strings to grep and no export names to read
@@ -11,7 +11,7 @@
 //
 // The matching recovery key is committed at tools/harden/keys/runtime.key, so
 // the payload can be unsealed again with:
-//     python tools/harden/seal.py --unseal PrismShadeRuntime.dll
+//     python tools/harden/seal.py --unseal DazedRuntime.dll
 //
 // Keystream and format must stay byte-identical to that script.
 
@@ -19,7 +19,7 @@
 #include <cstring>
 #include <vector>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 inline constexpr std::uint8_t kPayloadKey[32] = {
    0x17, 0x41, 0x55, 0x5F, 0xC1, 0xB8, 0x7E, 0x69,
@@ -77,4 +77,4 @@ inline bool unseal_payload(std::vector<std::uint8_t> &image)
    return true;
 }
 
-} // namespace prismshade::windows
+} // namespace dazed::windows

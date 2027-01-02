@@ -1,6 +1,6 @@
 #pragma once
 
-// Validates the depth the overlay is about to hand PrismShade, on the GPU.
+// Validates the depth the overlay is about to hand Dazed, on the GPU.
 //
 // The depth image is resampled into a 64x36 R32 target by a pixel shader that
 // loads straight from the uploaded depth texture, copied into a staging texture
@@ -24,7 +24,7 @@
 
 #include <chrono>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 class DepthProbe {
 public:

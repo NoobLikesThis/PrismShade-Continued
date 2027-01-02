@@ -88,7 +88,7 @@ export function CustomAssets() {
       setFontReady(false);
       if (fontPreview === null) return;
       let cancelled = false;
-      const face = new FontFace("PrismCustomFontPreview", `url(${fontPreview})`);
+      const face = new FontFace("DazedCustomFontPreview", `url(${fontPreview})`);
       void face.load().then(
          (loaded) => {
             if (cancelled) return;
@@ -181,7 +181,7 @@ export function CustomAssets() {
                               item.kind === "font" ? (
                                  <span
                                     className="custom-asset__font"
-                                    style={fontReady ? { fontFamily: '"PrismCustomFontPreview", var(--font-display)' } : undefined}
+                                    style={fontReady ? { fontFamily: '"DazedCustomFontPreview", var(--font-display)' } : undefined}
                                  >
                                     Aa
                                  </span>
@@ -231,7 +231,7 @@ export function CustomAssets() {
             ) : null}
          </div>
          <p className="custom-asset__note">
-            Close and reopen Roblox after changing these files. Roblox updates replace its content folder; PrismShade reapplies your
+            Close and reopen Roblox after changing these files. Roblox updates replace its content folder; Dazed reapplies your
             choices next time the launcher or a game starts. Restore default puts the original files back.
          </p>
       </section>

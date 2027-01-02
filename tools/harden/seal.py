@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Seal the shipped payload so it is not a readable PE on disk.
 
-The kit ships ``PrismShadeRuntime.dll`` as a sealed blob: magic, nonce, length,
+The kit ships ``DazedRuntime.dll`` as a sealed blob: magic, nonce, length,
 then the image xored with a xorshift64 keystream seeded from the key file and
 the nonce.  Nothing on disk is a PE file any more, so ``strings``, a PE parser
 or a signature scanner sees none of the module names, path fragments or export

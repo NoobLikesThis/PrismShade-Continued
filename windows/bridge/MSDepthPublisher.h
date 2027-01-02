@@ -4,7 +4,7 @@
 
 #include <vector>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 bool publisher_start();
 

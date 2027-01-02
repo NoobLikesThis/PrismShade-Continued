@@ -39,7 +39,7 @@
 #include <vector>
 #include "MSApiResolve.h"
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // Defined in MSNtSyscall.cpp beside the resolved syscall stubs.
 namespace nt { bool create_section_ssn(std::uint32_t *ssn); }
@@ -53,8 +53,8 @@ constexpr int kMaxNotificationEntries = 64;
 // MV ships no PEB tampering that its strings name.  Its delivery names
 // ZwSetIoCompletion (a pool worker, the same primitive used here), it lists
 // ntdll only among the modules it looks up at runtime, and every hook it
-// announces lives inside PrismShade - "PrismShade runtime constructor hook
-// installed", "PrismShade open_overlay hook installed" - never in the client.
+// announces lives inside Dazed - "Dazed runtime constructor hook
+// installed", "Dazed open_overlay hook installed" - never in the client.
 // Ours also unlinks the client's DLL-notification list and rewrites the stub
 // behind its NtCreateSection hook; both are writes into the client's own loader
 // state, and every run that did them ended at 0xC0000005.  Kept behind a
@@ -331,7 +331,7 @@ bool neutralise_section_hook(HANDLE process, std::uintptr_t ntdllBase,
 // The client already has the system dxgi.dll by the time we arrive, and a module
 // check by base name cannot tell that one from the file we asked for.  The full
 // path is the only honest answer, and MV ships the same check - their text for a
-// mismatch is "Windows loaded the system dxgi.dll instead of PrismShade".
+// mismatch is "Windows loaded the system dxgi.dll instead of Dazed".
 std::wstring remote_module_path(DWORD pid, const wchar_t *name)
 {
    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
@@ -375,7 +375,7 @@ bool prepare_loadable_image(DWORD pid, const std::filesystem::path &source,
       return false;
    }
    if (image.size() == originalBytes) {
-      // A plain PE: PrismShade and any other foreign DLL.  Nothing has to be
+      // A plain PE: Dazed and any other foreign DLL.  Nothing has to be
       // reconstructed, so load the file where it already sits instead of
       // dropping a copy in temp - one artefact on disk, and no dependence on
       // being allowed to write a DLL out of the user's temp folder.
@@ -650,4 +650,4 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
    return true;
 }
 
-} // namespace prismshade::windows
+} // namespace dazed::windows

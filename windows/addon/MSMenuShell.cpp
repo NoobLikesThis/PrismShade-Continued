@@ -17,7 +17,7 @@
 #undef small
 #endif
 
-namespace prismshade::menu {
+namespace dazed::menu {
 
 namespace {
 
@@ -199,7 +199,7 @@ void draw_amber_diamond(ImDrawList *draw, ImVec2 c, float r, ImU32 fill, ImU32 i
    draw->AddCircleFilled(ImVec2(c.x, c.y + r * 0.42f), 1.0f, ink, 8);
 }
 
-// Signature PrismShade luminous accent pill: subtle soft bloom + smooth gradient.
+// Signature Dazed luminous accent pill: subtle soft bloom + smooth gradient.
 void draw_luminous_pill(ImDrawList *draw, ImVec2 pmin, ImVec2 pmax, float radius, const ImVec4 &accent,
                         float alpha, bool dark, float dp)
 {
@@ -219,7 +219,7 @@ void draw_luminous_pill(ImDrawList *draw, ImVec2 pmin, ImVec2 pmax, float radius
    shade_verts_gradient(draw, vtx_start, pmin, pmax, c0, c1);
 }
 
-// Signature PrismShade smoked-glass capsule: clean dark glass fill + 1px hairline rim.
+// Signature Dazed smoked-glass capsule: clean dark glass fill + 1px hairline rim.
 void draw_glass_pill(ImDrawList *draw, ImVec2 pmin, ImVec2 pmax, float radius, const ShellSurface &surface,
                      bool strong_rim = true)
 {
@@ -276,7 +276,7 @@ void rounded_square(ImVec2 centre, float half, float radius, float turn, ImVec2 
    }
 }
 
-// The PrismShade mark: the primary tile, the glass tile turned on it, and the core.
+// The Dazed mark: the primary tile, the glass tile turned on it, and the core.
 void draw_logo(ImDrawList *draw, ImVec2 centre, float half, const ImVec4 &tile, const ImVec4 &ink)
 {
    ImVec2 points[kLogoPoints];
@@ -533,7 +533,7 @@ struct Swatch {
    float blue;
 };
 
-// Unified 6-color PrismShade palette — identical names, order, and seeds to Launcher Settings.
+// Unified 6-color Dazed palette — identical names, order, and seeds to Launcher Settings.
 constexpr Swatch kSwatches[] = {
    {"Coral",  232.0f / 255.0f, 104.0f / 255.0f, 120.0f / 255.0f},
    {"Rose",   233.0f / 255.0f, 150.0f / 255.0f, 168.0f / 255.0f},
@@ -825,7 +825,7 @@ void shell_brand()
    const float top = origin.y + (mark - total) * 0.5f;
 
    draw->PushClipRect(origin, ImVec2(origin.x + width, origin.y + mark), true);
-   draw->AddText(ImGui::GetFont(), title_size, ImVec2(text_x, top), ImGui::GetColorU32(surface.text), "PrismShade");
+   draw->AddText(ImGui::GetFont(), title_size, ImVec2(text_x, top), ImGui::GetColorU32(surface.text), "Dazed");
    const float cap_y = top + title_size + font * 0.08f;
    sized_text(draw, ImVec2(text_x, cap_y), kCaptionScale, ImGui::GetColorU32(surface.text_secondary),
               "In-game overlay");
@@ -893,7 +893,7 @@ ShellBarAction shell_header_bar(const char *title, const char *const *labels, in
    const float pad_x = 20.0f * dp;
    const float cy = origin.y + height * 0.54f;
 
-   // 1. Left: PrismShade icon (+ wordmark when wide).
+   // 1. Left: Dazed icon (+ wordmark when wide).
    const float mark = 24.0f * dp;
    const float brand_x = origin.x + pad_x;
    const ImVec2 logo_c(brand_x + mark * 0.5f, cy);
@@ -951,7 +951,7 @@ ShellBarAction shell_header_bar(const char *title, const char *const *labels, in
       }
       const bool ihov = ImGui::IsItemHovered();
       const bool iactive = selected == about_index;
-      if (ihov) ImGui::SetTooltip("About PrismShade");
+      if (ihov) ImGui::SetTooltip("About Dazed");
       if (iactive) {
          draw->AddCircleFilled(ic, info_d * 0.5f, ImGui::GetColorU32(surface.accent));
       } else if (ihov) {
@@ -1208,7 +1208,7 @@ void shell_status_card(const EngineStatus &status, const char *depth_label, bool
       *clicked_depth = true;
    }
    if (hovered) {
-      std::string tip = !status.detail.empty() ? ("PrismShade — " + status.detail) : ("PrismShade — " + status.label);
+      std::string tip = !status.detail.empty() ? ("Dazed — " + status.detail) : ("Dazed — " + status.label);
       if (depth_label != nullptr && depth_label[0] != '\0') {
          tip += "\n";
          tip += depth_label;
@@ -2782,7 +2782,7 @@ ImVec2 shell_launcher_size()
    float padding = font * 0.62f;
    float mark = font * 1.5f;
    float gap = font * 0.55f;
-   float title = ImGui::CalcTextSize("PrismShade").x;
+   float title = ImGui::CalcTextSize("Dazed").x;
    float subtitle = sized_width("In-game overlay", kCaptionScale);
 
    return ImVec2(padding * 2.0f + mark + gap + std::max(title, subtitle),
@@ -2824,7 +2824,7 @@ void shell_launcher(ImDrawList *draw, ImVec2 origin, bool hovered, bool pressed)
    const float caption = font * kCaptionScale;
    const float total = font + font * 0.15f + caption;
    const float top = origin.y + (size.y - total) * 0.5f;
-   draw->AddText(ImVec2(text_x, top), ImGui::GetColorU32(surface.text), "PrismShade");
+   draw->AddText(ImVec2(text_x, top), ImGui::GetColorU32(surface.text), "Dazed");
    sized_text(draw, ImVec2(text_x, top + font + font * 0.15f), kCaptionScale, ImGui::GetColorU32(surface.text_secondary),
               "In-game overlay");
 }
@@ -3008,7 +3008,7 @@ void shell_fps_badge(ImDrawList *draw, ImVec2 origin, const std::string &game, c
    const ShellSurface surface = shell_current_surface();
    const float rounding = corner_rounding(11.0f * dp, surface, size.y * 0.5f);
 
-   // Sleek obsidian translucent glass readout matching PrismShade's design language
+   // Sleek obsidian translucent glass readout matching Dazed's design language
    // (soft shadow + dark smoked glass + 1px hairline + slim accent bar).
    draw->AddRectFilled(ImVec2(origin.x + 1.0f, origin.y + 3.0f), ImVec2(end.x + 1.0f, end.y + 4.0f),
                        ImGui::GetColorU32(black(surface.dark ? 0.34f : 0.14f)), rounding);

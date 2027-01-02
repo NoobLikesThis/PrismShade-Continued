@@ -1,9 +1,9 @@
-# PrismShade for Windows
+# Dazed for Windows
 
-PrismShade puts FX color effects and the PrismShade menu over Roblox on Windows using its
+Dazed puts FX color effects and the Dazed menu over Roblox on Windows using its
 own Direct3D 11 effect engine and its own menu host; no ReShade runtime is installed or
-required. The launcher (`PrismShade.exe`) extracts and manages the kit, the mapped client
-stub (`graphics_cache.dll`, target `PrismShadeDepthStub`) publishes client colour and
+required. The launcher (`Dazed.exe`) extracts and manages the kit, the mapped client
+stub (`graphics_cache.dll`, target `DazedDepthStub`) publishes client colour and
 paired depth into shared rings through the bridge page, and the overlay imports that pair
 and presents the processed frame in a click-through window.
 
@@ -13,11 +13,11 @@ The current architecture at commit `060cb4e` (2026-12-20) is in
 ## Status
 
 - Client colour and paired depth are published by the stub mapped into Roblox by
-  `prismshade-injector.exe mapdisguised` + `patchom` (run by the launcher's depth
+  `dazed-injector.exe mapdisguised` + `patchom` (run by the launcher's depth
   supervisor); window capture remains only a fallback colour source.
-- The own DXGI proxy/engine module (`PrismShadeEngine.dll`, also shipped as kit
-  `dxgi.dll`) runs the Direct3D 11 FX engine in the overlay process. `PrismShade.addon`
-  is loaded by that module as the in-overlay menu; no PrismShade installation is needed.
+- The own DXGI proxy/engine module (`DazedEngine.dll`, also shipped as kit
+  `dxgi.dll`) runs the Direct3D 11 FX engine in the overlay process. `Dazed.addon`
+  is loaded by that module as the in-overlay menu; no Dazed installation is needed.
 - Frame generation runs through the D3D12 interop presenter (`MSInteropPresenter`) with
   NVIDIA DLSS-G (Streamline) and AMD FidelityFX FSR 3.1 backends (up to 3× generation)
   plus DLAA/DLSS/FSR upscaling and DXR 1.1 hardware ray tracing (`MSRayTracing`) for
@@ -31,7 +31,7 @@ The current architecture at commit `060cb4e` (2026-12-20) is in
   after 3 misses). Steady effects reproject with the measured camera; Real Distances keeps
   raw depth for MXAO and Zeal_RimLight; MSAA depth is combined to single-sample on purpose.
 - Not loaded beside `RobloxPlayerBeta.exe` on the supported launcher path: the launcher
-  does not copy `dxgi.dll` or `PrismShade.addon` into the Roblox version folder. The
+  does not copy `dxgi.dll` or `Dazed.addon` into the Roblox version folder. The
   `client/` folder in this repository is an older prebuilt direct-client payload retained
   for engine/proxy tests and history; see the engine README's host-integration section.
 
@@ -44,15 +44,15 @@ diagnostics.
 | Path | Contents |
 | --- | --- |
 | `windows/overlay/` | Overlay host, client colour/depth import, frame generation, capture fallback, frame pacing |
-| `windows/addon/` | `PrismShade.addon`, the menu and `windows/addon/MSCompat.*` compatibility layer |
-| `windows/engine/` | Own Direct3D 11 effect compiler and runtime (`prismfx`) |
+| `windows/addon/` | `Dazed.addon`, the menu and `windows/addon/MSCompat.*` compatibility layer |
+| `windows/engine/` | Own Direct3D 11 effect compiler and runtime (`dazedfx`) |
 | `windows/stub/` | Client stub (`MSDepthStub.cpp`), bridge/hook producer and MSAA depth resolve |
 | `windows/proxy/` | DXGI proxy, engine module host (`MSProxyEffects.cpp`), engine/test exports |
 | `windows/bridge/` | Bridge page layout (`MSBridgeLayout.h`) and older publisher/diagnostic sources |
 | `windows/transport/` | Frame metadata, packets and pipe helpers |
 | `windows/loaders/` / `windows/external/` | Mapping/patch/unmap commands, offsets dump, legacy external depth route |
 | `windows/controller/` | Watcher, control pipe, session launch |
-| `windows/runtime/` | Legacy `PrismShadeRuntime.dll` in-process observer (not the current launcher path) |
+| `windows/runtime/` | Legacy `DazedRuntime.dll` in-process observer (not the current launcher path) |
 | `windows/tests/` | Portable tests and native Windows GPU controls |
 | `windows/platform/` / `windows/hardening/` | Win32 support, logging, spoof/integrity helpers |
 | `tools/` | `msdev.ps1`, `build-spoofed.ps1`, packaging, verification and diagnostics |
@@ -82,12 +82,12 @@ py -3 tools/verify_repository.py --root .
 
 The MSVC Windows CTest set currently has 50 entries (45 from `windows/CMakeLists.txt`
 excluding the MinGW-only capture-dispatch test, plus 5 engine tests including
-`fx_raytracing`) with `BUILD_TESTING=ON` and `PRISMSHADE_ALLOW_PIPE_PUBLISHER=OFF` (43
+`fx_raytracing`) with `BUILD_TESTING=ON` and `DAZED_ALLOW_PIPE_PUBLISHER=OFF` (43
 pass in a non-elevated shell; 7 `windows_*_control` tests require an elevated shell and
 return Win32 error 740 when run unelevated). Old 21/22/39/44/49 counts in historical docs are
 stale. The engine README is
 [windows/engine/README.md](windows/engine/README.md). Binaries land in
-`out/windows-x64/artifacts/`; the test kit is `out/PrismShade-Windows-Test-x64.zip`; the
+`out/windows-x64/artifacts/`; the test kit is `out/Dazed-Windows-Test-x64.zip`; the
 current single-file give-out is built by `tools/build-spoofed.ps1` into `out/spoofed/`.
 
 `verify_repository.py` is green on tracked files with named warnings. CI
@@ -114,7 +114,7 @@ Signing uses a certificate thumbprint from the user's store, never a PFX export.
 
 ## License
 
-PrismShade is proprietary software; see [LICENSE](LICENSE). Bundled third-party components
+Dazed is proprietary software; see [LICENSE](LICENSE). Bundled third-party components
 keep their own licenses under `third_party/`. The packaged kit and installer ship the
 project license and third-party notices under `licenses/` (source:
 `windows/assets/licenses/`). Community shader packs are installed separately and are not

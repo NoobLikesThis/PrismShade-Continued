@@ -10,7 +10,7 @@ The devs confirmed that the ABI replacement renders, but reported the old Fluent
 menu, a shortcut that only worked with the on-screen keyboard, a manual renderer
 launch, and an empty effect list. The launcher ZIP carried no effect files. Its
 ReShade configuration omitted search paths, and the menu showed only techniques
-already listed in the active preset. The shared PrismShade overlay had already
+already listed in the active preset. The shared Dazed overlay had already
 moved to Material 3.
 
 ## Decision
@@ -21,7 +21,7 @@ moved to Material 3.
   Use public ImGui operations through the existing ReShade ABI adapter. The
   shared widgets that depend on private ImGui internals cannot be copied into
   the add-on. The legacy ReShade editor remains an explicit action; each launch
-  starts with the PrismShade view.
+  starts with the Dazed view.
 - Give the launcher the same generated Material roles, Jua headings and rail.
   Home presents the session action and the in-game shortcut. Setup details are
   expandable; the Effects page leads with bundled color effects. Catalog entries

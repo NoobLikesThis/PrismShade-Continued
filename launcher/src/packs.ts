@@ -42,7 +42,7 @@ export const CURATED_PACKS: readonly CuratedPack[] = [
    {
       id: "minimal",
       title: "Built-in only",
-      summary: "Skip community downloads for now. Uses only PrismShade's built-in color grading, sharpen and vignette.",
+      summary: "Skip community downloads for now. Uses only Dazed's built-in color grading, sharpen and vignette.",
       compileHint: "Instant (<1s)",
       highlights: ["Zero downloads", "Add more anytime"],
       collections: [],

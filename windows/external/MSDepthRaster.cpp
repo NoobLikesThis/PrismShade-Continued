@@ -4,7 +4,7 @@
 #include <cmath>
 #include <cstring>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 namespace {
 
 float row_dot(const float *matrix, int row, float x, float y, float z)

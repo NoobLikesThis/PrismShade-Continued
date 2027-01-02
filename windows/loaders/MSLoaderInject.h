@@ -5,7 +5,7 @@
 #include <filesystem>
 #include <string>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // Loads `dllPath` into the target as an ordinary, loader-registered module
 // instead of mapping it privately.
@@ -21,4 +21,4 @@ namespace prismshade::windows {
 // it without a debugger.
 bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring *stage);
 
-} // namespace prismshade::windows
+} // namespace dazed::windows

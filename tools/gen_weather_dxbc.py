@@ -43,7 +43,7 @@ def main() -> int:
         "// Precompiled SM 5.0 DXBC (/O3) — eliminates ~1-2s runtime D3DCompile startup stalls.\n",
         "#include <cstddef>\n",
         "#include <cstdint>\n\n",
-        "namespace prismshade::windows::weather_dxbc {\n\n",
+        "namespace dazed::windows::weather_dxbc {\n\n",
     ]
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -63,7 +63,7 @@ def main() -> int:
                 sections.append(f"   {chunk},\n")
             sections.append("};\n\n")
 
-    sections.append("} // namespace prismshade::windows::weather_dxbc\n")
+    sections.append("} // namespace dazed::windows::weather_dxbc\n")
     with open(out_header, "w", encoding="utf-8", newline="\n") as f:
         f.writelines(sections)
     print(f"Wrote {out_header}")

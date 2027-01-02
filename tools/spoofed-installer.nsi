@@ -1,4 +1,4 @@
-; PrismShade, spoofed single-file build: installer.
+; Dazed, spoofed single-file build: installer.
 ;
 ; Installs one executable. The kit travels inside it and is unpacked on first run,
 ; so there is nothing else to lay down and nothing to point at afterwards.
@@ -13,10 +13,10 @@ Unicode true
 !include "nsDialogs.nsh"
 
 !ifndef OUTFILE
-   !define OUTFILE "PrismShade-Setup.exe"
+   !define OUTFILE "Dazed-Setup.exe"
 !endif
 !ifndef SOURCE_EXE
-   !define SOURCE_EXE "PrismShade.exe"
+   !define SOURCE_EXE "Dazed.exe"
 !endif
 !ifndef ICON_FILE
    !define ICON_FILE "icon.ico"
@@ -35,8 +35,8 @@ Unicode true
    !endif
 !endif
 
-!define APPNAME "PrismShade"
-!define PUBLISHER "PrismShade devs"
+!define APPNAME "Dazed"
+!define PUBLISHER "Dazed devs"
 ; The version comes from the launcher's tauri.conf.json through build-spoofed.ps1.
 ; One source; this file only defaults when makensis is run by hand.
 !ifndef APP_VERSION
@@ -123,13 +123,13 @@ FunctionEnd
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW theme_page
 !insertmacro MUI_PAGE_DIRECTORY
 !define MUI_PAGE_HEADER_TEXT "Installing"
-!define MUI_PAGE_HEADER_SUBTEXT "Please wait while PrismShade is installed."
+!define MUI_PAGE_HEADER_SUBTEXT "Please wait while Dazed is installed."
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW theme_page
 !insertmacro MUI_PAGE_INSTFILES
 
 ; Offer to open it when the copy is done, the way a modern setup does.
-!define MUI_FINISHPAGE_RUN "$INSTDIR\PrismShade.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Open PrismShade"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\Dazed.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "Open Dazed"
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW theme_page
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -150,7 +150,7 @@ FunctionEnd
 
 ; The page the ticket asked for: see what is there, choose what survives.
 Function un.effectsPage
-   nsExec::ExecToStack 'cmd /c dir /s /b "$LOCALAPPDATA\PrismShade\user-effects\*.fx" 2>nul | find /c /v ""'
+   nsExec::ExecToStack 'cmd /c dir /s /b "$LOCALAPPDATA\Dazed\user-effects\*.fx" 2>nul | find /c /v ""'
    Pop $0
    Pop $UnEffectCount
    ${If} $UnEffectCount == ""
@@ -169,7 +169,7 @@ Function un.effectsPage
       Abort
    ${EndIf}
 
-   !insertmacro MUI_HEADER_TEXT "Your effects" "PrismShade found effects you installed yourself."
+   !insertmacro MUI_HEADER_TEXT "Your effects" "Dazed found effects you installed yourself."
 
    nsDialogs::Create 1018
    Pop $0
@@ -177,14 +177,14 @@ Function un.effectsPage
       Abort
    ${EndIf}
 
-   ${NSD_CreateLabel} 0 0 100% 30u "$UnEffectCount effect file(s) live in your own folder. They are not part of PrismShade:$\r$\n$LOCALAPPDATA\PrismShade\user-effects"
+   ${NSD_CreateLabel} 0 0 100% 30u "$UnEffectCount effect file(s) live in your own folder. They are not part of Dazed:$\r$\n$LOCALAPPDATA\Dazed\user-effects"
    Pop $0
 
    ${NSD_CreateCheckbox} 0 38u 100% 12u "Keep my effects where they are (recommended)"
    Pop $UnKeepControl
    ${NSD_SetState} $UnKeepControl 1
 
-   ${NSD_CreateCheckbox} 0 56u 100% 12u "Save a backup copy in Documents\PrismShade Effects"
+   ${NSD_CreateCheckbox} 0 56u 100% 12u "Save a backup copy in Documents\Dazed Effects"
    Pop $UnBackupControl
    ${NSD_SetState} $UnBackupControl 1
 
@@ -203,12 +203,12 @@ FunctionEnd
 ; from and how to put them back. Used by the installer's upgrade path and by the
 ; uninstaller, so both leave the same kind of copy behind.
 !macro backup_effects SOURCE
-   nsExec::ExecToLog 'cmd /c xcopy /E /I /Y /Q "${SOURCE}" "$DOCUMENTS\PrismShade Effects"'
+   nsExec::ExecToLog 'cmd /c xcopy /E /I /Y /Q "${SOURCE}" "$DOCUMENTS\Dazed Effects"'
    Pop $0
    ClearErrors
-   FileOpen $1 "$DOCUMENTS\PrismShade Effects\where-this-came-from.txt" w
+   FileOpen $1 "$DOCUMENTS\Dazed Effects\where-this-came-from.txt" w
    ${IfNot} ${Errors}
-      FileWrite $1 "PrismShade kept this copy of your effects when it was removed.$\r$\n$\r$\nOriginal folder: ${SOURCE}$\r$\nTo restore: reinstall PrismShade, then copy Shaders and Textures from here back to that path.$\r$\nNothing in this folder is encrypted; the files are plain .fx, .fxh and textures.$\r$\n"
+      FileWrite $1 "Dazed kept this copy of your effects when it was removed.$\r$\n$\r$\nOriginal folder: ${SOURCE}$\r$\nTo restore: reinstall Dazed, then copy Shaders and Textures from here back to that path.$\r$\nNothing in this folder is encrypted; the files are plain .fx, .fxh and textures.$\r$\n"
       FileClose $1
    ${EndIf}
 !macroend
@@ -218,14 +218,14 @@ FunctionEnd
 ; the launcher adopts it on the next start: a move, not a copy, so the payload does not
 ; have to write the whole library out again.
 !macro stage_effects
-   ${If} ${FileExists} "$LOCALAPPDATA\PrismShade\kit\prismshade-shaders\*.*"
-      RMDir /r "$LOCALAPPDATA\PrismShade\pending-effects"
-      nsExec::Exec 'cmd /c move /Y "$LOCALAPPDATA\PrismShade\kit\prismshade-shaders" "$LOCALAPPDATA\PrismShade\pending-effects"'
+   ${If} ${FileExists} "$LOCALAPPDATA\Dazed\kit\dazed-shaders\*.*"
+      RMDir /r "$LOCALAPPDATA\Dazed\pending-effects"
+      nsExec::Exec 'cmd /c move /Y "$LOCALAPPDATA\Dazed\kit\dazed-shaders" "$LOCALAPPDATA\Dazed\pending-effects"'
       Pop $1
    ${EndIf}
 !macroend
 
-; Stops only PrismShade-owned processes. The resolved image path decides, never the
+; Stops only Dazed-owned processes. The resolved image path decides, never the
 ; file name: eurotrucks2.exe is also the real Euro Truck Simulator 2 executable and
 ; injector.exe is a common modding tool, and killing those by name was killing other
 ; people's programs. The current process is excluded so the uninstaller does not
@@ -233,7 +233,7 @@ FunctionEnd
 !macro stop_owned_processes
    InitPluginsDir
    FileOpen $2 "$PLUGINSDIR\stop-owned.ps1" w
-   FileWrite $2 "Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and ($$_.ExecutablePath.StartsWith($\"$INSTDIR$\" + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase) -or $$_.ExecutablePath.StartsWith($\"$$env:LOCALAPPDATA\PrismShade$\" + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) -and $$_.ProcessId -ne $$PID } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }$\r$\n"
+   FileWrite $2 "Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and ($$_.ExecutablePath.StartsWith($\"$INSTDIR$\" + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase) -or $$_.ExecutablePath.StartsWith($\"$$env:LOCALAPPDATA\Dazed$\" + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) -and $$_.ProcessId -ne $$PID } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }$\r$\n"
    FileClose $2
    nsExec::Exec '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\stop-owned.ps1"'
    Pop $1
@@ -249,34 +249,34 @@ Section "-Before install"
    !insertmacro stage_effects
 SectionEnd
 
-Section "PrismShade" MainSection
+Section "Dazed" MainSection
    SetOutPath "$INSTDIR"
    ClearErrors
-   File "/oname=PrismShade.exe" "${SOURCE_EXE}"
+   File "/oname=Dazed.exe" "${SOURCE_EXE}"
    ${If} ${Errors}
       ; A write that did not land is not a successful install, and silent mode must not
       ; report one: the exit code is what a script checks.
       ${IfNot} ${Silent}
-         MessageBox MB_ICONSTOP|MB_OK "PrismShade could not be replaced. Close it, then run the setup again."
+         MessageBox MB_ICONSTOP|MB_OK "Dazed could not be replaced. Close it, then run the setup again."
       ${EndIf}
       SetErrorLevel 3
       Abort
    ${EndIf}
    ; Only now is the old unpacked kit removed: the new launcher is on disk and will
    ; unpack its own payload on first run. A failed write above left it untouched.
-   RMDir /r "$LOCALAPPDATA\PrismShade\kit"
+   RMDir /r "$LOCALAPPDATA\Dazed\kit"
    SetOutPath "$INSTDIR\licenses"
    File /r "${LICENSES_DIR}\*.*"
    SetOutPath "$INSTDIR"
    WriteUninstaller "$INSTDIR\Uninstall.exe"
 
    CreateDirectory "$SMPROGRAMS\${APPNAME}"
-   CreateShortCut "$SMPROGRAMS\${APPNAME}\${APPNAME}.lnk" "$INSTDIR\PrismShade.exe"
+   CreateShortCut "$SMPROGRAMS\${APPNAME}\${APPNAME}.lnk" "$INSTDIR\Dazed.exe"
    CreateShortCut "$SMPROGRAMS\${APPNAME}\Uninstall ${APPNAME}.lnk" "$INSTDIR\Uninstall.exe"
 
    WriteRegStr HKLM "Software\${APPNAME}" "InstallDir" "$INSTDIR"
    WriteRegStr HKLM "${UNINSTKEY}" "DisplayName" "${APPNAME}"
-   WriteRegStr HKLM "${UNINSTKEY}" "DisplayIcon" "$INSTDIR\PrismShade.exe"
+   WriteRegStr HKLM "${UNINSTKEY}" "DisplayIcon" "$INSTDIR\Dazed.exe"
    WriteRegStr HKLM "${UNINSTKEY}" "DisplayVersion" "${VERSION}"
    WriteRegStr HKLM "${UNINSTKEY}" "Publisher" "${PUBLISHER}"
    WriteRegStr HKLM "${UNINSTKEY}" "InstallLocation" "$INSTDIR"
@@ -287,11 +287,11 @@ Section "PrismShade" MainSection
 SectionEnd
 
 Section /o "Desktop shortcut" DesktopShortcut
-   CreateShortCut "$DESKTOP\${APPNAME}.lnk" "$INSTDIR\PrismShade.exe"
+   CreateShortCut "$DESKTOP\${APPNAME}.lnk" "$INSTDIR\Dazed.exe"
 SectionEnd
 
 ; Optional, and off by default. NVIDIA owns this folder; the copy is additive -
-; SetOverwrite off means PrismShade never replaces a file that is already there, and
+; SetOverwrite off means Dazed never replaces a file that is already there, and
 ; the uninstaller leaves the library behind for the same reason.
 !ifndef NO_ANSEL
 Section /o "NVIDIA Ansel shader library (44 MB)" AnselSection
@@ -303,7 +303,7 @@ SectionEnd
 !endif
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-   !insertmacro MUI_DESCRIPTION_TEXT ${MainSection} "PrismShade itself: one executable, the kit inside it."
+   !insertmacro MUI_DESCRIPTION_TEXT ${MainSection} "Dazed itself: one executable, the kit inside it."
    !insertmacro MUI_DESCRIPTION_TEXT ${DesktopShortcut} "A shortcut on the desktop. The Start menu entry is always made."
 !ifndef NO_ANSEL
    !insertmacro MUI_DESCRIPTION_TEXT ${AnselSection} "NVIDIA's shader library, 44 MB. Unticked: it is only useful if you use Ansel. Never replaces a file NVIDIA already put there, and is left behind on uninstall."
@@ -315,7 +315,7 @@ Section "Uninstall"
    ; leave them behind silently.
    !insertmacro stop_owned_processes
    Sleep 700
-   Delete "$INSTDIR\PrismShade.exe"
+   Delete "$INSTDIR\Dazed.exe"
    Delete "$INSTDIR\Uninstall.exe"
    RMDir /r "$INSTDIR\licenses"
    RMDir "$INSTDIR"
@@ -327,26 +327,26 @@ Section "Uninstall"
 
    ; An upgrade staged the old library instead of silently deleting it. Fold it into
    ; the person's folder before the copy is taken.
-   ${If} ${FileExists} "$LOCALAPPDATA\PrismShade\pending-effects\*.*"
-      CreateDirectory "$LOCALAPPDATA\PrismShade\user-effects\Shaders\From an older kit"
-      nsExec::ExecToLog 'cmd /c xcopy /E /I /Y /Q "$LOCALAPPDATA\PrismShade\pending-effects" "$LOCALAPPDATA\PrismShade\user-effects\Shaders\From an older kit"'
+   ${If} ${FileExists} "$LOCALAPPDATA\Dazed\pending-effects\*.*"
+      CreateDirectory "$LOCALAPPDATA\Dazed\user-effects\Shaders\From an older kit"
+      nsExec::ExecToLog 'cmd /c xcopy /E /I /Y /Q "$LOCALAPPDATA\Dazed\pending-effects" "$LOCALAPPDATA\Dazed\user-effects\Shaders\From an older kit"'
       Pop $0
-      RMDir /r "$LOCALAPPDATA\PrismShade\pending-effects"
+      RMDir /r "$LOCALAPPDATA\Dazed\pending-effects"
    ${EndIf}
 
    ; The person's own effects. Kept by default; the copy is written before the folder
    ; is touched, and the folder is only removed when Keep was unticked.
    ${If} $UnBackupEffects == 1
-   ${AndIf} ${FileExists} "$LOCALAPPDATA\PrismShade\user-effects\*.*"
-      !insertmacro backup_effects "$LOCALAPPDATA\PrismShade\user-effects"
+   ${AndIf} ${FileExists} "$LOCALAPPDATA\Dazed\user-effects\*.*"
+      !insertmacro backup_effects "$LOCALAPPDATA\Dazed\user-effects"
    ${EndIf}
    ${If} $UnKeepEffects != 1
-      RMDir /r "$LOCALAPPDATA\PrismShade\user-effects"
+      RMDir /r "$LOCALAPPDATA\Dazed\user-effects"
    ${EndIf}
 
    ; The kit and the logs. user-effects is not touched here.
-   RMDir /r "$LOCALAPPDATA\PrismShade\kit"
-   RMDir /r "$LOCALAPPDATA\PrismShade\Logs"
+   RMDir /r "$LOCALAPPDATA\Dazed\kit"
+   RMDir /r "$LOCALAPPDATA\Dazed\Logs"
 
    DeleteRegKey HKLM "${UNINSTKEY}"
    DeleteRegKey HKLM "Software\${APPNAME}"

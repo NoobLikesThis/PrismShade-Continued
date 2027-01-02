@@ -11,7 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // `samples` are reversed-Z normalised device depths in [0, 1]: 1 is the near
 // plane, 0 is the far plane or a pixel nothing was drawn at.

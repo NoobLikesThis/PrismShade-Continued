@@ -9,13 +9,13 @@ Everything below is either measured on this machine today or explicitly marked a
 ## 1. What the system is meant to do
 
 ```
-injector.exe ── manual map ──► PrismShadeRuntime.dll inside RobloxPlayerBeta.exe
+injector.exe ── manual map ──► DazedRuntime.dll inside RobloxPlayerBeta.exe
                                       │
                                       ├── hooks Present (swapchain vtable swap, or MinHook)
                                       ├── samples bound render targets → depth frame
                                       ├── publishes depth  → bridge page  (injector-owned RW)
-                                      ├── publishes depth  → \\.\pipe\PrismShadeDepth-<pid>
-                                      └── publishes colour → \\.\pipe\PrismShadeColor-<pid>
+                                      ├── publishes depth  → \\.\pipe\DazedDepth-<pid>
+                                      └── publishes colour → \\.\pipe\DazedColor-<pid>
                                       │
 overlay.exe (separate process, ReShade host) ◄── reads those pipes, draws the UI
 ```
@@ -25,7 +25,7 @@ Two delivery paths exist in the code:
 | Path | Flag | Inside client | Colour | Depth |
 |---|---|---|---|---|
 | Loader (manual map) | `--watch`, `--depth <pid>`, `--hook-capture` | full runtime image + hooks | colour pipe | bridge page **and** depth pipe |
-| Window capture (external) | `--window-capture` (added today) | **nothing** | Windows.Graphics.Capture of the window | external host streams `\.\pipe\PrismShadeDepth-<pid>` |
+| Window capture (external) | `--window-capture` (added today) | **nothing** | Windows.Graphics.Capture of the window | external host streams `\.\pipe\DazedDepth-<pid>` |
 
 ## 2. Measured state today
 
@@ -110,7 +110,7 @@ the live client just to call the close export. It now leaves the first image res
 control *stage name*, not a stop action — it misled the earlier investigation.)
 
 **4.4 Kit install gap.** `build.ps1` installs only `$shipped` =
-`PrismShadeRuntime.dll, injector.exe, overlay.exe, PrismShade.addon`. `prismshade-injector.exe`
+`DazedRuntime.dll, injector.exe, overlay.exe, Dazed.addon`. `dazed-injector.exe`
 is built but **never copied into the kit**, so the kit carried a foreign binary from a previous
 day without the current key. That is what made `manual` report `bad-dos-signature` while the
 same file unsealed fine in Python. Installing the fresh artifact fixed it. The install list
@@ -119,7 +119,7 @@ should include every built tool the kit documents.
 ## 5. The central contradiction (this is the one to think about)
 
 The overlay is a **pipe client**. `MSOverlayFeed::receive_color` opens
-`\\.\pipe\PrismShadeColor-<pid>` and `receive_depth` opens `\\.\pipe\PrismShadeDepth-<pid>`.
+`\\.\pipe\DazedColor-<pid>` and `receive_depth` opens `\\.\pipe\DazedDepth-<pid>`.
 Without a colour frame the overlay hides itself: `WINDOW hidden reason=waiting-for-color`.
 
 Those pipes are served by threads created **from inside the injected image**:

@@ -4,8 +4,8 @@ Written 2026-11-22, updated the same day after the theme was ported: the rail, t
 status pill, the greeting and the card shapes now come from the reference, in
 `launcher/src/theme.css`. Updated 2026-12-14: the launcher web UI was rewritten with
 BLOWOUT Material 3 HCT dark schemes, local Jua + Roboto fonts and unified tokens, and
-the in-game shell was restyled using a friend's standalone PrismShade menu
-(`PrismShade-GUI-X11-Windows`) as the visual reference. What follows is the mapping
+the in-game shell was restyled using a friend's standalone Dazed menu
+(`Dazed-GUI-X11-Windows`) as the visual reference. What follows is the mapping
 onto the Windows build, the wording to use in both, and the list of things the
 reference has that we do not - kept separate so nothing gets silently dropped or
 silently promised.
@@ -67,7 +67,7 @@ About — and shows DLSS 5 only while its feeder is installed.
 
 ## In-game menu (2026-12-14 restyle)
 
-- Restyled using the friend's standalone `PrismShade-GUI-X11-Windows` as reference:
+- Restyled using the friend's standalone `Dazed-GUI-X11-Windows` as reference:
   Material tonal backdrop and accent flare, logo mark and brand block, rail vector
   icons with the two-line status chip, tonal cards, vector chevrons/checks/sliders/
   swatches, preset-bar layout fix, stat tiles with history graph, About and DLSS
@@ -115,7 +115,7 @@ what people already call it.
   imply otherwise.
 - **The Metal-specific diagnostics** (render scale tiers per machine, camera
   publish status).
-- **The bottom pane status card** (`PrismShade / Engine on`) — already removed,
+- **The bottom pane status card** (`Dazed / Engine on`) — already removed,
   the accent mark took its place.
 
 ## Consider adding — macOS has it, we do not

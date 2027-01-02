@@ -13,7 +13,7 @@ static HMODULE runtimeModule = nullptr;
 // Crash reporting is always compiled in: it writes only from an exception
 // filter, so a healthy target never touches the disk, and the faulting module
 // plus RIP is the only way to tell our detour from a client integrity kill.
-#ifdef PRISMSHADE_RUNTIME_DIAG
+#ifdef DAZED_RUNTIME_DIAG
 static void diag(const char *msg)
 {
    HANDLE f = CreateFileA("C:\\Users\\Public\\ps_rt.log",
@@ -120,7 +120,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheOpen(void *)
    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
       reinterpret_cast<LPCWSTR>(runtimeModule), &pinned);
    try {
-      return prismshade::windows::capture_start();
+      return dazed::windows::capture_start();
    } catch (...) {
       return ERROR_UNHANDLED_EXCEPTION;
    }
@@ -129,13 +129,13 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheOpen(void *)
 extern "C" __declspec(dllexport) DWORD WINAPI DxCacheClose(void *)
 {
    try {
-      return prismshade::windows::capture_stop();
+      return dazed::windows::capture_stop();
    } catch (...) {
       return ERROR_UNHANDLED_EXCEPTION;
    }
 }
 
-static bool signal_host(const prismshade::windows::ManualMapArg *a)
+static bool signal_host(const dazed::windows::ManualMapArg *a)
 {
    // The completion event is an accelerator only: the injector always requires
    // the stub's own `done` word, so a failure to set it costs a poll tick and
@@ -165,7 +165,7 @@ static bool signal_host(const prismshade::windows::ManualMapArg *a)
 
 extern "C" __declspec(dllexport) DWORD WINAPI DxCacheBegin(void *arg)
 {
-   auto *a = static_cast<prismshade::windows::ManualMapArg *>(arg);
+   auto *a = static_cast<dazed::windows::ManualMapArg *>(arg);
    if (a) a->stage = 1;
    PS_DIAG("step=entry\n");
    if (a) a->stage = 2;
@@ -173,7 +173,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheBegin(void *arg)
    if (a) a->stage = 3;
    // This entry runs on a borrowed target thread.  Mark it so capture_start()
    // never builds a probe device here.
-   prismshade::windows::capture_mark_injected_entry();
+   dazed::windows::capture_mark_injected_entry();
    if (a) a->stage = 4;
    PS_DIAG("step=got-arg\n");
 
@@ -181,7 +181,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheBegin(void *arg)
    // them through so this process never creates a probe window, a D3D device or
    // a hook-probe window class inside the target.
    if (a && a->hookTargets[0]) {
-      prismshade::windows::capture_provide_hook_targets(a->hookTargets);
+      dazed::windows::capture_provide_hook_targets(a->hookTargets);
       if (a) a->stage = 5;
       PS_DIAG("step=hook-targets-provided\n");
    }
@@ -189,37 +189,37 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheBegin(void *arg)
    // the client maps a different build, while this export address is read from
    // the target module itself and is always valid.
    if (a && a->factoryTarget) {
-      prismshade::windows::capture_provide_factory_target(a->factoryTarget);
+      dazed::windows::capture_provide_factory_target(a->factoryTarget);
    }
 
    DWORD result = 0;
-   prismshade::windows::capture_set_bringup(a != nullptr && a->bringUp != 0);
+   dazed::windows::capture_set_bringup(a != nullptr && a->bringUp != 0);
    if (a) a->stage = 6;
    PS_DIAG("step=before-try\n");
    try {
       PS_DIAG("step=before-capture\n");
       if (a) a->stage = 7;
       if (a) a->stage = 100;
-      prismshade::windows::capture_set_progress(a ? &a->stage : nullptr);
+      dazed::windows::capture_set_progress(a ? &a->stage : nullptr);
       if (a) a->stage = 101;
-      prismshade::windows::capture_set_nt_stub(a ? a->ntStub : 0);
+      dazed::windows::capture_set_nt_stub(a ? a->ntStub : 0);
       // Bridge before capture_start: the Present detour can fire the moment the
       // first hook is enabled, and it reads this without a lock.
       // 0 is meaningful here: it installs no hooks at all, which separates a
       // patch the client refuses from a detour that faults on its own.
-      prismshade::windows::capture_set_hook_limit(a ? static_cast<int>(a->hookLimit) : 5);
-      prismshade::windows::capture_set_stop_stage(a ? static_cast<int>(a->stopStage) : 0);
-      prismshade::windows::capture_set_body_stage(a && a->bodyStage ? static_cast<int>(a->bodyStage) : 4);
-      prismshade::windows::publisher_set_bridge(a ? a->bridgeBase : 0,
+      dazed::windows::capture_set_hook_limit(a ? static_cast<int>(a->hookLimit) : 5);
+      dazed::windows::capture_set_stop_stage(a ? static_cast<int>(a->stopStage) : 0);
+      dazed::windows::capture_set_body_stage(a && a->bodyStage ? static_cast<int>(a->bodyStage) : 4);
+      dazed::windows::publisher_set_bridge(a ? a->bridgeBase : 0,
          a ? a->bridgeSize : 0);
-      prismshade::windows::capture_provide_trampoline(a ? a->trampolineBase : 0,
+      dazed::windows::capture_provide_trampoline(a ? a->trampolineBase : 0,
          a ? a->trampolineSize : 0);
-      prismshade::windows::capture_provide_swapchain(a ? a->swapchainObject : 0);
+      dazed::windows::capture_provide_swapchain(a ? a->swapchainObject : 0);
       if (a && a->swapchainObjectCount != 0)
-         prismshade::windows::capture_provide_swapchains(a->swapchainObjects, a->swapchainObjectCount);
+         dazed::windows::capture_provide_swapchains(a->swapchainObjects, a->swapchainObjectCount);
       if (a && a->factoryCount != 0)
-         prismshade::windows::capture_provide_factories(a->factoryObjects, a->factoryCount);
-      result = prismshade::windows::capture_start();
+         dazed::windows::capture_provide_factories(a->factoryObjects, a->factoryCount);
+      result = dazed::windows::capture_start();
       PS_DIAG("step=after-capture\n");
    } catch (...) {
       PS_DIAG("step=caught-exception\n");
@@ -240,10 +240,10 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheBegin(void *arg)
 
 extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *arg)
 {
-   auto *a = static_cast<prismshade::windows::ManualMapArg *>(arg);
+   auto *a = static_cast<dazed::windows::ManualMapArg *>(arg);
    DWORD result = 0;
    try {
-      result = prismshade::windows::capture_stop();
+      result = dazed::windows::capture_stop();
    } catch (...) {
       result = ERROR_UNHANDLED_EXCEPTION;
    }

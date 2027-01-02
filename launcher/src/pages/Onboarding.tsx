@@ -62,9 +62,9 @@ function KitStep({ onChanged, onNext }: { onChanged: () => void; onNext: () => v
 
    return (
       <>
-         <h1 className="wizard__title">Find your PrismShade kit</h1>
+         <h1 className="wizard__title">Find your Dazed kit</h1>
          <p className="wizard__text">
-            The kit is the folder you extracted from the PrismShade download. It has everything needed to get started,
+            The kit is the folder you extracted from the Dazed download. It has everything needed to get started,
             including the menu and starter effects.
          </p>
          <div className={`check${found ? " check--ok" : problem !== null ? " check--bad" : ""}`}>
@@ -359,11 +359,11 @@ export function Onboarding({ onKitChanged, onDone }: OnboardingProps) {
    const displayStep = bundled ? (step === 0 ? 0 : step === 2 ? 1 : 2) : step;
 
    return (
-      <WizardShell steps={steps} step={displayStep} contentKey={String(step)} label="Welcome to PrismShade" overlay wide={step === 0 || step === 2}>
+      <WizardShell steps={steps} step={displayStep} contentKey={String(step)} label="Welcome to Dazed" overlay wide={step === 0 || step === 2}>
          {step === 0 ? (
             <div className="welcome">
                <div className="welcome__copy">
-                  <p className="welcome__eyebrow">PrismShade for Windows</p>
+                  <p className="welcome__eyebrow">Dazed for Windows</p>
                   <h1 className="wizard__title wizard__title--big">A new look for your next game.</h1>
                   <p className="wizard__text">
                      Real-time shaders for Roblox: bloom, reflections, ambient occlusion and color grading, tuned right
@@ -372,7 +372,7 @@ export function Onboarding({ onKitChanged, onDone }: OnboardingProps) {
                   <p className="wizard__text">
                      {bundled
                         ? "Everything is bundled and ready. Next, pick a starter effect pack."
-                        : "First, let’s point PrismShade at your kit folder, then pick a starter effect pack."}
+                        : "First, let’s point Dazed at your kit folder, then pick a starter effect pack."}
                   </p>
                   <div className="wizard__actions">
                      <button type="button" className="button button--primary" onClick={next}>
@@ -390,11 +390,11 @@ export function Onboarding({ onKitChanged, onDone }: OnboardingProps) {
                <DrawnCheck />
                <h1 className="wizard__title wizard__title--big">You’re ready.</h1>
                <p className="wizard__text">
-                  Press <strong>Start PrismShade</strong> on Home, then join any <strong>3D experience</strong> in Roblox.
+                  Press <strong>Start Dazed</strong> on Home, then join any <strong>3D experience</strong> in Roblox.
                   Shaders activate automatically once 3D rendering begins.
                </p>
                <p className="wizard__text">
-                  Press <kbd>Home</kbd> in-game to open the PrismShade menu and toggle your effects.
+                  Press <kbd>Home</kbd> in-game to open the Dazed menu and toggle your effects.
                </p>
                <div className="wizard__actions">
                   <button type="button" className="button button--primary" onClick={onDone}>

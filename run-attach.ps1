@@ -39,60 +39,60 @@ if ($Launch) {
 $pidTarget = $client.Id
 Write-Output "attach pid=$pidTarget started=$($client.StartTime)"
 
-foreach ($pattern in @('prismshade-producer-*.txt', 'prismshade-maparg-*.txt',
-                       'prismshade-flip-*.txt', 'prismshade-attach-*.txt')) {
+foreach ($pattern in @('dazed-producer-*.txt', 'dazed-maparg-*.txt',
+                       'dazed-flip-*.txt', 'dazed-attach-*.txt')) {
    Remove-Item (Join-Path $temp $pattern) -Force -ErrorAction SilentlyContinue
 }
-Set-Content -Path (Join-Path $temp 'prismshade-present-feed.flag') -Value '1' -NoNewline
-$noCapFlag = Join-Path $temp 'prismshade-present-nocap.flag'
+Set-Content -Path (Join-Path $temp 'dazed-present-feed.flag') -Value '1' -NoNewline
+$noCapFlag = Join-Path $temp 'dazed-present-nocap.flag'
 if ($NoCopy) { Set-Content -Path $noCapFlag -Value '1' -NoNewline }
 else { Remove-Item $noCapFlag -Force -ErrorAction SilentlyContinue }
 # Present must not be patched: that route ends the client in three frames.
-Set-Content -Path (Join-Path $temp 'prismshade-present-bare.flag') -Value '1' -NoNewline
-Remove-Item (Join-Path $temp 'prismshade-om-relay.flag') -Force -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $temp 'prismshade-no-om-relay.flag') -Force -ErrorAction SilentlyContinue
-if ($ScanContext) { $env:PRISMSHADE_SCAN_CONTEXT = '1' } else { Remove-Item Env:PRISMSHADE_SCAN_CONTEXT -ErrorAction SilentlyContinue }
-if ($ArmBreak -gt 0) { Set-Content -Path (Join-Path $temp 'prismshade-break-late.flag') -Value '1' -NoNewline }
-else { Remove-Item (Join-Path $temp 'prismshade-break-late.flag') -Force -ErrorAction SilentlyContinue }
-if ($Rehunt -gt 0) { Set-Content -Path (Join-Path $temp 'prismshade-rehunt.flag') -Value '1' -NoNewline }
-else { Remove-Item (Join-Path $temp 'prismshade-rehunt.flag') -Force -ErrorAction SilentlyContinue }
-if ($Probe) { Set-Content -Path (Join-Path $temp 'prismshade-probe.flag') -Value '1' -NoNewline }
-else { Remove-Item (Join-Path $temp 'prismshade-probe.flag') -Force -ErrorAction SilentlyContinue }
-if ($VTableSlot) { Set-Content -Path (Join-Path $temp 'prismshade-vtable-slot.flag') -Value '1' -NoNewline }
-else { Remove-Item (Join-Path $temp 'prismshade-vtable-slot.flag') -Force -ErrorAction SilentlyContinue }
-if ($CodePatch) { Set-Content -Path (Join-Path $temp 'prismshade-code-patch.flag') -Value '1' -NoNewline }
-else { Remove-Item (Join-Path $temp 'prismshade-code-patch.flag') -Force -ErrorAction SilentlyContinue }
-if ($Canary) { Set-Content -Path (Join-Path $temp 'prismshade-canary.flag') -Value '1' -NoNewline }
-else { Remove-Item (Join-Path $temp 'prismshade-canary.flag') -Force -ErrorAction SilentlyContinue }
-if ($Silent) { Set-Content -Path (Join-Path $temp 'prismshade-silent.flag') -Value '1' -NoNewline }
-else { Remove-Item (Join-Path $temp 'prismshade-silent.flag') -Force -ErrorAction SilentlyContinue }
-if ($MapOnly) { Set-Content -Path (Join-Path $temp 'prismshade-map-only.flag') -Value '1' -NoNewline }
-else { Remove-Item (Join-Path $temp 'prismshade-map-only.flag') -Force -ErrorAction SilentlyContinue }
+Set-Content -Path (Join-Path $temp 'dazed-present-bare.flag') -Value '1' -NoNewline
+Remove-Item (Join-Path $temp 'dazed-om-relay.flag') -Force -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $temp 'dazed-no-om-relay.flag') -Force -ErrorAction SilentlyContinue
+if ($ScanContext) { $env:DAZED_SCAN_CONTEXT = '1' } else { Remove-Item Env:DAZED_SCAN_CONTEXT -ErrorAction SilentlyContinue }
+if ($ArmBreak -gt 0) { Set-Content -Path (Join-Path $temp 'dazed-break-late.flag') -Value '1' -NoNewline }
+else { Remove-Item (Join-Path $temp 'dazed-break-late.flag') -Force -ErrorAction SilentlyContinue }
+if ($Rehunt -gt 0) { Set-Content -Path (Join-Path $temp 'dazed-rehunt.flag') -Value '1' -NoNewline }
+else { Remove-Item (Join-Path $temp 'dazed-rehunt.flag') -Force -ErrorAction SilentlyContinue }
+if ($Probe) { Set-Content -Path (Join-Path $temp 'dazed-probe.flag') -Value '1' -NoNewline }
+else { Remove-Item (Join-Path $temp 'dazed-probe.flag') -Force -ErrorAction SilentlyContinue }
+if ($VTableSlot) { Set-Content -Path (Join-Path $temp 'dazed-vtable-slot.flag') -Value '1' -NoNewline }
+else { Remove-Item (Join-Path $temp 'dazed-vtable-slot.flag') -Force -ErrorAction SilentlyContinue }
+if ($CodePatch) { Set-Content -Path (Join-Path $temp 'dazed-code-patch.flag') -Value '1' -NoNewline }
+else { Remove-Item (Join-Path $temp 'dazed-code-patch.flag') -Force -ErrorAction SilentlyContinue }
+if ($Canary) { Set-Content -Path (Join-Path $temp 'dazed-canary.flag') -Value '1' -NoNewline }
+else { Remove-Item (Join-Path $temp 'dazed-canary.flag') -Force -ErrorAction SilentlyContinue }
+if ($Silent) { Set-Content -Path (Join-Path $temp 'dazed-silent.flag') -Value '1' -NoNewline }
+else { Remove-Item (Join-Path $temp 'dazed-silent.flag') -Force -ErrorAction SilentlyContinue }
+if ($MapOnly) { Set-Content -Path (Join-Path $temp 'dazed-map-only.flag') -Value '1' -NoNewline }
+else { Remove-Item (Join-Path $temp 'dazed-map-only.flag') -Force -ErrorAction SilentlyContinue }
 
 $log = Join-Path $root 'live.log'
 Remove-Item $log, "$log.err" -Force -ErrorAction SilentlyContinue
-$env:PRISMSHADE_LOAD_PROXY = Join-Path $root 'windows\build-msvc\artifacts\PrismShadeProducer.dll'
-$env:PRISMSHADE_FEED_ONLY = '1'
-if ($IdleMs -gt 0) { $env:PRISMSHADE_CYCLE_IDLE_MS = "$IdleMs" }
-else { Remove-Item Env:PRISMSHADE_CYCLE_IDLE_MS -ErrorAction SilentlyContinue }
-$env:PRISMSHADE_CYCLES = "$Cycles"
-if ($RestoreMs -gt 0) { $env:PRISMSHADE_RESTORE_MS = "$RestoreMs" }
-else { Remove-Item Env:PRISMSHADE_RESTORE_MS -ErrorAction SilentlyContinue }
+$env:DAZED_LOAD_PROXY = Join-Path $root 'windows\build-msvc\artifacts\DazedProducer.dll'
+$env:DAZED_FEED_ONLY = '1'
+if ($IdleMs -gt 0) { $env:DAZED_CYCLE_IDLE_MS = "$IdleMs" }
+else { Remove-Item Env:DAZED_CYCLE_IDLE_MS -ErrorAction SilentlyContinue }
+$env:DAZED_CYCLES = "$Cycles"
+if ($RestoreMs -gt 0) { $env:DAZED_RESTORE_MS = "$RestoreMs" }
+else { Remove-Item Env:DAZED_RESTORE_MS -ErrorAction SilentlyContinue }
 
-$hostPath = Join-Path $root 'windows\build-msvc\artifacts\prismshade-injector.exe'
+$hostPath = Join-Path $root 'windows\build-msvc\artifacts\dazed-injector.exe'
 $hostProc = Start-Process -FilePath $hostPath `
    -ArgumentList @('external', "$pidTarget", '0') -RedirectStandardOutput $log `
    -RedirectStandardError "$log.err" -PassThru -WindowStyle Hidden
 Write-Output "host pid=$($hostProc.Id)"
 if ($Rehunt -gt 0) {
-   $injector = Join-Path $root 'windows\build-msvc\artifacts\prismshade-injector.exe'
+   $injector = Join-Path $root 'windows\build-msvc\artifacts\dazed-injector.exe'
    Start-Process -FilePath $injector -ArgumentList @('rehunt', "$pidTarget", "$Rehunt") `
       -RedirectStandardOutput (Join-Path $root 'rehunt.log') `
       -RedirectStandardError (Join-Path $root 'rehunt.err') -NoNewWindow
 }
 
 if ($ArmBreak -gt 0) {
-   $injector = Join-Path $root 'windows\build-msvc\artifacts\prismshade-injector.exe'
+   $injector = Join-Path $root 'windows\build-msvc\artifacts\dazed-injector.exe'
    Start-Process -FilePath $injector -ArgumentList @('arm', "$pidTarget", "$ArmBreak") `
       -RedirectStandardOutput (Join-Path $root 'arm.log') `
       -RedirectStandardError (Join-Path $root 'arm.err') -NoNewWindow
@@ -116,7 +116,7 @@ if ($client.HasExited) {
    } catch { Write-Output ("client_exit=unavailable " + $_.Exception.Message) }
 }
 
-Get-Content (Join-Path $temp "prismshade-producer-$pidTarget.txt") -ErrorAction SilentlyContinue |
+Get-Content (Join-Path $temp "dazed-producer-$pidTarget.txt") -ErrorAction SilentlyContinue |
    Select-Object -Last 25 | ForEach-Object { "TRACE $_" }
 Get-Content $log -ErrorAction SilentlyContinue |
    Where-Object { $_ -match 'EXTERNAL|sequence|proxy|points=' } |

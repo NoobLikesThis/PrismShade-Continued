@@ -3,12 +3,12 @@ import { useState } from "react";
 import previewImg from "../assets/shader-preview.jpg";
 
 // Side-by-side 3D shader showcase: flat vanilla lighting on the left,
-// PrismShade's bloom, water reflections, MXAO and cinematic grade on the right.
+// Dazed's bloom, water reflections, MXAO and cinematic grade on the right.
 export function ShaderShowcase() {
    const [split, setSplit] = useState(48);
 
    return (
-      <figure className="showcase" aria-label="Before and after PrismShade effects">
+      <figure className="showcase" aria-label="Before and after Dazed effects">
          <div className="showcase__frame">
             <div className="showcase__pane showcase__pane--before" style={{ clipPath: `inset(0 ${100 - split}% 0 0)` }}>
                <div className="showcase__scene showcase__scene--flat" aria-hidden="true">
@@ -25,7 +25,7 @@ export function ShaderShowcase() {
             </div>
 
             <span className="showcase__tag showcase__tag--before">Before</span>
-            <span className="showcase__tag showcase__tag--after">PrismShade</span>
+            <span className="showcase__tag showcase__tag--after">Dazed</span>
 
             <div className="showcase__divider" style={{ left: `${split}%` }} aria-hidden="true">
                <span className="showcase__knob" />

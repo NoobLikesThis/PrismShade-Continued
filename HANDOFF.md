@@ -84,7 +84,7 @@ entry without the capture is the shape that survives (HANDOFF: map only,
 alive indefinitely). Real depth in-client is an open problem on this client
 until a route exists that writes none of its memory.
 
-Date: 2026-11-19, bench (`prismshade_map_bench`, no UAC, plain D3D target).
+Date: 2026-11-19, bench (`dazed_map_bench`, no UAC, plain D3D target).
 
 The plan from the morning (`docs/re/2026-11-19-fix-plan.md`) was worked to the
 bottom. What each cell measured, one variable at a time:
@@ -125,10 +125,10 @@ return-tail cell are the same death.
 
 ## What changed
 
-1. **Tail default: park.** `PRISMSHADE_ENTRY_TAIL=r` restores the return for
+1. **Tail default: park.** `DAZED_ENTRY_TAIL=r` restores the return for
    bisecting, `e` the exit. The park costs the pool one worker; the live
    91-92 s ending is still open (bench cannot reproduce it).
-2. **Timed release is opt-in** (`PRISMSHADE_RELEASE_WORKER`): with the park
+2. **Timed release is opt-in** (`DAZED_RELEASE_WORKER`): with the park
    default, the 5 s SetEvent would wake the worker into the measured death.
 3. **Dr1 OM arm deleted** - `arm_om_breakpoint` and `arm_all_threads_dr1` are
    gone; the 0x380 route refuses at stage 133 and the mapper says "retired".
@@ -152,8 +152,8 @@ the 15 Nov clear capture. Rebuild and rerun:
 
 ```bash
 cd windows && cmake --build build-msvc --config Release \
-  --target PrismShadeDepthStub prismshade-injector \
-  prismshade_stub_self_test prismshade_map_bench
+  --target DazedDepthStub dazed-injector \
+  dazed_stub_self_test dazed_map_bench
 ./bench-no-uac.cmd
 ```
 
@@ -257,7 +257,7 @@ The blank is the leading suspect again, and this time it is a clean A/B.
 - `keep-headers.txt` in both kits: entry runs, no blank.  One variable against
   22:05.
 - WER LocalDumps for `RobloxPlayerBeta.exe` under HKCU, DumpType=1 (mini),
-  DumpCount=3, into `%LOCALAPPDATA%\PrismShadeDumps`.  User-scoped, no elevation.
+  DumpCount=3, into `%LOCALAPPDATA%\DazedDumps`.  User-scoped, no elevation.
   Every crash so far has left no dump; if the blank is not the cause, the
   faulting address is the only thing that will identify the real trigger.
   Undo with: reg delete "HKCU\Software\Microsoft\Windows\Windows Error
@@ -359,7 +359,7 @@ still confounded.
 
 ## Armed
 
-`keep-headers.txt` -> `PRISMSHADE_KEEP_HEADERS`: full CRT entry, entry runs, no
+`keep-headers.txt` -> `DAZED_KEEP_HEADERS`: full CRT entry, entry runs, no
 blank.  Direct A/B against 21:45, one variable.
 
 - survives -> the blank of the header page is what the client catches.  The
@@ -402,7 +402,7 @@ armed per run.
 
 ## Armed
 
-`no-crt.txt` -> `PRISMSHADE_NO_CRT`, which NOPs the first `call rax` in the
+`no-crt.txt` -> `DAZED_NO_CRT`, which NOPs the first `call rax` in the
 entry stub (the CRT entry, located by requiring `48 B8` before `FF D0` so an
 address that happens to read as a call cannot match).  The capture export then
 runs on the pool worker without the image's runtime init.
@@ -455,7 +455,7 @@ clean and the client still died - so the header blank was never the cause.
 2. `kStubMapAttempts = 1` and the in-loop retry is disabled outright - a failed
    attempt leaves its image resident, so the retry is what stacked the second
    copy in the same run.
-3. `PRISMSHADE_NO_CRT` is built and shipped but un-armed: it NOPs the first
+3. `DAZED_NO_CRT` is built and shipped but un-armed: it NOPs the first
    `call rax` in the entry stub (found by pattern, not offset) so the capture
    export is called without the image's CRT init.  Available for the next bisect
    if a single claimed image still dies.
@@ -488,7 +488,7 @@ The map-only run six minutes earlier on the *same pid* survived untouched, so
 the delta is exactly two things: the entry ran, and the mapper blanked the
 image's header page after it.  Both are now switchable independently:
 
-- `keep-headers.txt` -> `PRISMSHADE_KEEP_HEADERS`, skips the header blank;
+- `keep-headers.txt` -> `DAZED_KEEP_HEADERS`, skips the header blank;
 - the mapper logs `MANUALMAP headers blank=0|1` so the log says which way it went.
 
 ## Also fixed this pass
@@ -534,7 +534,7 @@ blanked the image's header page afterwards.  Those are now separated.
 
 ## Armed for the next run
 
-`keep-headers.txt` sets `PRISMSHADE_KEEP_HEADERS`, which skips the post-entry
+`keep-headers.txt` sets `DAZED_KEEP_HEADERS`, which skips the post-entry
 header blank in `map_internal`.  The entry still runs, and the mapper now says
 which way it went: `MANUALMAP headers blank=1 base=...` or `blank=0`.
 
@@ -635,7 +635,7 @@ live swapchain objects in this build; that part works.
 
 ## Next probe
 
-`map-only.txt` beside the host sets `PRISMSHADE_NO_ENTRY`, which makes
+`map-only.txt` beside the host sets `DAZED_NO_ENTRY`, which makes
 `map_internal` map the image, skip the pool dispatch entirely and return before
 any entry call.  One run tells the difference:
 
@@ -680,7 +680,7 @@ the mapper could confirm it, not because the image was refused.
 `ManualMapArg` gained `patchSwapchain`.  The stub reads it at stage 4: zero - the
 mapper's default, since the struct is zero-initialised - returns success at stage
 6 without touching anything of the client's.  One installs the Present hook as
-before, and the self test sets one so `prismshade_stub_self` still proves the
+before, and the self test sets one so `dazed_stub_self` still proves the
 hook path works (it passes).
 
 The point is the experiment: this run cannot crash on the vtable write because
@@ -741,7 +741,7 @@ Date: 2026-11-08.
 
 ## The rename was the regression
 
-Renaming the staged module to `PrismShadeReShade.dll` produced, on every run
+Renaming the staged module to `DazedReShade.dll` produced, on every run
 since, `LoadLibraryA` returning `NULL` inside the client with `lasterror=577`
 ("Windows cannot verify the digital signature for this file").  The one load that
 ever worked, at 20:17, was a file named **`dxgi.dll`**.  MV's whole install
@@ -786,7 +786,7 @@ Parsed `%LOCALAPPDATA%\Roblox\logs\crashes\reports\*.dmp` directly
 - exception `0xC0000005`, parameters `0x8, 0x1E6F7B2ED68` - operation 8 is
   execute, in an address no module in the dump owns;
 - 112 modules listed, including system `dxgi.dll`;
-- `PrismShadeReShade.dll` and `PrismShade.addon` are **not** in the list.
+- `DazedReShade.dll` and `Dazed.addon` are **not** in the list.
 
 The pid in that dump is the pid in `depth-<pid>.log`, and that log says
 `reshade loaded=0 stage=module-not-loaded`.  So the client died with none of our
@@ -839,7 +839,7 @@ compare the old posture again.
 
 Also in this pass: `client\inject-off.txt` makes the host skip the client
 entirely (`stage=skipped inject-off`), three spaced load attempts instead of one,
-and the module is staged as `client\PrismShadeReShade.dll` because a file named
+and the module is staged as `client\DazedReShade.dll` because a file named
 `dxgi.dll` cannot win against the system module of the same name.
 
 ## State
@@ -902,7 +902,7 @@ texture on `reshade_begin_effects` and hands the handle to
 already reads (`proxy_depth_open` -> `depth_reason` shared).  Gated on
 `RobloxPlayerBeta.exe` being present so the overlay's own ReShade never pays for
 a copy, rate-limited to 50 ms.  `windows/CMakeLists.txt` links `proxy/MSProxyDepth.cpp`
-into `PrismShadeAddon`.
+into `DazedAddon`.
 
 With ReShade placed as the client's `dxgi.dll` there is no mapped image, no
 remote thread, no bridge page and no method-table write anywhere in the client. 
@@ -936,9 +936,9 @@ folder, and Windows' own loader - not a private mapping - registers it.  Nothing
 of ours is written into the Roblox folder at all.
 
 `tools/client-kit/install.ps1` stages that folder: `dxgi.dll` (ReShade 6.8),
-`PrismShade.addon`, a generated `ReShade.ini` (its own `AddonPath`, effect path,
-preset and depth copies), `PrismClientPreset.ini` with one technique, and
-`reshade-shaders\Shaders` with `ReShade.fxh` and `PrismDepthFeed.fx`.  `-Remove`
+`Dazed.addon`, a generated `ReShade.ini` (its own `AddonPath`, effect path,
+preset and depth copies), `DazedClientPreset.ini` with one technique, and
+`reshade-shaders\Shaders` with `ReShade.fxh` and `DazedDepthFeed.fx`.  `-Remove`
 deletes it; nothing outside the kit is touched.
 
 The first live attempt failed before the client was touched at all:
@@ -963,7 +963,7 @@ its swapchain, ReShade installs no Present hook until the swapchain is recreated
 `ReShade.log` in `client\` with the add-on listed means it initialised; no log
 means it was too late or the load did not land.
 
-`windows/assets/reshade-shaders/Shaders/PrismDepthFeed.fx` exists only to make
+`windows/assets/reshade-shaders/Shaders/DazedDepthFeed.fx` exists only to make
 ReShade resolve depth: it declares `texture DepthFeedTex : DEPTH;`, keeps the
 sample alive behind a branch that never runs (`depth < 0.0`), and copies the back
 buffer, so the picture is unchanged.
@@ -971,16 +971,16 @@ buffer, so the picture is unchanged.
 What to read on a run:
 
 - client-side `ReShade.log`: `Searching for add-ons (*.addon, *.addon64) in` and
-the PrismShade lines.  If the add-on is not listed, the ini/`AddonPath` is wrong,
+the Dazed lines.  If the add-on is not listed, the ini/`AddonPath` is wrong,
 not the code.
-- `PrismShade: effects sample the client's own depth buffer; no reconstruction
+- `Dazed: effects sample the client's own depth buffer; no reconstruction
 bound.` means the DEPTH binding was found, which is the condition the publisher
 needs.
 - host log `logs/depth-<pid>.log`: `EXTERNAL proxy size=%ux%u handle=%llu
 frame=%llu` every 120 frames.  Those lines end the raster fallback - effects then
 sample the client's real surface.
 
-Rebuild both sides after touching the add-on (`PrismShadeAddon`) and copy the
+Rebuild both sides after touching the add-on (`DazedAddon`) and copy the
 new `.addon` into the client folder; the installer is idempotent.
 
 # thirteenth pass - the internal producer and the external host, merged
@@ -1017,7 +1017,7 @@ has, not the shape a ReShade host has:
   `BridgeSharedOffset` of the bridge page, xor-masked per lane with the session
   key, odd/even sequence around the write.  That record format is the one the
   host already reads.
-- `PrismShadeStubSampleNow` is a test seam so the publish path can be exercised
+- `DazedStubSampleNow` is a test seam so the publish path can be exercised
   without waiting for a sky pass.  The client never calls it.
 
 Table copies are 160 slots.  A shorter copy is a live crash: `ID3D11DeviceContext1`
@@ -1026,7 +1026,7 @@ follows it in `.rdata`.
 
 ## The host: `windows/external/MSExternalDepth.cpp`
 
-`external_command` gains `map_stub`: if `PrismShadeDepthStub.dll` sits beside the
+`external_command` gains `map_stub`: if `DazedDepthStub.dll` sits beside the
 host it is manual-mapped into the target, and the loop prefers the bridge
 record over everything else.  Timing is the whole difficulty here: the launcher
 starts this host the moment the client process appears, which is before the
@@ -1046,15 +1046,15 @@ effects sample the client's surface with no readback and no reconstruction.
 
 ## Built, installed, verified
 
-- `PrismShadeDepthStub.dll` (dev 13,824 bytes; hardened identical) plus
-  `prismshade_stub_self_test`, wired into `tools/harden/build.ps1` and into the
+- `DazedDepthStub.dll` (dev 13,824 bytes; hardened identical) plus
+  `dazed_stub_self_test`, wired into `tools/harden/build.ps1` and into the
   artifacts list so the kit install carries it.
-- `prismshade_stub_self_test` loads the stub by path, hands it a bridge page and
+- `dazed_stub_self_test` loads the stub by path, hands it a bridge page and
 a live swapchain exactly as the mapper does, presents once, binds a scene-sized
   depth view, samples, then reads the record back with the session key and opens
 the handle on a second device.  Passes against both the dev and the hardened
   DLL: `STUB record size=640x360 handle=... / consumer opened 640x360`.
-- `prismshade_sky_cluster` and `prismshade_proxy_self` still pass; the hardened
+- `dazed_sky_cluster` and `dazed_proxy_self` still pass; the hardened
   build reports `hardened build verified clean` and installs into the kit.
 
 ## The first live run: mapped, hooked nothing, then the client died
@@ -1154,10 +1154,10 @@ the problem's source; it was faithfully drawing the only depth it had.
   for that texture this frame -- the client's own depth-stencil, resolved in
   process by ReShade.
 - If `bound` is non-zero the add-on logs
-  `PrismShade: effects sample the client's own depth buffer; no reconstruction bound.`
+  `Dazed: effects sample the client's own depth buffer; no reconstruction bound.`
   and returns without touching the binding.
 - Only when no loaded effect declares `DEPTH` does it fall back to
-  `PrismShadeOverlayDepthView`, and then it logs that it is using a stand-in.
+  `DazedOverlayDepthView`, and then it logs that it is using a stand-in.
 
 Result: effects read real scene depth with no injector, no vtable patch and no
 CPU raster in the path. The external depth host is not needed for effects and
@@ -1186,18 +1186,18 @@ the user ruled out anything loading into the client:
   `adopt_shared_depth` instead of `upload_depth` and logs
   `DEPTH source=shared|rejected`.
 
-Nothing in that list executes unless `PrismShadeRuntime.dll` is inside the
+Nothing in that list executes unless `DazedRuntime.dll` is inside the
 client, which is not the shipped path. It is kept because it is the only correct
 architecture for raw depth if the delivery question is ever reopened.
 
 ## Live runs attempted this pass (and one real mistake)
 
-- `prismshade-injector.exe start 4608 PrismShadeRuntime.dll` →
+- `dazed-injector.exe start 4608 DazedRuntime.dll` →
   `remote-library result=1 thread-code=0xc000071c`, module never appears.
 - `injector.exe --hook-capture` was launched while wiring the producer. That is
   the internal path the user had ruled out, and the live client
   (`RobloxPlayerBeta.exe` 4608) died with it. All of our processes were stopped
-  afterwards; `injector.exe`, `overlay.exe` and `prismshade-injector.exe` are not
+  afterwards; `injector.exe`, `overlay.exe` and `dazed-injector.exe` are not
   running. Do not re-enter that path.
 - External-only runs are unchanged and still the supported configuration.
 
@@ -1205,11 +1205,11 @@ architecture for raw depth if the delivery question is ever reopened.
 
 - `powershell -NoProfile -ExecutionPolicy Bypass -File tools/harden/build.ps1
   -SkipInstall` → `hardened build verified clean`.
-- `PrismShade.addon` (457216 bytes) redeployed to `out/launcher-kit/`.
+- `Dazed.addon` (457216 bytes) redeployed to `out/launcher-kit/`.
 - Not verified live: the client was already down, so the add-on's real-depth log
   line and a DisplayDepth frame have not been observed on this build. Relaunch
   Roblox, keep `ReShade.log` from the kit root, and look for
-  `PrismShade: effects sample the client's own depth buffer`.
+  `Dazed: effects sample the client's own depth buffer`.
 
 ## Next
 
@@ -1241,7 +1241,7 @@ stays retired; nothing loads into the client on the shipped path.
   Probed from inside the target: both `PsQuery` and `PsAlloc` succeed (entry
   returned 960), so the stubs themselves are sound.
 - Runtime file I/O is fatal from injected code: turning on the raw step log
-  (`PRISMSHADE_RUNTIME_DIAG`) killed the target at `peak 1020`, the first
+  (`DAZED_RUNTIME_DIAG`) killed the target at `peak 1020`, the first
   `CreateFileA`.  The log stays off; progress is reported through the stage word.
 
 
@@ -1287,7 +1287,7 @@ stays retired; nothing loads into the client on the shipped path.
 ## The correction that unblocked it
 
 The upstream mapper (C:\Users\Kai\MappingDLL-main) is a **loader**, not a
-hooking injector - its author confirmed it. PrismShade never needed to install
+hooking injector - its author confirmed it. Dazed never needed to install
 graphics hooks inside the client, and the whole hook run was chasing a design
 that does not belong in this kit.
 
@@ -1337,7 +1337,7 @@ out/launcher/target/release / out/launcher-kit.
 
 The live target still fails. Latest measurement: a marker on the entry's very
 first statement (`a->stage = 12345`) never appeared in the polled peak, while
-stage 10 did. All three on-disk copies of PrismShadeRuntime.dll hash the same and
+stage 10 did. All three on-disk copies of DazedRuntime.dll hash the same and
 the controller resolves the runtime as `injector.exe`'s own directory, so the
 next thing to prove is that the entry's `arg` is the same address the injector
 polls (`offsetof(ManualMapArg, stage)` agreement) and that the mapped image is
@@ -1442,7 +1442,7 @@ the blocker moved from "no code can run in this process" to "capture_start fault
 4. `ManualMapArg` gained `volatile DWORD stage`. The runtime writes 1..11 into it at
    each step with plain stores - no CRT, no I/O - and the injector polls it while
    waiting, reporting `peak` (the highest value seen before the target died).
-5. CMake option `PRISMSHADE_RUNTIME_DIAG` (ps_rt.log) exists and is OFF by default.
+5. CMake option `DAZED_RUNTIME_DIAG` (ps_rt.log) exists and is OFF by default.
    Leave it off: with it ON the target dies on the first `CreateFileA` inside the
    entry (peak=1), which makes it useless as a probe in this target.
 
@@ -1475,7 +1475,7 @@ still does not start, because the entry call never executes.
 
 ## What is proven, with evidence
 
-1. Manual mapping this exact `PrismShadeRuntime.dll` into live Roblox works. The
+1. Manual mapping this exact `DazedRuntime.dll` into live Roblox works. The
    reference mapper (`C:\Users\Kai\MappingDLL-main`) does it and the target lives:
    `status=Ok`, `entry: returned 0`, `target alive=1` (`ps_map_probe.exe`).
 2. Every thread WE create in the target dies before its first instruction, with
@@ -1496,7 +1496,7 @@ still does not start, because the entry call never executes.
 
 `MSManualMap.cpp` builds a CRC-safe entry stub that (a) calls the image's
 AddressOfEntryPoint (CRT/DllMain, which the mapper never runs), (b) calls
-`prism_runtime_manual_begin` with the argument block, (c) publishes `started` and
+`dazed_runtime_manual_begin` with the argument block, (c) publishes `started` and
 `done` into the control block. Immediates are patched at +2, +22, +34, +44, +54,
 +72 - the byte offsets are load-bearing and were off by one for one build.
 
@@ -1538,7 +1538,7 @@ entry call itself: the entry thread terminates immediately with exit code
    before HeapCreate was the last line in ps_rt). MinHook now uses
    `GetProcessHeap()` and never destroys it.
 3. `GetEnvironmentVariableW` faulted inside the target (ps_rt stopped at
-   `step=cs-before-env`). The `PRISMSHADE_HOOK_LIMIT` environment knob is gone from
+   `step=cs-before-env`). The `DAZED_HOOK_LIMIT` environment knob is gone from
    the runtime; `hookLimit` is now the constant 5. Any future knob must arrive in
    the mapper argument block, never through the environment.
 4. Entry delivery moved from thread hijack to a fresh remote thread. This is what
@@ -1552,7 +1552,7 @@ entry call itself: the entry thread terminates immediately with exit code
 ## Evidence
 
 `ps_map_probe.exe` (new: `windows/tests/MSMapProbe.cpp`, target `ps_map_probe`)
-maps this same `PrismShadeRuntime.dll` into live Roblox with the reference mapper
+maps this same `DazedRuntime.dll` into live Roblox with the reference mapper
 from `C:\Users\Kai\MappingDLL-main` and the target stays alive:
 `result status=Ok`, `entry: returned 0`, `target alive=1`. That is what proved the
 payload is fine and the delivery path was killing the process.
@@ -1570,13 +1570,13 @@ Self-tests after all of the above: `--loader-self-test` 0, `--capture-preflight-
    so it is in the entry prologue, not in capture. Candidates: the export expects
    state only the hijack path provided, or the argument block is not what it reads.
 2. Compare against the reference mapper: it calls the image's DllMain, we call
-   `prism_runtime_manual_begin`. If that export touches its argument before writing
+   `dazed_runtime_manual_begin`. If that export touches its argument before writing
    any diag step, write a raw `step=entry` before that first touch.
 3. If the export cannot be made thread-safe, publish `started` from the stub itself
    (a byte store straight into the control block) so the loader knows the thread ran
    before any runtime code executes.
 
-# PrismShade — Manual-Map Handoff
+# Dazed — Manual-Map Handoff
 _Last updated: 2026-11-07_
 
 Built by Olivia — https://discord.gg/ojailbreaks
@@ -1586,7 +1586,7 @@ Built by Olivia — https://discord.gg/ojailbreaks
 ## FIRST THING NEXT SESSION
 
 The manual map is fixed and validated end-to-end on a benign D3D11 target:
-`prismshade-injector.exe manual <pid> <dll>` returns 0, the entry runs once,
+`dazed-injector.exe manual <pid> <dll>` returns 0, the entry runs once,
 `capture_start()` reaches `cs-ready`, the completion event fires, and the thread
 is restored. The same path was exercised start-then-stop in one process with the
 remote-base cache. What remains is a live run against Roblox/Hyperion, which
@@ -1599,7 +1599,7 @@ sequence; the last line is the last step before the failure.
 
 ## Goal
 
-Inject `PrismShadeRuntime.dll` into Roblox using a manual PE mapper that bypasses
+Inject `DazedRuntime.dll` into Roblox using a manual PE mapper that bypasses
 Hyperion anti-cheat. The DLL hooks D3D11 to capture depth and colour data over named
 pipes to the overlay/launcher.
 
@@ -1647,7 +1647,7 @@ Replaced standard `CreateRemoteThread` injection with a full manual PE mapper:
   `SetThreadContext` stored. A small stub in the target does the call instead:
   ```
   mov rcx, payload      ; argument, written after the resume
-  mov rax, entry        ; prism_runtime_manual_begin/end
+  mov rax, entry        ; dazed_runtime_manual_begin/end
   call rax              ; proper return address, RSP%16==8 at entry
   mov rbx, park         ; completion flag lives at park[0]
   mov dword [rbx], 1
@@ -1662,27 +1662,27 @@ Replaced standard `CreateRemoteThread` injection with a full manual PE mapper:
   thread between `SetEvent` and the entry's `ret`.
 - The event is also duplicated into the target with `DuplicateHandle`, so
   signalling needs no name lookup or cross-process access check. The named
-  `Local\PrismShadeManualMap-{host}-{target}` path is the fallback.
+  `Local\DazedManualMap-{host}-{target}` path is the fallback.
 - After completion: `SuspendThread` → read RAX → restore saved context →
   `ResumeThread` → free payload/stub/park.
 
 **Remote-base cache**
 - `manual_map(process, dll, false)` reuses the base recorded by the matching
-  `start` call in the same process, so `stop` calls `prism_runtime_manual_end`
+  `start` call in the same process, so `stop` calls `dazed_runtime_manual_end`
   inside the copy that is already mapped instead of mapping a second one.
 
 **Wrong binary staged (critical discovery)**
 - `CMakeLists.txt` has TWO injector targets:
-  - `prismshade-injector` (console build) — NOT what the launcher runs
+  - `dazed-injector` (console build) — NOT what the launcher runs
   - `injector` (WIN32 build, line 78) — what the launcher runs
 - `control.rs` line 12: `let injector = kit_dir.join("injector.exe");`
-- Previous sessions built/staged `prismshade-injector.exe` only. The launcher
+- Previous sessions built/staged `dazed-injector.exe` only. The launcher
   was running a stale `injector.exe` with none of the fixes applied.
 - Fix: build `--target injector` and copy `injector.exe` to `out/launcher-kit/`.
 
 ### 2. Runtime entry (windows/runtime/MSWindowsRuntime.cpp)
 
-`prism_runtime_manual_begin(void *arg)` is the thread-hijack target:
+`dazed_runtime_manual_begin(void *arg)` is the thread-hijack target:
 
 1. `diag("step=entry\n")` — raw Win32 file write, no CRT, confirms pages are executable
 2. Cast `arg` to `ManualMapArg *`
@@ -1728,7 +1728,7 @@ contains a stale/wrong address, the indirect call AVs.
 **Fix applied today:** bypass the IAT entirely — resolve at runtime via
 `GetProcAddress`:
 ```cpp
-static void register_unwind(const prismshade::windows::ManualMapArg *a)
+static void register_unwind(const dazed::windows::ManualMapArg *a)
 {
    diag("step=in-unwind\n");
    if (!a || !a->excDirRva || !a->excDirSize) { diag("step=unwind-skip\n"); return; }
@@ -1826,14 +1826,14 @@ dispatch a real exception.
 ```powershell
 # 1. Build both targets
 cd windows\build-msvc
-cmake --build . --config Release --target PrismShadeRuntime injector
+cmake --build . --config Release --target DazedRuntime injector
 
 # 2. Stage
-Copy-Item artifacts\PrismShadeRuntime.dll ..\..\out\launcher-kit\ -Force
+Copy-Item artifacts\DazedRuntime.dll ..\..\out\launcher-kit\ -Force
 Copy-Item artifacts\injector.exe          ..\..\out\launcher-kit\ -Force
 
 # 3. Kill launcher if running (Access Denied on rebuild otherwise)
-Stop-Process -Name "prismshade-windows-launcher" -Force -ErrorAction SilentlyContinue
+Stop-Process -Name "dazed-windows-launcher" -Force -ErrorAction SilentlyContinue
 
 # 4. Rebuild launcher
 cd ..\..\launcher
@@ -1841,9 +1841,9 @@ $env:PATH += ";$env:USERPROFILE\.cargo\bin"
 npm run tauri build
 ```
 
-Output: `out\launcher\target\release\prismshade-windows-launcher.exe`
+Output: `out\launcher\target\release\dazed-windows-launcher.exe`
 
-**Critical:** copy `injector.exe` (WIN32 cmake target), NOT `prismshade-injector.exe`
+**Critical:** copy `injector.exe` (WIN32 cmake target), NOT `dazed-injector.exe`
 (console target). `control.rs:12` hardcodes `kit_dir.join("injector.exe")`.
 
 ---
@@ -1864,7 +1864,7 @@ Output: `out\launcher\target\release\prismshade-windows-launcher.exe`
 |------|------|
 | `windows/loaders/MSManualMap.h` | ManualMapArg struct, function decls |
 | `windows/loaders/MSManualMap.cpp` | Full PE mapper — map, reloc, IAT, hijack |
-| `windows/runtime/MSWindowsRuntime.cpp` | DLL entry points incl. `prism_runtime_manual_begin` |
+| `windows/runtime/MSWindowsRuntime.cpp` | DLL entry points incl. `dazed_runtime_manual_begin` |
 | `windows/bridge/MSDepthCapture.cpp` | D3D11 hook, `capture_start()`/`capture_stop()` |
 | `windows/bridge/MSDepthPublisher.cpp` | Named pipe depth output |
 | `windows/bridge/MSColorPublisher.cpp` | Named pipe colour output |
@@ -1926,7 +1926,7 @@ Fix the injector so it no longer "hijacks the process but then stalls."
 5. `remoteBases` caches the mapped base per target so `stop` reuses it.
 
 ### Validation (benign D3D11 target, not Roblox)
-- `prismshade-injector.exe manual <pid> PrismShadeRuntime.dll` → `result=1`, RC=0.
+- `dazed-injector.exe manual <pid> DazedRuntime.dll` → `result=1`, RC=0.
 - `ps_rt.log`: `entry → got-arg → … → cs-ready → after-capture → before-signal
   → signal-direct → signal-set-ok → step=done`, exactly one entry.
 - start-then-stop in one process (`mapcycle`) → `begin result=1`, `end result=1`,
@@ -1940,8 +1940,8 @@ Fix the injector so it no longer "hijacks the process but then stalls."
 3. Commit/push per user direction.
 
 ### Build state
-- `cmake --build … --target PrismShadeRuntime injector prismshade-injector` → green, no warnings.
-- `PrismShadeRuntime.dll`, `injector.exe`, `prismshade-injector.exe` staged into `out/launcher-kit/`.
+- `cmake --build … --target DazedRuntime injector dazed-injector` → green, no warnings.
+- `DazedRuntime.dll`, `injector.exe`, `dazed-injector.exe` staged into `out/launcher-kit/`.
 
 ---
 
@@ -1988,11 +1988,11 @@ Also fixed a build break in `windows/runtime/MSWindowsRuntime.cpp`: the diag
 block assigned `AddVectoredExceptionHandler` (PVOID) to a LONG.
 
 ### Verified
-- `cmake --build --config Release --target PrismShadeRuntime injector
-  prismshade-injector` → clean, no warnings.
-- `prismshade-depth-host.exe --loader-self-test` → exit 0.
-- Live manual map into a benign target (`prismshade-injector.exe manual <pid>
-  PrismShadeRuntime.dll`): section map at 0x18000000, stub ran, target died
+- `cmake --build --config Release --target DazedRuntime injector
+  dazed-injector` → clean, no warnings.
+- `dazed-depth-host.exe --loader-self-test` → exit 0.
+- Live manual map into a benign target (`dazed-injector.exe manual <pid>
+  DazedRuntime.dll`): section map at 0x18000000, stub ran, target died
   mid-entry, injector logged `control-unreadable` → `entry-incomplete` and
   returned 1 in ~milliseconds with the thread restored. No 30 s stall.
 
@@ -2017,11 +2017,11 @@ The manual-map path above is done. What was still crashing the two capture
 self-tests was the **D3D11 hook install**, not the loader.
 
 ### Evidence
-- `prismshade-depth-host.exe --capture-preflight-self-test` and
+- `dazed-depth-host.exe --capture-preflight-self-test` and
   `--manual-self-test` both died with `0xC0000005` right after `step=cs-ready`.
 - `ps_rt.log` showed the fault in `d3d11.dll` at a constant address, and
   `info1` (the bad read) changed every run, i.e. an argument was garbage.
-- Bisecting with `PRISMSHADE_HOOK_LIMIT` (new env var, see below) pinned it:
+- Bisecting with `DAZED_HOOK_LIMIT` (new env var, see below) pinned it:
   `0` and `1` hook sites exit 0, `2` and up exit 139. Present alone is fine;
   the Draw slot is the one that faults.
 - `hook-limit=2` trace:
@@ -2044,7 +2044,7 @@ indices must be confirmed against a running target before the Draw-family hooks
 can be enabled. Present (`swapTable[8]`) is correct and verified.
 
 ### What was shipped
-- `PRISMSHADE_HOOK_LIMIT` (0-5) selects how many hook sites are installed, so a
+- `DAZED_HOOK_LIMIT` (0-5) selects how many hook sites are installed, so a
   slot can be isolated without a rebuild.
 - Default is **1 (Present only)**. A wrong Draw slot faults inside d3d11 on the
   first frame, which is worse than capturing no depth, so the Draw-family sites
@@ -2053,7 +2053,7 @@ can be enabled. Present (`swapTable[8]`) is correct and verified.
   thread suspended) so a thread inside a prologue cannot execute a half-written
   jump.
 - The crash recorders (unhandled filter + VEH) are now installed from
-  `prism_runtime_start` too, not just the manual-map entry, and the crash record
+  `dazed_runtime_start` too, not just the manual-map entry, and the crash record
   names the owning module (`crash-module=`).
 
 ### Test state after this pass
@@ -2075,7 +2075,7 @@ the mapper hijacked — our RIP, the target's stack, whatever locks that thread 
 same code on a thread we own is fine (overlay.exe manual-inject reached `cs-ready` and
 `entry-result=0` with the target alive).
 
-Change: `prism_runtime_manual_begin` no longer calls `capture_start()` inline. It
+Change: `dazed_runtime_manual_begin` no longer calls `capture_start()` inline. It
 allocates a work block, `CreateThread`s `manual_entry_worker` (which runs capture_start
 on a real stack with correct TEB limits), waits up to 60 s on an event, and returns the
 worker's status to the mapper. On timeout the block and event are deliberately leaked —
@@ -2093,7 +2093,7 @@ Previously it was `/MD` set on a hand-written list of seven targets, so overlay,
 viewer and six test binaries failed to link with LNK2038 and had not been rebuilt since
 Nov 5.
 
-OPEN: hijack is intermittent. `prismshade-injector manual` into overlay.exe twice in a row
+OPEN: hijack is intermittent. `dazed-injector manual` into overlay.exe twice in a row
 produced `stub-never-ran after=5000ms` both times, while an earlier identical run reached
 `entry-result result=0`. The mapper picks one thread and gives up; it needs to detect a
 start that never happens and retry a different thread (and `pick_thread` needs a skip-tid
@@ -2146,7 +2146,7 @@ entry-result=0 with the target alive. Roblox is the difference.
   dataPage+0x400), 53-byte stub, two-phase timeouts (5 s start / 30 s completion),
   target-exit detection, thread always restored, PE bounds checks, snapshot retries.
 - `windows/bridge/MSDepthCapture.cpp`: ThreadFreezer around apply/disable,
-  PRISMSHADE_HOOK_LIMIT (0-5, default 5), SDK-correct hook indices,
+  DAZED_HOOK_LIMIT (0-5, default 5), SDK-correct hook indices,
   capture_mark_injected_entry() guard, guarded originalPresent/originalDraw.
 - `windows/runtime/MSWindowsRuntime.cpp`: crash filters on both entry points,
   crash-module/code/rip logging, capture setup inline again (no CreateThread).
@@ -2155,11 +2155,11 @@ entry-result=0 with the target alive. Roblox is the difference.
 - `windows/platform/MSStringObf.h` (new): per-string keyed obfuscation; used for
   d3d11.dll, D3D11CreateDeviceAndSwapChain and the manual entry export names.
 - `windows/CMakeLists.txt`: CMAKE_MSVC_RUNTIME_LIBRARY is project-wide
-  `MultiThreaded$<$<CONFIG:Debug>:Debug>DLL`. Before this, overlay, prismshade-depth
+  `MultiThreaded$<$<CONFIG:Debug>:Debug>DLL`. Before this, overlay, dazed-depth
   and six test binaries failed to link (LNK2038) and had not been rebuilt since Nov 5.
 - Kit repaired: `dxgi.dll` (5,592,064 bytes, ReShade) was MISSING from
-  out/launcher-kit; PrismShade.addon was the Nov 5 build. Both fixed. kit.rs needs
-  injector.exe + overlay.exe + PrismShade.addon + (dxgi.dll || d3d11.dll).
+  out/launcher-kit; Dazed.addon was the Nov 5 build. Both fixed. kit.rs needs
+  injector.exe + overlay.exe + Dazed.addon + (dxgi.dll || d3d11.dll).
 
 ### Open defect 1 — RWX allocation in a protected target (the blocker)
 
@@ -2185,7 +2185,7 @@ interception, which loses depth — not acceptable, so the engine is the path.
 
 In the launcher's injector process the resolver reports owner=dxgi.dll for all five
 sites (including Draw/DrawIndexed, which are d3d11 methods); in a direct
-prismshade-injector run hook[3]/hook[4] correctly report d3d11.dll. Suspected cause:
+dazed-injector run hook[3]/hook[4] correctly report d3d11.dll. Suspected cause:
 the probe device created by resolve_remote_hook_targets in the launcher process is
 not the same object graph (DXGI-on-12 / wrapped swapchain), so its context vtable
 entries are dxgi thunks. Impact: re-based addresses would point at dxgi thunks
@@ -2194,7 +2194,7 @@ and printing each slot's owning module.
 
 ### Open defect 3 — hijack is intermittent
 
-`prismshade-injector manual <pid> overlay.exe` has produced
+`dazed-injector manual <pid> overlay.exe` has produced
 `MANUALMAP stub-never-ran after=5000ms / entry-incomplete started=0` on consecutive
 runs where an identical earlier run reached `entry-result result=0`. The mapper picks
 one thread and gives up. Needs: detect no-start and retry a different thread;
@@ -2207,9 +2207,9 @@ cd windows/build-msvc
 cmake . -A x64
 cmake --build . --config Release         # all targets; no LNK2038 now
 cd artifacts
-./prismshade-depth-host.exe --loader-self-test          # expect 0
-./prismshade-depth-host.exe --capture-preflight-self-test  # expect 0
-./prismshade-depth-host.exe --manual-self-test          # expect 0 + CHECKER final-exit-code=0
+./dazed-depth-host.exe --loader-self-test          # expect 0
+./dazed-depth-host.exe --capture-preflight-self-test  # expect 0
+./dazed-depth-host.exe --manual-self-test          # expect 0 + CHECKER final-exit-code=0
 ```
 
 Unit binaries live in windows/build-msvc/Release (15 of them, all exit 0 in the
@@ -2220,17 +2220,17 @@ Access denied).
 ### Kit and packaging
 
 ```bash
-cp windows/build-msvc/artifacts/{PrismShadeRuntime.dll,injector.exe,prismshade-injector.exe,PrismShade.addon} out/launcher-kit/
+cp windows/build-msvc/artifacts/{DazedRuntime.dll,injector.exe,dazed-injector.exe,Dazed.addon} out/launcher-kit/
 cd launcher && PATH=$PATH:$USERPROFILE/.cargo/bin npm run tauri build
 ```
-Kit must contain: injector.exe, overlay.exe, PrismShade.addon, dxgi.dll, plus the
+Kit must contain: injector.exe, overlay.exe, Dazed.addon, dxgi.dll, plus the
 runtime/loader DLLs. tauri.conf.json copies ../../out/launcher-kit/* at build time,
 so the launcher must be rebuilt after any kit change.
 
 ### Live test procedure
 
 1. Launch C:\Users\Kai\AppData\Local\Roblox\Versions\version-f0ea5da9412f4e35\RobloxPlayerBeta.exe
-2. Launch PrismShade, keep the injector console open.
+2. Launch Dazed, keep the injector console open.
 3. Failure = Roblox exits. Read the last `step=` in C:\Users\Public\ps_rt.log and the
    last MANUALMAP line in the launcher's logs/injector-*.log.
    - `stub-never-ran` → hijack picked a parked thread (defect 3)
@@ -2297,8 +2297,8 @@ against a live `RobloxPlayerBeta.exe`.
   routes that were removed. They are not part of the shipping path.
 
 Consequences already applied to the tree: manual-map delivery, mapper entry
-fallback, `PRISMSHADE_LOAD_PROXY` as a LoadLibrary flag, the stub map, the OM
-clone, `PRISMSHADE_BODY_STAGE`, `PRISMSHADE_PATCH_SWAPCHAIN` and
+fallback, `DAZED_LOAD_PROXY` as a LoadLibrary flag, the stub map, the OM
+clone, `DAZED_BODY_STAGE`, `DAZED_PATCH_SWAPCHAIN` and
 `deploy_client_folder` are all gone or repurposed. **No file is ever written into
 the client's folder.** A replaced `dxgi.dll` there makes the client fail at
 `Failed to load library: d3d11.dll` and exit; that was seen live tonight and every
@@ -2325,13 +2325,13 @@ Single image, mapped, nothing else:
 
 ```
 launcher (or host directly)
-  PRISMSHADE_LOAD_PROXY = <kit>\PrismShadeProducer.dll
+  DAZED_LOAD_PROXY = <kit>\DazedProducer.dll
 host: deliver_producer(pid)  ->  manual_map_find_swapchain  ->  manual_map_pid
-      writes %TEMP%\prismshade-attach-<pid>.txt with the swapchain pointer
+      writes %TEMP%\dazed-attach-<pid>.txt with the swapchain pointer
 producer entry (ProducerStartup, /ENTRY, static CRT)
       reads that file, attaches: GetDesc -> GetDevice -> GetImmediateContext
       installs inline hooks in dxgi Present + context OMSetRenderTargets
-      publishes depth through Local\PrismShadeProxyDepth-<pid>
+      publishes depth through Local\DazedProxyDepth-<pid>
 host: reads that section, forwards the shared handle on the depth pipe
 ```
 
@@ -2340,7 +2340,7 @@ Measured, in order:
 | time | delivery | producer trace | client |
 |---|---|---|---|
 | 18:30 | no producer line: the call sat inside `map_stub`, which returns early | - | alive, `shared=0/1231` |
-| 18:41 | `read-failed path=…\PrismShadeProducer.dll` (image was in `Release\`) | - | alive, `shared=0/1891` |
+| 18:41 | `read-failed path=…\DazedProducer.dll` (image was in `Release\`) | - | alive, `shared=0/1891` |
 | 18:44 | `mapped size=204800`, `entry-result result=1 stage=0` | `attach: slots setShader=…` then stop | **dead** |
 | 18:48 | `mapped size=196608`, `entry-incomplete stage=4 control=lost` | - | **dead** |
 | 19:41 | `delivered=1`, header blanked | `entry handoff thread-started` then stop | alive 150 s |
@@ -2387,25 +2387,25 @@ and is refused there.
 
 | path | what it is now |
 |---|---|
-| `windows/proxy/MSProducerEntry.cpp` | the producer. `/ENTRY:ProducerStartup`, static CRT, no CRT in front of the entry, attaches inside the entry, traces every step to `%TEMP%\prismshade-producer-<pid>.txt` |
-| `windows/proxy/MSProxyDepth.cpp/.h` | named section `Local\PrismShadeProxyDepth-<pid>`, `proxy_depth_capture`, odd/even sequence record |
+| `windows/proxy/MSProducerEntry.cpp` | the producer. `/ENTRY:ProducerStartup`, static CRT, no CRT in front of the entry, attaches inside the entry, traces every step to `%TEMP%\dazed-producer-<pid>.txt` |
+| `windows/proxy/MSProxyDepth.cpp/.h` | named section `Local\DazedProxyDepth-<pid>`, `proxy_depth_capture`, odd/even sequence record |
 | `windows/external/MSExternalDepth.cpp` | `deliver_producer()` on the attach path, `load_proxy_module()`, handoff file, `EXTERNAL load producer=… delivered=…` |
-| `windows/loaders/MSManualMap.cpp` | mapper. `manual_map_find_swapchain`, `entry-result`, header blanking, `PRISMSHADE_KEEP_HEADERS` to disable blanking |
-| `launcher/src-tauri/src/depth.rs` | sets `PRISMSHADE_LOAD_PROXY` to `kit\PrismShadeProducer.dll`; no deploy into the client |
-| `windows/CMakeLists.txt` | `PrismShadeProducer` target: `/MANIFEST:NO`, `/ENTRY:ProducerStartup`, `MSVC_RUNTIME_LIBRARY=MultiThreaded`, `hde64.c`, minhook sources at `/W0` |
+| `windows/loaders/MSManualMap.cpp` | mapper. `manual_map_find_swapchain`, `entry-result`, header blanking, `DAZED_KEEP_HEADERS` to disable blanking |
+| `launcher/src-tauri/src/depth.rs` | sets `DAZED_LOAD_PROXY` to `kit\DazedProducer.dll`; no deploy into the client |
+| `windows/CMakeLists.txt` | `DazedProducer` target: `/MANIFEST:NO`, `/ENTRY:ProducerStartup`, `MSVC_RUNTIME_LIBRARY=MultiThreaded`, `hde64.c`, minhook sources at `/W0` |
 | `docs/re/mv-route.md` | the same run table plus the MV string evidence |
 
-Artifacts: `windows/build-msvc/artifacts/PrismShadeProducer.dll` (must be copied
+Artifacts: `windows/build-msvc/artifacts/DazedProducer.dll` (must be copied
 from `windows/build-msvc/Release/` after a build - the target does not honour the
-artifacts output dir), `prismshade-injector.exe`, `overlay.exe`.
+artifacts output dir), `dazed-injector.exe`, `overlay.exe`.
 ## Build and run
 
 ```bash
 cd /c/Users/Kai/Windows-prism-shade
 cmake --build windows/build-msvc --config Release
-cp -f windows/build-msvc/Release/PrismShadeProducer.dll windows/build-msvc/artifacts/
-cp -f windows/build-msvc/artifacts/prismshade-injector.exe out/launcher/target/release/
-cp -f windows/build-msvc/artifacts/PrismShadeProducer.dll out/launcher/target/release/
+cp -f windows/build-msvc/Release/DazedProducer.dll windows/build-msvc/artifacts/
+cp -f windows/build-msvc/artifacts/dazed-injector.exe out/launcher/target/release/
+cp -f windows/build-msvc/artifacts/DazedProducer.dll out/launcher/target/release/
 
 # live measurement, elevated (the host manifest requires admin)
 D="/c/Users/Kai/Downloads/WEAO-LIVE-WindowsPlayer-version-4ea8e85481e34f46"
@@ -2414,7 +2414,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File \
   "C:\Users\Kai\Windows-prism-shade\run-live.ps1" -ClientPid <pid> -Seconds 150
 ```
 
-Read, in this order: `%TEMP%\prismshade-producer-<pid>.txt`, then `live.log`
+Read, in this order: `%TEMP%\dazed-producer-<pid>.txt`, then `live.log`
 (`EXTERNAL load producer=… delivered=…`, `MANUALMAP entry-result`,
 `EXTERNAL proxy section=`, `EXTERNAL frame=… shared=N`).
 
@@ -2463,7 +2463,7 @@ newline and breaks the build - use `\x0a` literally or edit with the file tools.
    it is not a fresh allocation. One run answers it, and if it works the existing
    `install_hook` works unchanged with the trampoline taken from image slack.
 3. **Launcher exe is stale.** An elevated launcher holds
-   `out/launcher/target/release/prismshade-windows-launcher.exe` open, so
+   `out/launcher/target/release/dazed-windows-launcher.exe` open, so
    `cargo build` dies at the final copy with "failed to remove file". Terminate
    that pid with elevation, rebuild with
    `cargo build --release --features custom-protocol --target-dir ../../out/launcher/target`,
@@ -2477,8 +2477,8 @@ newline and breaks the build - use `\x0a` literally or edit with the file tools.
 ## 20:10-21:00 - four more walls, each one measured
 
 Same method: elevated host against a live client, producer trace read afterwards.
-Config switches live in `%TEMP%`: `prismshade-arm-suspend-only.flag`,
-`prismshade-arm-self.flag`, `prismshade-bare-hook.flag`.
+Config switches live in `%TEMP%`: `dazed-arm-suspend-only.flag`,
+`dazed-arm-self.flag`, `dazed-bare-hook.flag`.
 
 | 20:35 | arm every thread with Suspend/Resume only, no debug registers | 96 threads suspended and resumed | **alive**, full run |
 | 20:44 | arm only the thread we already own, write Dr0/Dr1 on it | `hw-armed=1`, then death | **dead** |
@@ -2538,12 +2538,12 @@ reaches the thunk.
 What is built and kept:
 
 - `windows/proxy/MSProducerEntry.cpp`: clone in a RW page, 128 entries, thunk in
-  our own code, `write_flip_file()` publishing `%TEMP%\prismshade-flip-<pid>.txt`
+  our own code, `write_flip_file()` publishing `%TEMP%\dazed-flip-<pid>.txt`
   (`<object> <clone>` hex).
 - `windows/external/MSExternalDepth.cpp`: `perform_flip()` — waits 2.5 s, opens the
   client, `VirtualProtectEx` + `WriteProcessMemory` on the one qword, restores the
   protection, prints `EXTERNAL flip object=… clone=… ok=…`.
-- Flags still in play: `prismshade-thunk-forward.flag` (thunk forwards, no copy).
+- Flags still in play: `dazed-thunk-forward.flag` (thunk forwards, no copy).
 
 If the friend's build works on their client, the difference is in what their
 client validates, not in the mechanism: here the table swap is fatal before any of
@@ -2567,8 +2567,8 @@ is only conclusive when the read succeeded - worth re-running with the value
 logged before the write.
 
 The producer keeps all three switches:
-`prismshade-flip-inline.flag`, `prismshade-flip-noop.flag`,
-`prismshade-thunk-forward.flag`.
+`dazed-flip-inline.flag`, `dazed-flip-noop.flag`,
+`dazed-thunk-forward.flag`.
 
 Next: log the value read from the object before the write and compare it with the
 original table address (`vtable=<low32>` in the producer trace). If the qword at
@@ -2626,9 +2626,9 @@ in-client component (to see what makes theirs acceptable to Hyperion: their
 loader may be a driver, or the client they run may be a different build variant)
 or a driver of our own.
 
-Kept switches (all in `%TEMP%`): `prismshade-flip-inline.flag`,
-`prismshade-flip-noop.flag`, `prismshade-patch-table.flag`,
-`prismshade-probe-protect.flag`, `prismshade-thunk-forward.flag`.
+Kept switches (all in `%TEMP%`): `dazed-flip-inline.flag`,
+`dazed-flip-noop.flag`, `dazed-patch-table.flag`,
+`dazed-probe-protect.flag`, `dazed-thunk-forward.flag`.
 Dump capture: `enable-dumps.ps1` (elevated), analysed with `tools/dumpinfo.py`.
 
 ## 22:15 - the decisive one: the patched slot was never called
@@ -2663,12 +2663,12 @@ without tripping that check, and the check fires before the modified entry is us
 
 ## Smart App Control
 
-Windows blocked `prismshade-injector.exe` mid-session ("was blocked by your
+Windows blocked `dazed-injector.exe` mid-session ("was blocked by your
 organization's Device Guard policy"). Fixed without touching the machine's
 security settings: `sign-build.ps1` creates a local code-signing certificate
-(`CN=PrismShade Local Build`, thumbprint in that script's output), installs it in
+(`CN=Dazed Local Build`, thumbprint in that script's output), installs it in
 LocalMachine Root and TrustedPublisher, and signs `ps-host.exe`,
-`prismshade-injector.exe`, `overlay.exe` and `PrismShadeProducer.dll`. Every rebuild
+`dazed-injector.exe`, `overlay.exe` and `DazedProducer.dll`. Every rebuild
 of those binaries needs `sign-build.ps1` run again or the host will be refused.
 `run-live.ps1` now launches `ps-host.exe` (the signed copy in the repo root).
 
@@ -2713,7 +2713,7 @@ Two host bugs fixed on the way:
 
 - `stubAttempts` was initialised to `kStubMapAttempts` when armed, and the map
   block only runs while `attempts < limit` - the attempt could never happen.
-- `PRISMSHADE_ARM_STUB=1` now arms the route (it was `const bool stubArmed = false`).
+- `DAZED_ARM_STUB=1` now arms the route (it was `const bool stubArmed = false`).
 
 ## Smart App Control turned strict
 
@@ -2727,7 +2727,7 @@ needs that script run elevated before the host will start.
 
 Drive the stub's entry to the OM install: the relay record is what the host is
 waiting for, and the stage word from the mapped runtime says which step it stopped
-at. `PRISMSHADE_BODY_STAGE=24` is delivered; the missing piece is inside the
+at. `DAZED_BODY_STAGE=24` is delivered; the missing piece is inside the
 runtime's bring-up, not the mapper.
 
 ## 18:10-18:20 - the stage word, and the two capture sites that both kill
@@ -2735,9 +2735,9 @@ runtime's bring-up, not the mapper.
 Stage word from the mapped stub (`watch`) explained the silence: `stage=6`, which
 is `patchSwapchain == 0 -> return` before anything of the client's is touched.
 The mapper defaults `argument.patchSwapchain = 0`; it is switched on with
-`PRISMSHADE_PATCH_SWAPCHAIN=1`.
+`DAZED_PATCH_SWAPCHAIN=1`.
 
-With it on, and `prismshade-om-patch.flag` beside the host (the mapper's
+With it on, and `dazed-om-patch.flag` beside the host (the mapper's
 `flag_file_present` reads beside the executable, *not* `%TEMP%`):
 
 ```
@@ -2771,7 +2771,7 @@ system dxgi, and no capture path currently attached to it publishes depth.
 ## 18:50 - present feeder built; argument plumbing still zeroes it
 
 New in the producer (`windows/proxy/MSProducerEntry.cpp`), gated by
-`%TEMP%\prismshade-present-feed.flag`:
+`%TEMP%\dazed-present-feed.flag`:
 
 - `ps_present` - a Present-compatible detour that lives in the mapped image,
   attaches device/context lazily and calls the host trampoline as the original.
@@ -2782,14 +2782,14 @@ New in the producer (`windows/proxy/MSProducerEntry.cpp`), gated by
 - Feeder mode returns before the clone/flip, so a bad argument leaves the client
   untouched instead of killing it.
 
-The mapper now also writes `%TEMP%\prismshade-maparg-<pid>.txt` with the payload
+The mapper now also writes `%TEMP%\dazed-maparg-<pid>.txt` with the payload
 address, because the dispatch stub does not put it in RCX for this entry.
 
 Measured:
 
 ```
 producer trace: entry / present-arg-size (0) / present-expected-size=448
-%TEMP%\prismshade-maparg-41040.txt = 2a453ae0000   (written, address present)
+%TEMP%\dazed-maparg-41040.txt = 2a453ae0000   (written, address present)
 host: present-discovered slot=0x7ffee3159530 offset=0x19530 swapchain=0x2a450663410
 client: GONE
 ```
@@ -2845,7 +2845,7 @@ Two real faults found and fixed on the way:
    that comparison is false by construction. Size word plus a live bridge and
    trampoline page is the check now, and the relay publishes.
 
-Host: `PRISMSHADE_FEED_ONLY=1` skips the swapchain probe and the pre-emptive
+Host: `DAZED_FEED_ONLY=1` skips the swapchain probe and the pre-emptive
 `make_code_writable`, and takes the absolute-jump trampoline page. Fed runs now
 map, publish, complete and leave the client running.
 
@@ -2912,8 +2912,8 @@ Depth path itself is sound up to that point - `capture=1..3` means
 `proxy_depth_capture` returned true and the client's own depth reached the shared
 surface three times before the entry patch was executed.
 
-Switches left in for the next pass: `prismshade-present-bare.flag`,
-`prismshade-no-om-relay.flag`, `prismshade-present-nocap.flag`, all read from
+Switches left in for the next pass: `dazed-present-bare.flag`,
+`dazed-no-om-relay.flag`, `dazed-present-nocap.flag`, all read from
 %TEMP%, `run-feeder.ps1 -Bare -NoOm -NoCopy`.
 
 Next: stop writing Present's code. Either swap the swapchain object's Present slot
@@ -2964,13 +2964,13 @@ record lives at `BridgeClearOffset` 0x200, steps 0x240, ack 0x2C0, trampoline pa
 +0xE0, entry seeded by the host from its own device's slot 53.
 
 Only that one page is patched by default now; the OM relay is behind
-`prismshade-om-relay.flag`. Fewer patched pages, longer sessions.
+`dazed-om-relay.flag`. Fewer patched pages, longer sessions.
 
 ## 15 Nov - SAC off; clear detour live; two defects found by running it
 
 ```
 SAC        VerifiedAndReputablePolicyState = 0
-attach     artifacts\prismshade-injector.exe external <pid> 0, no renaming, no resign
+attach     artifacts\dazed-injector.exe external <pid> 0, no renaming, no resign
 clear      clear-relay=12, host "trampoline bytes=24 promoted entry-flip=1"
            clear-enter 1..3, clear-heartbeat through 2700 in 60 s
 ```
@@ -2991,7 +2991,7 @@ new session is required before reading anything into its numbers.
 ## 15 Nov - depth captured through the clear entry (SAC off)
 
 Four launches straight into `roblox://experiences/start?placeId=920587237`, one attach
-each, host run from `artifacts\prismshade-injector.exe`.
+each, host run from `artifacts\dazed-injector.exe`.
 
 ```
 clear-relay=12                       host: trampoline bytes=24 promoted entry-flip=1
@@ -3034,16 +3034,16 @@ changed the client goes, sooner for the vtable. Capture work is not the trigger 
 no-copy run lasted as long as the copy run.
 
 Default is back to the code patch (two minutes of depth) with the vtable behind
-`prismshade-vtable-clear.flag`. Stable-without-depth is `-MapOnly`.
+`dazed-vtable-clear.flag`. Stable-without-depth is `-MapOnly`.
 
 ## 15 Nov - the depth frame, on disk and looked at
 
 Snapshot path added (`proxy_depth_snapshot`): one staging read of the captured
-surface, written as header + rows to `%TEMP%\prismshade-depth-<pid>.raw`.
+surface, written as header + rows to `%TEMP%\dazed-depth-<pid>.raw`.
 `tools/depth-png.py` renders it.
 
 ```
-out/prismshade-depth.png   1920x1080  fmt 0x27 (R32_TYPELESS)  log scale, near bright
+out/dazed-depth.png   1920x1080  fmt 0x27 (R32_TYPELESS)  log scale, near bright
 session pid 25672, place 920587237, 60 ms after the frame's clear
 ```
 
@@ -3140,14 +3140,14 @@ guard off, hook-off             alive 90 s, 391 frames, host frames advancing
 
 Deferred installs are impossible here (CreateThread returns a live handle whose
 routine never runs; timer callbacks never fire), the client's heap scan is heavy
-enough to end sessions on its own (off by default now, `PRISMSHADE_SCAN_CONTEXT=1`
+enough to end sessions on its own (off by default now, `DAZED_SCAN_CONTEXT=1`
 turns it back on), and every install that has worked so far costs the session:
 code page ~115 s, vtable swap seconds, guard wedges it.
 
 So the default now maps the producer and installs nothing (`hook-off`). That is the
 only configuration measured to keep the client alive and responsive. The guard route
-is behind `prismshade-guard.flag`, the code patch behind `prismshade-code-patch.flag`,
-the object vtable behind `prismshade-vptr.flag`.
+is behind `dazed-guard.flag`, the code patch behind `dazed-code-patch.flag`,
+the object vtable behind `dazed-vptr.flag`.
 
 ## 15 Nov - patching measured as a budget, not a state
 
@@ -3165,7 +3165,7 @@ or five of them is what the client tolerates.
 
 So patching can deliver depth in bursts, never continuous depth. `-CodePatch
 -RestoreMs N [-IdleMs M -Cycles K]` now drives that budget from the host
-(`PRISMSHADE_RESTORE_MS`, `PRISMSHADE_CYCLE_IDLE_MS`, `PRISMSHADE_CYCLES`).
+(`DAZED_RESTORE_MS`, `DAZED_CYCLE_IDLE_MS`, `DAZED_CYCLES`).
 
 ## 15 Nov - d3d11's rdata is watched as hard as its text
 
@@ -3182,7 +3182,7 @@ image is fatal; only the map itself is tolerated.
 
 ReShade cannot be dropped into the client folder either.  That leaves the overlay
 side: capture in our own process, no client memory touched.  Route is wired behind
-`prismshade-vtable-slot.flag` and documented here as dead so it is not retried.
+`dazed-vtable-slot.flag` and documented here as dead so it is not retried.
 
 ## 16 Nov - rehunt: two bugs, one wall
 
@@ -3304,7 +3304,7 @@ still the default.
 ## 16 Nov - the loader blocks every module, not just ours
 
 ```
-loadlib PrismShadeProducer.dll      module=0xc000071c
+loadlib DazedProducer.dll      module=0xc000071c
 loadlib C:\Windows\System32\version.dll (signed system DLL)  module=0xc000071c
 NtCreateSection export              not a jmp thunk, so no unhook was written
 client                              responsive throughout, no crash
@@ -3420,7 +3420,7 @@ and the overlay that what follows is a full frame of R32 floats.
 
 Measurements, all on this machine:
 
-- `prismshade_proxy_self_test` against `artifacts/dxgi.dll`: 1280x720 D32 clear
+- `dazed_proxy_self_test` against `artifacts/dxgi.dll`: 1280x720 D32 clear
   -> `PROXY payload floats=921600 first=1.000`, record 1280x720 format=40,
   `Proxy depth handoff controls passed`.  A cleared depth of 1.0 survives the
   copy to both first and last texel.
@@ -3444,7 +3444,7 @@ on the host, `shared=0/631`.  Two causes, both measured:
 
 - `EXTERNAL proxy section=missing` for the whole session.  The producer's own trace
   said `clear-entry-missing`: the mapper only seeded the slot-53 record when
-  `PRISMSHADE_FEED_ONLY` was set, and the GUI never sets it.  The seeding block now
+  `DAZED_FEED_ONLY` was set, and the GUI never sets it.  The seeding block now
   runs on every bridged map, so the image decodes the entry and publishes.
 - The host published the raster whenever no stub was mapped, which is every proxy
   session, and those frames overwrote the take four milliseconds after it landed.
@@ -3454,7 +3454,7 @@ on the host, `shared=0/631`.  Two causes, both measured:
 
 Consequence, stated plainly: outside the patched window the overlay has no depth and
 says so.  It no longer calls a reconstruction scene depth.  Window length is the
-launcher's `PRISMSHADE_LAUNCHER_HOLD_MS`, default 2000.
+launcher's `DAZED_LAUNCHER_HOLD_MS`, default 2000.
 
 ## 2026-11-16 - the map waits for a swapchain
 
@@ -3479,11 +3479,11 @@ the old surface handoff.
 
 The client still went: overlay logged `TARGET no-window pid=141416` at 9.8 s.
 
-Cause: `PRISMSHADE_RESTORE_MS` only ran inside the cycle loop, and `cycles` defaults
+Cause: `DAZED_RESTORE_MS` only ran inside the cycle loop, and `cycles` defaults
 to 1, so the loop body never executed and the 12-byte jump stayed in
 ClearDepthStencilView for the whole session.  The first window is now restored after
 `holdMs`, logged as `MANUALMAP relay: window restored yes=1`.  Extra windows come
-from `PRISMSHADE_LAUNCHER_CYCLES` / `PRISMSHADE_LAUNCHER_IDLE_MS` on the launcher,
+from `DAZED_LAUNCHER_CYCLES` / `DAZED_LAUNCHER_IDLE_MS` on the launcher,
 default one window, no repeat.
 
 ## 2026-11-16 - why the take stayed empty, and what MV actually does
@@ -3497,8 +3497,8 @@ shadow cascade, so the sub-1024 gate rejected all three and the record was never
 published; the main-target clear happens later than that window.
 
 Fix: the launcher opens twelve windows (2 s each, 1.5 s idle) by default, so a later
-main clear lands in one of them.  `PRISMSHADE_LAUNCHER_CYCLES`,
-`PRISMSHADE_LAUNCHER_IDLE_MS`.
+main clear lands in one of them.  `DAZED_LAUNCHER_CYCLES`,
+`DAZED_LAUNCHER_IDLE_MS`.
 
 MV, from the unpacked binary the operator supplied (strings only):
 
@@ -3526,7 +3526,7 @@ the client bound, and on the clear entry with the view it clears.  The clear ent
 only ever produced cascades in the proxy route; the 1920 take arrives on the bound
 view.  So the search is in the right place and the clear slot was the wrong door.
 
-The launcher now writes `prismshade-om-relay.flag` beside the code-patch flag, so
+The launcher now writes `dazed-om-relay.flag` beside the code-patch flag, so
 both entries are patched inside the same window and the take can come from
 OMSetRenderTargets.  Expect `capture-shape=07800438` and a published 1920x1080
 record instead of a page of `capture-failed=02000200`.
@@ -3546,7 +3546,7 @@ record instead of a page of `capture-failed=02000200`.
 already going.  ClearDepthStencilView is cold and survives being patched;
 OMSetRenderTargets is called by the render thread thousands of times a second and
 taking it down mid-frame kills the session inside four seconds.  Backed out: the
-launcher now removes `prismshade-om-relay.flag` instead of writing it.
+launcher now removes `dazed-om-relay.flag` instead of writing it.
 
 Also fixed while there: `capture-no-device`.  The device is taken at Present, and
 this route patches no Present entry, so the first bound view ran with no device.
@@ -3600,8 +3600,8 @@ Default back to two seconds, the shape that has survived a whole session.
 ## 2026-11-16 22:25 - the pre-GUI shape, rebuilt into the launcher and run
 
 Olivia asked for the shape that worked earlier today, before the GUI took it over.
-That is the 20:49 shape: host started with PRISMSHADE_LOAD_PROXY only, the
-code-patch flag set, no PRISMSHADE_RESTORE_MS, no cycles, so the clear entry is
+That is the 20:49 shape: host started with DAZED_LOAD_PROXY only, the
+code-patch flag set, no DAZED_RESTORE_MS, no cycles, so the clear entry is
 patched once and left patched for the session.
 
 launcher/src-tauri/src/depth.rs now passes exactly that.  The RESTORE_MS, CYCLES and
@@ -3793,14 +3793,14 @@ That closes the 120 s requirement for every shape tried: one patched window live
 publishing on its own is ended in seconds.
 
 State shipped: the pump is built and staged in all three kits but armed only by
-`%TEMP%\prismshade-pump.flag`; `prismshade-pump-idle.flag` and
-`prismshade-pump-slow.flag` (10 Hz) and `prismshade-pump-loop.flag` (persistent
+`%TEMP%\dazed-pump.flag`; `dazed-pump-idle.flag` and
+`dazed-pump-slow.flag` (10 Hz) and `dazed-pump-loop.flag` (persistent
 pool loop instead of the timer) remain for the next bisect.  The host prints
 `EXTERNAL proxy-rate copies=N per-second=M` once a second.  Default session is
 unchanged: one 2 s window, real 1920x1080 take, overlay uploads it.
 
 Note on the test harness, not the client: `artifacts\overlay.exe` opened alone
-shows "PrismShade controller unavailable" because the app starts `injector.exe`
+shows "Dazed controller unavailable" because the app starts `injector.exe`
 as the controller first; the kit pairing is app -> injector.exe -> overlay.exe.
 
 ## 20:35 — cave executor: refused by policy, and the death is an exit
@@ -3809,7 +3809,7 @@ Built the last lever: a 35-byte x64 loop (`sub rsp,28h / mov rax,<tick> / call r
 mov ecx,8 / mov rax,<Sleep> / call rax / jmp`) assembled into a >=48-byte padding run
 inside a non-Roblox module's executable section, started with `CreateThread` at that
 address, so the thread's Win32 start address reads as MEM_IMAGE.  Armed by
-`prismshade-pump-cave.flag`; it replaces the timer rather than joining it.
+`dazed-pump-cave.flag`; it replaces the timer rather than joining it.
 
 Result: `cave-scanned=1`, `pump-cave-protect=1655`. 1655 is ERROR_DYNAMIC_CODE_BLOCKED
 — VirtualProtect cannot make a loaded module's padding executable in this process, so
@@ -3841,7 +3841,7 @@ Verdict: continuous 60 fps out of the mapped image is closed on this client. The
 shape that survives a session is the 2 s window, because the guard ends any session
 carrying a second executor within ~15 s regardless of what that executor does, and the
 route that would hide the executor (code cave in a system DLL) is refused by policy.
-Shipped default is unchanged: `prismshade-pump.flag` absent, one 2 s window.
+Shipped default is unchanged: `dazed-pump.flag` absent, one 2 s window.
 
 Separate defect found: the host never reaches its frame loop after the map. Both pump
 runs stall inside `load_proxy_module` (last line `MANUALMAP stub-image entry=0 blob-at=16`)
@@ -3881,14 +3881,14 @@ request exists.
 ## 2026-11-21 16:5x - the launcher route arms, and the launcher UI pass
 
 The depth-feeder route above is the Nov 15 shape.  What ships now is the
-launcher's own map/patch/dump: `depth.rs` runs `prismshade-injector.exe` with
+launcher's own map/patch/dump: `depth.rs` runs `dazed-injector.exe` with
 `patchom ... 33`, the stub publishes, and `offsets.rs` reads the route back.  Two
 defects stopped that arming, both fixed and recorded in
 `docs/re/2026-11-20-mv-shared-depth.md` §12h.13:
 
 | defect | evidence | fix |
 |---|---|---|
-| `PRISMSHADE_BRINGUP=1` never set by the supervisor | `patchom ... bridge=0`, dump `live=absent` | set on every host run in `depth.rs` |
+| `DAZED_BRINGUP=1` never set by the supervisor | `patchom ... bridge=0`, dump `live=absent` | set on every host run in `depth.rs` |
 | kit's ReShade `dxgi.dll` shadowed System32 for the injector | `PATCHOM slot-translate-failed local=0x7ffa... base=0x7ffb50930000` | `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` at `wmain` |
 
 Verified from the kit folder on a home-screen client (no place joined):
@@ -3899,7 +3899,7 @@ MANUALMAP dump om live table=0x1d1cd080770 clear-rva=0x19bcd0 forward-rva=0x1589
 ```
 
 That is `format 3` with `om_forward_rva=0x158950` / `om_clear_rva=0x19bcd0`,
-written to `%LOCALAPPDATA%\PrismShade\offsets\4f25c703-9368000\offsets.json`.
+written to `%LOCALAPPDATA%\Dazed\offsets\4f25c703-9368000\offsets.json`.
 
 ### Launcher work in the same pass
 

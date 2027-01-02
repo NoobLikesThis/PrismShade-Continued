@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 // The host binary and the stub image it maps.  Both live in the kit folder.
-const HOST: &str = "prismshade-injector.exe";
+const HOST: &str = "dazed-injector.exe";
 const STUB: &str = "graphics_cache.dll";
 // The image the stub is disguised as while it is mapped: a system DLL every
 // client already loads, so the mapping is unremarkable in the module list.
@@ -65,7 +65,7 @@ fn choose_disguise(system_dir: &Path) -> PathBuf {
 // skipped the map for a live client, the stub was never loaded, and the patch
 // reported `bridge=0` with nothing to publish to.
 pub(crate) fn bridge_is_live(pid: u32) -> bool {
-   let path = std::env::temp_dir().join(format!("prismshade-bridge-{pid}.txt"));
+   let path = std::env::temp_dir().join(format!("dazed-bridge-{pid}.txt"));
    let Ok(modified) = std::fs::metadata(&path).and_then(|meta| meta.modified()) else {
       return false;
    };
@@ -139,7 +139,7 @@ pub fn start(kit_dir: PathBuf) {
       return;
    }
    let spawned = std::thread::Builder::new()
-      .name("prismshade-depth".into())
+      .name("dazed-depth".into())
       .spawn(move || supervise(&kit_dir));
    if spawned.is_err() {
       SUPERVISOR.store(false, Ordering::SeqCst);
@@ -244,10 +244,10 @@ fn next_retry_delay(current: Duration, same_client: bool) -> Duration {
 fn fallback_logs() -> Option<PathBuf> {
    std::env::var_os("LOCALAPPDATA")
       .filter(|base| !base.is_empty())
-      .map(|base| PathBuf::from(base).join("PrismShade").join("Logs"))
+      .map(|base| PathBuf::from(base).join("Dazed").join("Logs"))
       .or_else(|| {
          let temp = std::env::temp_dir();
-         (!temp.as_os_str().is_empty()).then(|| temp.join("PrismShade").join("Logs"))
+         (!temp.as_os_str().is_empty()).then(|| temp.join("Dazed").join("Logs"))
       })
 }
 
@@ -427,14 +427,14 @@ fn run_host(
       // The mapper only commits the bridge page and starts the stub's own entry
       // when this is set; without it patchom reports bridge=0 and the client has
       // nowhere to publish the route the dump reads.
-      .env("PRISMSHADE_BRINGUP", "1")
+      .env("DAZED_BRINGUP", "1")
       .args(arguments)
       .stdin(Stdio::null());
    // The loader delivers the measured-camera offsets from the cache only when
    // the cache matches the running build; without the env var it falls back to
    // the stub's baked constants, which go stale after a Roblox update.
    if let Some(entry) = offsets {
-      command.env("PRISMSHADE_OFFSETS", entry.join("offsets.json"));
+      command.env("DAZED_OFFSETS", entry.join("offsets.json"));
    }
    crate::control::hide_console(&mut command);
    let redirected = |log: Option<&std::fs::File>| {
@@ -685,7 +685,7 @@ mod tests {
 
    #[test]
    fn the_disguise_uses_the_system_directory_and_falls_back_to_dxgi() {
-      let folder = std::env::temp_dir().join(format!("prismshade-disguise-test-{}", std::process::id()));
+      let folder = std::env::temp_dir().join(format!("dazed-disguise-test-{}", std::process::id()));
       let _ = std::fs::remove_dir_all(&folder);
       std::fs::create_dir_all(&folder).unwrap();
       // Nothing present: keep the measured name and let the host report the miss.
@@ -699,11 +699,11 @@ mod tests {
 
    #[test]
    fn active_kit_dir_updates_dynamically() {
-      let fallback = PathBuf::from("C:\\prismshade-fallback-kit");
-      let updated = PathBuf::from("C:\\prismshade-updated-kit");
+      let fallback = PathBuf::from("C:\\dazed-fallback-kit");
+      let updated = PathBuf::from("C:\\dazed-updated-kit");
       set_active_kit_dir(updated.clone());
       assert_eq!(active_kit_dir(&fallback), updated);
-      let switched = PathBuf::from("C:\\prismshade-switched-kit");
+      let switched = PathBuf::from("C:\\dazed-switched-kit");
       set_active_kit_dir(switched.clone());
       assert_eq!(active_kit_dir(&fallback), switched);
    }

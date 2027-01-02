@@ -15,7 +15,7 @@ export interface Hero {
    text: string;
    action: Action;
    canStop: boolean;
-   // 0 to 1: how bright and fast the prism in the hero runs.
+   // 0 to 1: how bright and fast the dazed in the hero runs.
    energy: number;
    // True while the launcher is waiting on Roblox or the overlay itself.
    pending?: boolean;
@@ -68,7 +68,7 @@ function resolve(kit: KitStatus, session: SessionStatus, autoBoot: boolean, offs
             tone: "idle",
             kicker: "Setup needed",
             title: "Let’s finish setting up.",
-            text: "Choose the folder you extracted the PrismShade kit into.",
+            text: "Choose the folder you extracted the Dazed kit into.",
             action: { kind: "chooseKit", label: "Choose kit folder" },
             canStop: false,
             energy: 0.18,
@@ -98,7 +98,7 @@ function resolve(kit: KitStatus, session: SessionStatus, autoBoot: boolean, offs
             tone: "warn",
             kicker: "Engine missing",
             title: "The engine is missing.",
-            text: "The PrismShade engine is not beside the overlay. Re-extract the whole kit into one folder.",
+            text: "The Dazed engine is not beside the overlay. Re-extract the whole kit into one folder.",
             action: { kind: "chooseKit", label: "Choose kit folder" },
             canStop: false,
             energy: 0.24,
@@ -131,9 +131,9 @@ function resolve(kit: KitStatus, session: SessionStatus, autoBoot: boolean, offs
             kicker: "Ready to start",
             title: "Ready when you are.",
             text: autoBoot
-               ? "Start PrismShade. It boots Roblox through your bootstrapper, then follows it in."
-               : "Start PrismShade, then open Roblox. The overlay follows the Roblox window.",
-            action: { kind: "start", label: "Start PrismShade" },
+               ? "Start Dazed. It boots Roblox through your bootstrapper, then follows it in."
+               : "Start Dazed, then open Roblox. The overlay follows the Roblox window.",
+            action: { kind: "start", label: "Start Dazed" },
             canStop: false,
             energy: 0.32,
          },
@@ -148,7 +148,7 @@ function resolve(kit: KitStatus, session: SessionStatus, autoBoot: boolean, offs
                tone: "bad",
                kicker: "Something failed",
                title: "Let’s get you connected.",
-               text: reading.message ?? "PrismShade could not connect. Diagnostics has the details.",
+               text: reading.message ?? "Dazed could not connect. Diagnostics has the details.",
                action: { kind: "none", label: "Failed" },
                canStop: true,
                energy: 0.12,
@@ -161,7 +161,7 @@ function resolve(kit: KitStatus, session: SessionStatus, autoBoot: boolean, offs
                tone: "busy",
                kicker: "Opening the overlay",
                title: "Opening the overlay…",
-               text: "PrismShade is connecting to Roblox and bringing up the shader overlay. This takes a moment.",
+               text: "Dazed is connecting to Roblox and bringing up the shader overlay. This takes a moment.",
                action: { kind: "openOverlay", label: "Opening overlay…" },
                canStop: true,
                energy: 0.7,
@@ -175,7 +175,7 @@ function resolve(kit: KitStatus, session: SessionStatus, autoBoot: boolean, offs
                tone: "live",
                kicker: "Roblox is ready",
                title: "You’re all set.",
-               text: "PrismShade is attached and rendering. Press Home in Roblox to choose effects and adjust your look.",
+               text: "Dazed is attached and rendering. Press Home in Roblox to choose effects and adjust your look.",
                action: { kind: "none", label: "Rendering" },
                canStop: true,
                energy: 1,
@@ -203,7 +203,7 @@ function resolve(kit: KitStatus, session: SessionStatus, autoBoot: boolean, offs
             hero: {
                tone: "busy",
                kicker: "Stopping",
-               title: "Stopping PrismShade…",
+               title: "Stopping Dazed…",
                text: "Closing the overlay and controller.",
                action: { kind: "none", label: "Stopping" },
                canStop: false,
@@ -232,7 +232,7 @@ function resolve(kit: KitStatus, session: SessionStatus, autoBoot: boolean, offs
                tone: "busy",
                kicker: "Waiting for Roblox",
                title: "We’ll take it from here.",
-               text: "PrismShade is running. Open Roblox and enter a 3D scene.",
+               text: "Dazed is running. Open Roblox and enter a 3D scene.",
                action: { kind: "none", label: "Waiting for Roblox" },
                canStop: true,
                energy: 0.38,
@@ -254,9 +254,9 @@ export function hubChip(kit: KitStatus, session: SessionStatus, offsetsOutdated 
 
 const ADDON_TEXT: Record<KitStatus["addon"], string> = {
    unknown: "Not checked yet - the overlay hasn't run this session yet.",
-   loaded: "Loaded by the PrismShade engine. The menu is active.",
+   loaded: "Loaded by the Dazed engine. The menu is active.",
    limitedBuild: "The menu is the limited build. Re-extract the full kit.",
-   notLoaded: "The engine has not confirmed that the PrismShade menu initialized. Check Diagnostics for the overlay error; a missing add-on entry alone does not identify the cause.",
+   notLoaded: "The engine has not confirmed that the Dazed menu initialized. Check Diagnostics for the overlay error; a missing add-on entry alone does not identify the cause.",
 };
 
 // The checklist shown in Diagnostics, each line with what to do when it is not done.
@@ -266,7 +266,7 @@ export function stepsFor(kit: KitStatus, roblox: RobloxStatus | null, session: S
 
    steps.push({
       id: "kit",
-      title: "PrismShade kit",
+      title: "Dazed kit",
       detail: ready
          ? `${kit.dir}${kit.nvidia ? " (NVIDIA kit)" : ""}`
          : kit.dir === null
@@ -278,7 +278,7 @@ export function stepsFor(kit: KitStatus, roblox: RobloxStatus | null, session: S
 
    steps.push({
       id: "engine",
-      title: "PrismShade engine",
+      title: "Dazed engine",
       detail: kit.engine
          ? "Bundled with this kit."
          : "The engine is missing from the kit folder. Re-extract the whole zip into one folder.",
@@ -291,8 +291,8 @@ export function stepsFor(kit: KitStatus, roblox: RobloxStatus | null, session: S
 
    steps.push({
       id: "addon",
-      title: "PrismShade menu",
-      detail: kit.addonFile ? ADDON_TEXT[kit.addon] : "PrismShade.addon is not in the kit folder.",
+      title: "Dazed menu",
+      detail: kit.addonFile ? ADDON_TEXT[kit.addon] : "Dazed.addon is not in the kit folder.",
       state: addonState,
       action: null,
    });
@@ -316,13 +316,13 @@ export function stepsFor(kit: KitStatus, roblox: RobloxStatus | null, session: S
 
    steps.push({
       id: "session",
-      title: "PrismShade session",
+      title: "Dazed session",
       detail: offsetsOutdated
          ? "Offsets are out of date. Update them before starting a session."
          : running.injector
            ? running.overlay
-              ? "PrismShade is connected to the game."
-              : "PrismShade is waiting for the game, then opens the overlay automatically."
+              ? "Dazed is connected to the game."
+              : "Dazed is waiting for the game, then opens the overlay automatically."
            : "Not started.",
       state: offsetsOutdated ? "warn" : running.injector ? "ok" : "wait",
       action: null,

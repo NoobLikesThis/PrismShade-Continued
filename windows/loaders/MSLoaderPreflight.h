@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <cwctype>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 inline constexpr std::uint16_t MachineUnknown = 0;
 inline constexpr std::uint16_t MachineAmd64 = 0x8664;

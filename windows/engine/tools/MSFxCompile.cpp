@@ -1,4 +1,4 @@
-// prismfx-compile: compiles a PrismShade FX file the way the Direct3D 11 engine
+// dazedfx-compile: compiles a Dazed FX file the way the Direct3D 11 engine
 // will, then reports what the effect declares. It exists so the compiler can
 // be exercised without a game, a device or the overlay.
 
@@ -15,7 +15,7 @@ namespace {
 
 void print_usage() {
    std::puts(
-      "usage: prismfx-compile <effect.fx> [options]\n"
+      "usage: dazedfx-compile <effect.fx> [options]\n"
       "  --width <n>        BUFFER_WIDTH handed to the effect (default 1920)\n"
       "  --height <n>       BUFFER_HEIGHT handed to the effect (default 1080)\n"
       "  --include <dir>    include directory (repeatable)\n"

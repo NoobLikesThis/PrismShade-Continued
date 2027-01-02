@@ -23,7 +23,7 @@
 #include <exception>
 #include <atomic>
 
-using namespace prismshade::windows;
+using namespace dazed::windows;
 
 static Handle stopped;
 static Handle finished;
@@ -42,7 +42,7 @@ static bool hookCapture = false;
 // Every adopted client joins this job.  The job is created with
 // KILL_ON_JOB_CLOSE, so the moment this controller process ends - Quit, the
 // console closing, a crash, a taskkill - Windows closes the handle and the
-// client goes with it.  Closing PrismShade used to leave an untethered client
+// client goes with it.  Closing Dazed used to leave an untethered client
 // running with a flipped context table and no owner.
 
 // Whether ending a session ends the game with it. Read from the environment the
@@ -50,7 +50,7 @@ static bool hookCapture = false;
 static bool close_with_app()
 {
    wchar_t flag[8]{};
-   return GetEnvironmentVariableW(MS_WSTR(0x0201, L"PRISMSHADE_CLOSE_ROBLOX"), flag, 8) > 0 && flag[0] == L'1';
+   return GetEnvironmentVariableW(MS_WSTR(0x0201, L"DAZED_CLOSE_ROBLOX"), flag, 8) > 0 && flag[0] == L'1';
 }
 
 static NOTIFYICONDATAW tray{};
@@ -63,9 +63,9 @@ static bool startup(bool enable)
    if (opened != ERROR_SUCCESS) { std::fprintf(stderr, "ERROR startup registry open status=%ld\n", opened); return false; }
    const std::wstring command = L"\"" + (directory / L"injector.exe").wstring() + L"\" --watch";
    if (enable && command.size() > 260) { std::fputs("ERROR startup command exceeds the 260-character limit\n", stderr); RegCloseKey(key); return false; }
-   const LSTATUS result = enable ? RegSetValueExW(key, L"PrismShadeWindows", 0, REG_SZ,
+   const LSTATUS result = enable ? RegSetValueExW(key, L"DazedWindows", 0, REG_SZ,
       reinterpret_cast<const BYTE *>(command.c_str()), static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)))
-      : RegDeleteValueW(key, L"PrismShadeWindows");
+      : RegDeleteValueW(key, L"DazedWindows");
    RegCloseKey(key);
    const bool success = result == ERROR_SUCCESS || (!enable && result == ERROR_FILE_NOT_FOUND);
    if (!success) std::fprintf(stderr, "ERROR startup registry write/delete status=%ld\n", result);
@@ -137,7 +137,7 @@ static void mirror_tree(const std::filesystem::path &from, const std::filesystem
 
 static void defaults()
 {
-   const auto preset = directory / L"PrismShadePreset.ini";
+   const auto preset = directory / L"DazedPreset.ini";
    if (!std::filesystem::exists(preset)) {
       FILE *file = open_file(preset.c_str(), L"w");
       if (file) {
@@ -149,15 +149,15 @@ static void defaults()
    wchar_t profile[32768]{};
    std::wstring userEffects;
    if (GetEnvironmentVariableW(L"LOCALAPPDATA", profile, 32768) > 0) {
-      userEffects = std::wstring(profile) + L"\\PrismShade\\user-effects";
+      userEffects = std::wstring(profile) + L"\\Dazed\\user-effects";
       std::error_code created;
       std::filesystem::create_directories(userEffects, created);
    }
 
-   const auto config = directory / L"PrismShadeEngine.ini";
+   const auto config = directory / L"DazedEngine.ini";
    const std::string userEffectsUtf8 = std::filesystem::path(userEffects).u8string();
 
-   // PrismShadeEngine.ini ships with the kit and names only the kit's own library. It was only
+   // DazedEngine.ini ships with the kit and names only the kit's own library. It was only
    // written when missing, so the user's folder never reached the search path and
    // the engine kept reading whichever kit it found - an older version's, in the report.
    // The line is checked and rewritten on every session instead.
@@ -175,14 +175,14 @@ static void defaults()
    // One path, the kit's own. The engine treats the whole value as a single glob,
    // so the person's folder cannot be a second entry. It is mirrored into the kit
    // under the one glob instead.
-   const std::string wanted = MS_STR(0x020f, ".\\prismshade-shaders\\Shaders\\**");
+   const std::string wanted = MS_STR(0x020f, ".\\dazed-shaders\\Shaders\\**");
 
    if (!userEffects.empty()) {
       const std::filesystem::path person(userEffects);
-      const auto shaders = directory / L"prismshade-shaders" / L"Shaders";
+      const auto shaders = directory / L"dazed-shaders" / L"Shaders";
 
       mirror_tree(person / L"Shaders", shaders / L"User");
-      mirror_tree(person / L"Textures", directory / L"prismshade-shaders" / L"Textures" / L"User");
+      mirror_tree(person / L"Textures", directory / L"dazed-shaders" / L"Textures" / L"User");
 
       // An import drops the .fx straight into the folder, not into Shaders. Those live
       // beside the mirrored tree, in Imported, so pruning one never touches the other.
@@ -219,7 +219,7 @@ static void defaults()
 
    const std::string key = MS_STR(0x0203, "EffectSearchPaths=");
    const std::string textureKey = MS_STR(0x0212, "TextureSearchPaths=");
-   const std::string wantedTextures = MS_STR(0x0213, ".\\prismshade-shaders\\Textures\\**");
+   const std::string wantedTextures = MS_STR(0x0213, ".\\dazed-shaders\\Textures\\**");
    const auto currentValue = [&](const std::string &name) -> std::string {
       const std::size_t at = text.find(name);
       if (at == std::string::npos) return {};
@@ -240,9 +240,9 @@ static void defaults()
       // with %s in it cannot be protected.
       std::fputs(MS_STR(0x0210, "[GENERAL]\nEffectSearchPaths="), file);
       std::fputs(wanted.c_str(), file);
-      std::fputs(MS_STR(0x0211, "\nTextureSearchPaths=.\\prismshade-shaders\\Textures\\**\n"
+      std::fputs(MS_STR(0x0211, "\nTextureSearchPaths=.\\dazed-shaders\\Textures\\**\n"
                                "SkipLoadingDisabledEffects=1\n"
-                               "PresetPath=.\\PrismShadePreset.ini\n\n[INPUT]\nKeyOverlay=36,0,0,0\n"), file);
+                               "PresetPath=.\\DazedPreset.ini\n\n[INPUT]\nKeyOverlay=36,0,0,0\n"), file);
       std::fclose(file);
       return;
    }
@@ -287,7 +287,7 @@ static void notice(const wchar_t *message)
    NOTIFYICONDATAW notification = tray;
    notification.uFlags = NIF_INFO;
    notification.dwInfoFlags = NIIF_INFO;
-   wcsncpy_s(notification.szInfoTitle, L"PrismShade", _TRUNCATE);
+   wcsncpy_s(notification.szInfoTitle, L"Dazed", _TRUNCATE);
    wcsncpy_s(notification.szInfo, message, _TRUNCATE);
    Shell_NotifyIconW(NIM_MODIFY, &notification);
 }
@@ -297,7 +297,7 @@ static bool run_entry(DWORD pid, std::uint64_t creation, bool start, DWORD *resu
    std::wstring executable = (directory / L"injector.exe").wstring();
    std::wstring action = start ? L"start" : L"stop";
    std::wstring number = std::to_wstring(pid);
-   std::wstring runtime = (directory / L"PrismShadeRuntime.dll").wstring();
+   std::wstring runtime = (directory / L"DazedRuntime.dll").wstring();
    wchar_t *arguments[] = {executable.data(), action.data(), number.data(), runtime.data()};
    const int result = runtime_command(4, arguments, creation);
    if (resultCode) *resultCode = static_cast<DWORD>(result);
@@ -309,7 +309,7 @@ static bool run_manual_entry(DWORD pid, std::uint64_t creation, bool start, DWOR
    std::printf("STATUS Manual-map %s target=%lu creation=%llu\n",
       start ? "start" : "stop", pid,
       static_cast<unsigned long long>(creation));
-   const std::filesystem::path runtime = directory / L"PrismShadeRuntime.dll";
+   const std::filesystem::path runtime = directory / L"DazedRuntime.dll";
    // manual_map_pid opens through NtOpenProcess with a minimal access mask and
    // closes the handle inside the call; the caller never holds a writable
    // handle to the target.
@@ -418,7 +418,7 @@ static bool identify(Session &session, DWORD pid)
    if (!GetProcessTimes(session.target.get(), &created, &exited, &kernel, &user)) { session.failure = GetLastError(); return false; }
    std::memcpy(&session.creation, &created, sizeof(session.creation));
    // The client is never adopted into a kill-on-close job: the game is the user's,
-   // and closing PrismShade must leave it running.  Stop is still the way to end
+   // and closing Dazed must leave it running.  Stop is still the way to end
    // a session, and it asks the client to close rather than killing it.
    return true;
 }
@@ -428,7 +428,7 @@ static bool prepare(Session &session)
    session.attempted = true;
    std::printf("STATUS Preparing capture target=%lu creation=%llu\n", session.pid,
       static_cast<unsigned long long>(session.creation));
-   const std::wstring reservation = L"Local\\PrismShadeTarget-" + std::to_wstring(session.pid)
+   const std::wstring reservation = L"Local\\DazedTarget-" + std::to_wstring(session.pid)
       + L"-" + std::to_wstring(session.creation);
    session.reservation.reset(CreateMutexW(nullptr, FALSE, reservation.c_str()));
    const DWORD reservationError = GetLastError();
@@ -467,7 +467,7 @@ static bool prepare_window_capture(Session &session)
    session.attempted = true;
    std::printf("STATUS Preparing window capture target=%lu creation=%llu\n", session.pid,
       static_cast<unsigned long long>(session.creation));
-   const std::wstring reservation = L"Local\\PrismShadeTarget-" + std::to_wstring(session.pid)
+   const std::wstring reservation = L"Local\\DazedTarget-" + std::to_wstring(session.pid)
       + L"-" + std::to_wstring(session.creation);
    session.reservation.reset(CreateMutexW(nullptr, FALSE, reservation.c_str()));
    const DWORD reservationError = GetLastError();
@@ -489,10 +489,10 @@ static void apply_session_settings(const std::filesystem::path &folder)
    if (_wfopen_s(&file, (folder / MS_WSTR(0x0205, L"Session.ini")).c_str(), L"rb") != 0 || !file) {
       // No file: a session started outside the window. Clear anything inherited so a
       // previous session's numbers cannot leak into this one.
-      SetEnvironmentVariableW(MS_WSTR(0x020c, L"PRISMSHADE_OUTPUT"), nullptr);
-      SetEnvironmentVariableW(MS_WSTR(0x020d, L"PRISMSHADE_FRAMEGEN"), nullptr);
-      SetEnvironmentVariableW(L"PRISMSHADE_FRAMEGEN_MODE", nullptr);
-      SetEnvironmentVariableW(MS_WSTR(0x020e, L"PRISMSHADE_RECORD_FPS"), nullptr);
+      SetEnvironmentVariableW(MS_WSTR(0x020c, L"DAZED_OUTPUT"), nullptr);
+      SetEnvironmentVariableW(MS_WSTR(0x020d, L"DAZED_FRAMEGEN"), nullptr);
+      SetEnvironmentVariableW(L"DAZED_FRAMEGEN_MODE", nullptr);
+      SetEnvironmentVariableW(MS_WSTR(0x020e, L"DAZED_RECORD_FPS"), nullptr);
       return;
    }
 
@@ -523,13 +523,13 @@ static void apply_session_settings(const std::filesystem::path &folder)
       SetEnvironmentVariableW(name, wide.c_str());
    };
 
-   apply(MS_WSTR(0x0206, L"PRISMSHADE_OUTPUT"), value(MS_STR(0x0207, "outputHeight")), false);
-   apply(MS_WSTR(0x0208, L"PRISMSHADE_FRAMEGEN"), value(MS_STR(0x0209, "frameGeneration")), true);
-   apply(L"PRISMSHADE_FRAMEGEN_MODE", value("frameGenerationMode"), true);
-   apply(MS_WSTR(0x020a, L"PRISMSHADE_RECORD_FPS"), value(MS_STR(0x020b, "captureFps")), false);
+   apply(MS_WSTR(0x0206, L"DAZED_OUTPUT"), value(MS_STR(0x0207, "outputHeight")), false);
+   apply(MS_WSTR(0x0208, L"DAZED_FRAMEGEN"), value(MS_STR(0x0209, "frameGeneration")), true);
+   apply(L"DAZED_FRAMEGEN_MODE", value("frameGenerationMode"), true);
+   apply(MS_WSTR(0x020a, L"DAZED_RECORD_FPS"), value(MS_STR(0x020b, "captureFps")), false);
 }
 
-// One job per adopted session. Whether closing PrismShade closes the game with
+// One job per adopted session. Whether closing Dazed closes the game with
 // it is the launcher's choice, passed in the environment; the default leaves the
 // game running. The renderer joins the same job so it cannot outlive the
 // controller, including one the controller starts automatically.
@@ -818,7 +818,7 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
    ControlStage selection = ControlStage::Waiting;
    // Created before the first client is adopted, and never closed on purpose:
    // its closure is the signal that takes the client down with this process.
-   // No kill-on-exit job: closing PrismShade leaves the client running.
+   // No kill-on-exit job: closing Dazed leaves the client running.
    const bool windowCapture = fixture == 0 && !hookCapture;
    std::puts(observeOnly ? "MODE Observation only: no runtime loading, capture or overlay. Login startup is unchanged."
       : windowCapture ? "MODE injection, depth and colour"
@@ -903,7 +903,7 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
                static_cast<unsigned long long>(session.creation), observeOnly ? "observe" : windowCapture ? "window-capture" : "capture");
             found = sessions.emplace(pid, std::move(session)).first;
             if (observeOnly && fixture != 0) {
-               const auto name = L"Local\\PrismShadeObserved-" + std::to_wstring(pid);
+               const auto name = L"Local\\DazedObserved-" + std::to_wstring(pid);
                Handle event(OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str()));
                if (event) SetEvent(event.get());
             }
@@ -915,7 +915,7 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
          const bool visible = target_client_bounds(process_window(pid), bounds);
          if (!session.attempted && visible) {
             const bool requiredFiles = std::filesystem::exists(directory / OverlayExecutable)
-               && (windowCapture || std::filesystem::exists(directory / L"PrismShadeRuntime.dll"));
+               && (windowCapture || std::filesystem::exists(directory / L"DazedRuntime.dll"));
             const bool effectsReady = fixture != 0 || NvidiaFilenameExperiment || std::filesystem::exists(directory / L"dxgi.dll")
                || std::filesystem::exists(directory / L"d3d11.dll");
             if (!requiredFiles || !effectsReady) continue;
@@ -934,7 +934,7 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
             if (prepared) {
                std::printf("STATUS Open %s target=%lu\n", utf8_path(OverlayExecutable).c_str(), pid);
                if (fixture != 0) {
-                  const auto name = L"Local\\PrismShadePrepared-" + std::to_wstring(pid);
+                  const auto name = L"Local\\DazedPrepared-" + std::to_wstring(pid);
                   Handle event(OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str()));
                   if (event) SetEvent(event.get());
                }
@@ -993,7 +993,7 @@ static LRESULT CALLBACK status_proc(HWND window, UINT message, WPARAM key, LPARA
 {
    if (message == WM_APP + 1 && LOWORD(data) == WM_RBUTTONUP) {
       HMENU menu = CreatePopupMenu();
-      AppendMenuW(menu, MF_STRING, 1, L"Configure PrismShade");
+      AppendMenuW(menu, MF_STRING, 1, L"Configure Dazed");
       AppendMenuW(menu, MF_STRING, 2, L"Open logs");
       AppendMenuW(menu, MF_STRING, 3, L"Disable automatic startup and quit");
       AppendMenuW(menu, MF_STRING, 4, L"Quit");
@@ -1058,9 +1058,9 @@ std::filesystem::path g_log_folder;
 // One sealer for the controller's lifetime so the 500 ms thread and the exit
 // handler share the per-file byte offsets. Deliberately leaked: the detached
 // thread can still be inside seal() while static objects are being destroyed.
-prismshade::logging::LogSealer &log_sealer()
+dazed::logging::LogSealer &log_sealer()
 {
-   static prismshade::logging::LogSealer *sealer = new prismshade::logging::LogSealer();
+   static dazed::logging::LogSealer *sealer = new dazed::logging::LogSealer();
    return *sealer;
 }
 
@@ -1070,7 +1070,7 @@ prismshade::logging::LogSealer &log_sealer()
 // and each plaintext is removed/truncated (writers are closing).
 void seal_logs_at_exit()
 {
-   if (!prismshade::logging::available() || g_log_folder.empty()) return;
+   if (!dazed::logging::available() || g_log_folder.empty()) return;
    std::fflush(stdout);
    std::fflush(stderr);
    FILE *sink = nullptr;
@@ -1080,10 +1080,10 @@ void seal_logs_at_exit()
    // left sealed in place so truncating it cannot lose that writer's appends.
    log_sealer().seal(g_log_folder, true);
    log_sealer().seal(g_log_folder / L"logs", true);
-   log_sealer().seal(prismshade::windows::fallback_logs(), true);
+   log_sealer().seal(dazed::windows::fallback_logs(), true);
 }
 
-// The controller ships with the PrismShade icon as resource 1. Both console and
+// The controller ships with the Dazed icon as resource 1. Both console and
 // status/tray surfaces ask for it explicitly so AllocConsole does not fall back
 // to the generic console icon.
 HICON brand_icon(HINSTANCE instance, int width, int height)
@@ -1119,16 +1119,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // thread append-seals only new bytes every half second without touching writer
    // offsets, and the exit handler seals the remainder and removes the plaintext.
    g_log_folder = directory;
-   if (prismshade::logging::available()) {
+   if (dazed::logging::available()) {
       // Append-seal rather than truncate at start-up: the depth host and the
       // overlay may already be writing into these folders while the controller
       // is still starting, and truncating a live writer loses its log.
       log_sealer().seal(directory);
       log_sealer().seal(directory / L"logs");
-      log_sealer().seal(prismshade::windows::fallback_logs());
+      log_sealer().seal(dazed::windows::fallback_logs());
       std::atexit(seal_logs_at_exit);
       const std::filesystem::path kit = directory;
-      const std::filesystem::path fallback = prismshade::windows::fallback_logs();
+      const std::filesystem::path fallback = dazed::windows::fallback_logs();
       std::thread([kit, fallback] {
          for (;;) {
             Sleep(500);
@@ -1139,10 +1139,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }).detach();
    }
    ProcessLog processLog(directory, L"injector");
-   prismshade::windows::spoof::attach_log(processLog.file());
-   prismshade::windows::spoof::apply("injector", true);
+   dazed::windows::spoof::attach_log(processLog.file());
+   dazed::windows::spoof::apply("injector", true);
    if (!processLog.file()) {
-      MessageBoxW(nullptr, L"Cannot create a log in the kit folder or LOCALAPPDATA\\PrismShade\\Logs.", L"PrismShade log failure", MB_OK | MB_ICONERROR);
+      MessageBoxW(nullptr, L"Cannot create a log in the kit folder or LOCALAPPDATA\\Dazed\\Logs.", L"Dazed log failure", MB_OK | MB_ICONERROR);
       return 1;
    }
    try {
@@ -1150,13 +1150,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    if (!GetConsoleWindow()) AllocConsole();
    if (!redirect_output(processLog.path())) {
       std::fputs("ERROR cannot redirect controller output into process log\n", processLog.file());
-      MessageBoxW(nullptr, L"Injector log redirection failed. See its current process log.", L"PrismShade", MB_OK | MB_ICONERROR);
+      MessageBoxW(nullptr, L"Injector log redirection failed. See its current process log.", L"Dazed", MB_OK | MB_ICONERROR);
       return 1;
    }
    ConsoleMirror mirror(processLog.path());
    if (!mirror.active()) {
       std::fputs("ERROR live console mirror could not start\n", processLog.file());
-      MessageBoxW(nullptr, L"Live console could not start. See the injector log.", L"PrismShade", MB_OK | MB_ICONERROR);
+      MessageBoxW(nullptr, L"Live console could not start. See the injector log.", L"Dazed", MB_OK | MB_ICONERROR);
       return 1;
    }
    apply_brand_icon(GetConsoleWindow(), instance);
@@ -1193,7 +1193,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    }
    if (uninstall) {
       const bool removed = startup(false);
-      Handle event(OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\PrismShadeControllerStop"));
+      Handle event(OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\DazedControllerStop"));
       if (event) SetEvent(event.get());
       LocalFree(arguments);
       return removed ? 0 : 1;
@@ -1212,7 +1212,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    const bool runtimeWanted = hookCapture || attach || preparation;
    const auto kitComplete = [&] {
       return std::filesystem::exists(directory / OverlayExecutable)
-         && (!runtimeWanted || std::filesystem::exists(directory / L"PrismShadeRuntime.dll"));
+         && (!runtimeWanted || std::filesystem::exists(directory / L"DazedRuntime.dll"));
    };
    bool incompleteKit = !kitComplete();
    if (!observation && incompleteKit) {
@@ -1226,8 +1226,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
    }
    if (!observation && incompleteKit) {
-      std::fputs("ERROR kit is incomplete: missing overlay executable or PrismShadeRuntime.dll\n", stderr);
-      MessageBoxW(nullptr, L"Extract the entire kit into one folder. Required files are missing. See the injector log.", L"PrismShade", MB_OK | MB_ICONERROR);
+      std::fputs("ERROR kit is incomplete: missing overlay executable or DazedRuntime.dll\n", stderr);
+      MessageBoxW(nullptr, L"Extract the entire kit into one folder. Required files are missing. See the injector log.", L"Dazed", MB_OK | MB_ICONERROR);
       return 1;
    }
    const bool requiresEngine = !observation && !attach && !preparation && !NvidiaFilenameExperiment;
@@ -1236,7 +1236,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // a double-click launch sat on a dialog waiting for a keypress and looked
       // like the injector had failed to load. The console and the process log
       // both carry the same notice, and capture keeps waiting for the engine.
-      std::fputs("STATUS Failed: PrismShade engine DLL missing. Reinstall the kit so dxgi.dll ships beside the overlay.\n", stderr);
+      std::fputs("STATUS Failed: Dazed engine DLL missing. Reinstall the kit so dxgi.dll ships beside the overlay.\n", stderr);
    }
    if (attach) {
       Session session;
@@ -1292,14 +1292,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       if (manual_map_bridge_address(session.pid, &bridgeAddress, &bridgeSize)) {
          Handle reader(OpenProcess(PROCESS_VM_READ, FALSE, session.pid));
          ReadProcessMemory(reader.get(), reinterpret_cast<LPCVOID>(bridgeAddress
-                + prismshade::windows::BridgeMarkerOffset),
+                + dazed::windows::BridgeMarkerOffset),
             &detourHits, sizeof(detourHits), nullptr);
          std::uint64_t bridgeKey = 0;
          ReadProcessMemory(reader.get(), reinterpret_cast<LPCVOID>(bridgeAddress
-               + prismshade::windows::BridgeKeyOffset), &bridgeKey, sizeof(bridgeKey), nullptr);
+               + dazed::windows::BridgeKeyOffset), &bridgeKey, sizeof(bridgeKey), nullptr);
          std::uint64_t lastSequence = 0;
          for (int sample = 0; sample < 60 && reader; ++sample) {
-            prismshade::windows::BridgeFrame frame{};
+            dazed::windows::BridgeFrame frame{};
             SIZE_T got = 0;
             if (!ReadProcessMemory(reader.get(), reinterpret_cast<LPCVOID>(bridgeAddress),
                    &frame, sizeof(frame), &got) || got != sizeof(frame)) break;
@@ -1331,25 +1331,25 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          ok ? "ok" : "failed", failure, session.pid, bridgeFrames, detourHits);
       return ok ? 0 : 1;
    }
-   Handle singleton(CreateMutexW(nullptr, FALSE, L"Local\\PrismShadeWindowsController"));
+   Handle singleton(CreateMutexW(nullptr, FALSE, L"Local\\DazedWindowsController"));
    if (!singleton) { std::fprintf(stderr, "ERROR singleton creation error=%lu\n", GetLastError()); return 1; }
    if (GetLastError() == ERROR_ALREADY_EXISTS) {
       const HWND existing = FindWindowW(ControllerWindowClass, nullptr);
-      const HWND console = existing ? static_cast<HWND>(GetPropW(existing, L"PrismShadeConsole")) : nullptr;
+      const HWND console = existing ? static_cast<HWND>(GetPropW(existing, L"DazedConsole")) : nullptr;
       if (console) { ShowWindow(console, SW_RESTORE); SetForegroundWindow(console); }
       if (observation) {
          std::fputs("ERROR observation did not start: quit the existing injector first. Its capture mode is unchanged.\n", stderr);
-         MessageBoxW(nullptr, L"Observation did not start. Quit the existing injector from its tray menu first, then run observe-roblox.cmd again.", L"PrismShade", MB_OK | MB_ICONERROR);
+         MessageBoxW(nullptr, L"Observation did not start. Quit the existing injector from its tray menu first, then run observe-roblox.cmd again.", L"Dazed", MB_OK | MB_ICONERROR);
          return 1;
       }
       std::puts("Controller already running; use its console and matching kit.");
       return 0;
    }
-   // PrismShade no longer registers itself at login: the launcher starts the
+   // Dazed no longer registers itself at login: the launcher starts the
    // watcher when it is opened and closes it when it closes.  An entry written
    // by an older build is deleted here so the watcher cannot come back on boot.
    startup(false);
-   stopped.reset(CreateEventW(nullptr, TRUE, FALSE, L"Local\\PrismShadeControllerStop"));
+   stopped.reset(CreateEventW(nullptr, TRUE, FALSE, L"Local\\DazedControllerStop"));
    if (!stopped) return 1;
    ResetEvent(stopped.get());
    finished.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
@@ -1357,7 +1357,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    Handle pipe = create_control_pipe();
    if (!finished || !controlStopped || !pipe) {
       std::fprintf(stderr, "ERROR control initialization error=%lu\n", GetLastError());
-      MessageBoxW(nullptr, L"Control channel could not start. See the injector log.", L"PrismShade", MB_OK | MB_ICONERROR);
+      MessageBoxW(nullptr, L"Control channel could not start. See the injector log.", L"Dazed", MB_OK | MB_ICONERROR);
       return 1;
    }
    WNDCLASSW windowClass{};
@@ -1366,11 +1366,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    windowClass.lpszClassName = ControllerWindowClass;
    windowClass.hIcon = brand_icon(instance, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
    RegisterClassW(&windowClass);
-   statusWindow = CreateWindowW(windowClass.lpszClassName, L"PrismShade", WS_OVERLAPPED,
+   statusWindow = CreateWindowW(windowClass.lpszClassName, L"Dazed", WS_OVERLAPPED,
       0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
    if (!statusWindow) return 1;
    apply_brand_icon(statusWindow, instance);
-   SetPropW(statusWindow, L"PrismShadeConsole", GetConsoleWindow());
+   SetPropW(statusWindow, L"DazedConsole", GetConsoleWindow());
    if (!SetConsoleCtrlHandler(console_control, TRUE)) {
       std::fprintf(stderr, "ERROR console control registration error=%lu\n", GetLastError());
       DestroyWindow(statusWindow);
@@ -1388,7 +1388,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    tray.uCallbackMessage = WM_APP + 1;
    tray.hIcon = brand_icon(instance, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
    if (!tray.hIcon) tray.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-   wcsncpy_s(tray.szTip, L"PrismShade: watching for Roblox", _TRUNCATE);
+   wcsncpy_s(tray.szTip, L"Dazed: watching for Roblox", _TRUNCATE);
    Shell_NotifyIconW(NIM_ADD, &tray);
    if (install) notice(L"Keep the injector console open. Start Roblox, then open the overlay executable.");
    std::thread server;
@@ -1429,6 +1429,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    return 0;
    } catch (const std::exception &error) { std::fprintf(processLog.file(), "ERROR controller exception: %s\n", error.what()); }
    catch (...) { std::fputs("ERROR controller unknown exception\n", processLog.file()); }
-   MessageBoxW(nullptr, L"Injector startup failed. Send the devs the current injector log.", L"PrismShade", MB_OK | MB_ICONERROR);
+   MessageBoxW(nullptr, L"Injector startup failed. Send the devs the current injector log.", L"Dazed", MB_OK | MB_ICONERROR);
    return 1;
 }

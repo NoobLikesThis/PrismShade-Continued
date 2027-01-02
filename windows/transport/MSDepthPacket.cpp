@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 static void put(DepthPacket &packet, std::size_t offset, std::uint64_t value, std::size_t count)
 {

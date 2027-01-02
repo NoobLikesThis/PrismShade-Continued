@@ -68,7 +68,7 @@ screenshare show the shader output and menu.
 - It follows the game across monitors by reopening the duplication, and it reopens after
   a lost duplication. A client area that is not wholly on one monitor yields no frames
   rather than a clipped one, since the overlay is sized to the whole client area.
-- `PRISMSHADE_CAPTURE` set to `window` or `desktop` forces one source for support
+- `DAZED_CAPTURE` set to `window` or `desktop` forces one source for support
   and measurement. Any other value, or none, is automatic.
 - The `CAPTURE started` log line names the backend that ran.
 

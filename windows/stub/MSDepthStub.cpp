@@ -2,7 +2,7 @@
 //
 // The manual mapper already delivers a payload into the client, and that route
 // is not what gets seen: a big runtime with MinHook byte patches, a worker
-// thread, a named pipe and a PrismShade bridge inside the game is.  This producer
+// thread, a named pipe and a Dazed bridge inside the game is.  This producer
 // is the opposite shape â€” one image, no thread, no pipe, no code-page write.
 // It only swaps two vtable pointers the client already owns, copies the bound
 // depth surface into a shared texture at the sky pass, and leaves the handle in
@@ -43,7 +43,7 @@
 
 namespace {
 
-namespace pw = prismshade::windows;
+namespace pw = dazed::windows;
 
 // IDXGISwapChain: IUnknown's three, IDXGIObject's four, GetDevice at 7,
 // Present at 8.
@@ -2540,7 +2540,7 @@ static bool install_present_detour(unsigned char *present, void *detour, bool wr
    if (gStage != nullptr) *gStage = 111;   // 111: entry bytes saved (rel32 route)
 
    // Bisect switch over the trampoline copy itself.  bridge+0x3B0 is raised by
-   // prismshade-om-stop-before-copy.flag.  Everything before this point runs; the
+   // dazed-om-stop-before-copy.flag.  Everything before this point runs; the
    // copy, the relocation, the promote and the entry flip do not.  A survivor here
    // names the copy as the kill, and a death here puts it earlier.
    if (gBridge.usable() && gBridge.size > 0x3B8
@@ -2742,7 +2742,7 @@ static bool install_present_detour(unsigned char *present, void *detour, bool wr
    // is flipped here through the delivered syscall.  A refusal leaves the client
    // exactly as it was.
    // Bisect switch over the page flip.  The host raises
-   // prismshade-om-stop-before-write.flag, which lands at
+   // dazed-om-stop-before-write.flag, which lands at
    // ::psbridge::kBisectParkBeforeWrite; with it up the patch stops here and
    // refuses, which separates "building the trampoline killed the client" from
    // "flipping or writing their entry did" without touching a byte of theirs.
@@ -2899,7 +2899,7 @@ static bool publish_relay_patch(int index)
 static void advance_relay()
 {
    if (!gRelayGroup || gRelayEntry >= 4) return;
-   // Window mode (bridge 0x3B8, set by the mapper when PRISMSHADE_RESTORE_MS is
+   // Window mode (bridge 0x3B8, set by the mapper when DAZED_RESTORE_MS is
    // on): one site only.  The clear is the site that carries the depth view and
    // the only one the live client has survived patched at all; the standing
    // two-site shape ended 1.8 s after the second relay landed (19:13 GUI run,
@@ -3044,7 +3044,7 @@ static void install_om_detour()
    // A cell that has to run without the entry flip asks for it by name: the stub
    // still loads, the presenter still runs, and the only thing missing is the
    // patch itself.
-   if (GetEnvironmentVariableW(L"PRISMSHADE_SKIP_OM_DETOUR", nullptr, 0) != 0) {
+   if (GetEnvironmentVariableW(L"DAZED_SKIP_OM_DETOUR", nullptr, 0) != 0) {
       if (gStage != nullptr) *gStage = 67;   // 67: entry patch skipped on request
       return;
    }
@@ -3822,7 +3822,7 @@ static bool resolve_msaa_depth(ID3D11DeviceContext *context, ID3D11Texture2D *so
 // readable from outside instead of guessed at. Off by default: it does file I/O
 // from inside the client's OM hook, and that is what ended the client on every
 // arm after it was added (the handoff named it as the remaining new code). Set
-// PRISMSHADE_DEPTH_DIAG=1 in the host environment to turn it on for a run.
+// DAZED_DEPTH_DIAG=1 in the host environment to turn it on for a run.
 static bool gDepthDiagOn = false;
 
 static void depth_diag(const char *stage, const D3D11_TEXTURE2D_DESC *desc)
@@ -7102,7 +7102,7 @@ static DWORD run_init(pw::ManualMapArg *a)
    // on this route ever returns - so it is done here, first, before any part of
    // the client's own state is read.
    if (a->imageBase != 0
-       && GetEnvironmentVariableW(L"PRISMSHADE_KEEP_HEADERS", nullptr, 0) == 0) {
+       && GetEnvironmentVariableW(L"DAZED_KEEP_HEADERS", nullptr, 0) == 0) {
       // The host owns this write: it holds the mapping handle and can flip the
       // page without a syscall from inside the image.  A store from here lands
       // on a read-only page and is the 0xC0000005 that ended the 16:44 cell.
@@ -7110,28 +7110,28 @@ static DWORD run_init(pw::ManualMapArg *a)
    }
 
    wchar_t diagMode[8]{};
-   if (GetEnvironmentVariableW(L"PRISMSHADE_DEPTH_DIAG", diagMode, 8) > 0
+   if (GetEnvironmentVariableW(L"DAZED_DEPTH_DIAG", diagMode, 8) > 0
        && diagMode[0] == L'1')
       gDepthDiagOn = true;
    wchar_t producerMode[8]{};
-   if (GetEnvironmentVariableW(L"PRISMSHADE_PRODUCER", producerMode, 8) > 0) {
+   if (GetEnvironmentVariableW(L"DAZED_PRODUCER", producerMode, 8) > 0) {
       if (producerMode[0] == L'1') gBodyStage = 15;
       if (producerMode[0] == L'2') gBodyStage = 16;
       if (producerMode[0] == L'3') gBodyStage = 17;
    }
    wchar_t swapMode[8]{};
-   if (GetEnvironmentVariableW(L"PRISMSHADE_TABLE_SWAP", swapMode, 8) > 0
+   if (GetEnvironmentVariableW(L"DAZED_TABLE_SWAP", swapMode, 8) > 0
        && swapMode[0] == L'1')
       gBodyStage = 18;
    // Direct switch for the OM install, set in the client's own environment at
    // launch.  Two runs asked the argument page for 24 and the stub still entered
    // the producer route, so the test needs a channel that cannot be misread.
    wchar_t omOnly[8]{};
-   if (GetEnvironmentVariableW(L"PRISMSHADE_OM_ONLY", omOnly, 8) > 0
+   if (GetEnvironmentVariableW(L"DAZED_OM_ONLY", omOnly, 8) > 0
        && omOnly[0] == L'1')
       gBodyStage = 24;
    // 2 selects the minimal record: slot 34 only, no sampling, no arm.
-   if (GetEnvironmentVariableW(L"PRISMSHADE_OM_ONLY", omOnly, 8) > 0
+   if (GetEnvironmentVariableW(L"DAZED_OM_ONLY", omOnly, 8) > 0
        && omOnly[0] == L'2')
       gBodyStage = 25;
 
@@ -7171,7 +7171,7 @@ static DWORD run_init(pw::ManualMapArg *a)
       // asks for it by name.
       std::size_t thunks = 0;
       wchar_t ff25[8]{};
-      if (GetEnvironmentVariableW(L"PRISMSHADE_FF25_PATCH", ff25, 8) > 0 && ff25[0] == L'1')
+      if (GetEnvironmentVariableW(L"DAZED_FF25_PATCH", ff25, 8) > 0 && ff25[0] == L'1')
          thunks = patch_factory_delay_thunks();
       if (gBridge.usable()) {
          auto *thunkSlot = reinterpret_cast<volatile std::uint64_t *>(

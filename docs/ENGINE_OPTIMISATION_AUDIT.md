@@ -1,4 +1,4 @@
-# PrismShade — Ultimate Engine Optimisation & Rendering Performance Audit
+# Dazed — Ultimate Engine Optimisation & Rendering Performance Audit
 
 - **Branch:** `perf/ultimate-engine-overhaul` (branched from `main` @ `bbc2e47`)
 - **Date:** 2026-12-27
@@ -72,7 +72,7 @@
 | ID | Bottleneck | Root Cause | Expected Quality-Preserving Gain | Status |
 |---|---|---|---|---|
 | **CPU-01** | `OverlayFeed::camera()` Issued 2 Extra `ReadProcessMemory` Syscalls on Main Thread Every Pass | `kCamera..kCameraSequence` (`0x1F40..0x1FA0`) already sat inside `receive_bridge()`'s single-page snapshot (`0x16D0..0x1FE8`). | Cached tear-checked camera from coalesced snapshot pair (+ Under-UI scene request pre-refresh); **0 render-thread RPM syscalls** in steady state. | **Done (Cycle 4)** |
-| **CPU-02** | 0.5–1.0 ms Wake Latency on Under-UI `set_scene_done()` | `receive_bridge()` slept on its 0.5 ms timer before writing `sceneDone` and signaling `Local\PrismShadeSceneDone-<pid>`. | Auto-reset `bridgeWakeEvent_` signaled on `set_scene_done()` + priority pre-snapshot flush (`500–1,000 µs -> <10 µs` Under-UI handoff). | **Done (Cycle 4)** |
+| **CPU-02** | 0.5–1.0 ms Wake Latency on Under-UI `set_scene_done()` | `receive_bridge()` slept on its 0.5 ms timer before writing `sceneDone` and signaling `Local\DazedSceneDone-<pid>`. | Auto-reset `bridgeWakeEvent_` signaled on `set_scene_done()` + priority pre-snapshot flush (`500–1,000 µs -> <10 µs` Under-UI handoff). | **Done (Cycle 4)** |
 | **CPU-03** | `CameraHistory::update()` 4×4 Gauss-Jordan + Per-Frame Identity Self-Check | Full 4×4 pivoting inverse + 64-mul matrix multiply + 3× reprojections ran every frame for 1 Hz diagnostics. | Exact analytical `inv(V)*inv(P)` via double-precision 3×3 cofactor inverse + identity self-check on frame 1 / reset / every 64 frames. | **Done (Cycle 4)** |
 | **CPU-04** | Per-Frame `DwmGetWindowAttribute(DWMWA_CLOAKED)` IPC When Focused | `MSWindowsOverlay.cpp` evaluated `window_shown_to_user(targetWindow)` unconditionally every frame even when `focused == true`. | Short-circuited on `!focused && !menuOpen && targetReady` (**-60..240 cross-process DWM IPC calls/sec**). | **Done (Cycle 5)** |
 
@@ -97,13 +97,13 @@
 
 ## 4. Baseline Benchmark Measurements (Untouched `bbc2e47`)
 
-Measured on **NVIDIA GeForce RTX 5050 Laptop GPU** (Driver `32.0.16.2147`, DXR 1.1, DLSS 4 / DLSS-G, FSR 3.1) + **Intel Core i7-13650HX** at `1920×1080`, Release build (`/O2 /W4 /WX`), via `engine_bench.exe --save-golden` + `prismshade_raytracing_d3d12_test.exe --bench`.
+Measured on **NVIDIA GeForce RTX 5050 Laptop GPU** (Driver `32.0.16.2147`, DXR 1.1, DLSS 4 / DLSS-G, FSR 3.1) + **Intel Core i7-13650HX** at `1920×1080`, Release build (`/O2 /W4 /WX`), via `engine_bench.exe --save-golden` + `dazed_raytracing_d3d12_test.exe --bench`.
 
 ### 4.1 Baseline Core CTest Suite (12/12 Passed in 25.00 s)
-`prismshade_overlay_manual`, `prismshade_interop_bridge`, `prismshade_hardware_raytracing`, `prismshade_underui_raytracing`, `prismshade_motion_vectors`, `prismshade_framegen_backend`, `prismshade_weather_system`, `prismshade_render_paths`, `fx_runtime_offscreen`, `fx_alignment`, `prismshade_steady`, `fx_raytracing`.
+`dazed_overlay_manual`, `dazed_interop_bridge`, `dazed_hardware_raytracing`, `dazed_underui_raytracing`, `dazed_motion_vectors`, `dazed_framegen_backend`, `dazed_weather_system`, `dazed_render_paths`, `fx_runtime_offscreen`, `fx_alignment`, `dazed_steady`, `fx_raytracing`.
 
 ### 4.2 Hardware DXR 1.1 Ray Tracing (`1920×1080`, D3D12 GPU Timestamps)
-- Built-in `prismshade_raytracing_d3d12_test --bench` (8/8 keyframes): `avg = 1.806 ms`, `min = 1.781 ms`, `max = 1.991 ms` (**553.8 FPS ceiling**)
+- Built-in `dazed_raytracing_d3d12_test --bench` (8/8 keyframes): `avg = 1.806 ms`, `min = 1.781 ms`, `max = 1.991 ms` (**553.8 FPS ceiling**)
 
 | Mode | Init (ms) | GPU Avg (ms) | GPU Min (ms) | GPU P99 (ms) | GPU Ceiling (FPS) | CPU Record (ms) | VRAM Delta (MB) |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -166,7 +166,7 @@ Measured on **NVIDIA GeForce RTX 5050 Laptop GPU** (Driver `32.0.16.2147`, DXR 1
   - `RT_GI_ONLY` (`mask=2`): GPU `0.948 -> 0.835 ms` (**-11.9%**, min `0.893 -> 0.804 ms`, `1054.8 -> 1196.9 FPS`), CPU `0.052 -> 0.029 ms` (**-44%**), VRAM `-3.0 MB`, **100.000% bit-exact (`999 dB`)**
   - `RT_BOTH_LAYERS` (`mask=3`): GPU `1.651 -> 1.585 ms` (**-4.0%**, min `1.582 -> 1.532 ms`, `605.6 -> 631.1 FPS`), VRAM `-3.0 MB`
   - `RT_COMPOSITE` (`mask=0`): GPU min `1.606 -> 1.597 ms`, p99 `2.049 -> 1.922 ms`, CPU `0.114 -> 0.046 ms` (**-60%**), VRAM `-3.0 MB`
-  - CTests: `prismshade_interop_bridge`, `prismshade_hardware_raytracing` (0.64s), `prismshade_underui_raytracing` (0.76s) — **3/3 PASSED**.
+  - CTests: `dazed_interop_bridge`, `dazed_hardware_raytracing` (0.64s), `dazed_underui_raytracing` (0.76s) — **3/3 PASSED**.
   - Golden Parity: Verified identical within `UpdateSkyProbe` scatter non-determinism (`RT_GI_ONLY 999 dB / 100% exact`, `RT_REFL_ONLY 49.7 dB` matching self-vs-self `48.4 dB`).
 
 ### Cycle 2 — Upscaling, Frame Generation & Cross-Pipeline Overhaul (`DLSS-01`, `INT-01` .. `INT-05`)
@@ -195,7 +195,7 @@ Measured on **NVIDIA GeForce RTX 5050 Laptop GPU** (Driver `32.0.16.2147`, DXR 1
   - `FSR31_RT_PLUS_PERF` (newly fused): `2.802 -> 2.530 ms` (**-9.7%**, `356.8 -> 395.3 FPS`)
   - `DLSS_PRESENT` (2× FG): `p99 5.466 -> 4.656 ms`, `real=60 gen=60 mult=2x status=0x0`
   - `FSR31_PRESENT` (2× FG): `p99 5.846 -> 4.646 ms`, `real=60 gen=60 mult=2x status=0x0`
-  - CTests: `prismshade_overlay_manual`, `prismshade_interop_bridge`, `prismshade_underui_raytracing`, `prismshade_framegen_backend`, `prismshade_render_paths` — **5/5 PASSED**.
+  - CTests: `dazed_overlay_manual`, `dazed_interop_bridge`, `dazed_underui_raytracing`, `dazed_framegen_backend`, `dazed_render_paths` — **5/5 PASSED**.
 
 ### Cycle 3 — Steady Effects & FX Runtime Overhaul (`ENG-01`, `ENG-02`)
 - **Files Modified:** `windows/engine/MSSteady.cpp`, `windows/engine/MSEffectRuntime.cpp`
@@ -210,7 +210,7 @@ Measured on **NVIDIA GeForce RTX 5050 Laptop GPU** (Driver `32.0.16.2147`, DXR 1
 - **Measured Results (`1920×1080`, RTX 5050, Release `/W4 /WX`, 0 warnings):**
   - `STEADY_TEMPORAL`: GPU `avg = 0.500 -> 0.436 ms` (**-12.8%**, `min = 0.484 -> 0.419 ms`, **-13.4%**; even larger relative speedup on bandwidth-bound iGPUs due to 6–8× fewer global texture fetches + eliminated 16.6 MB/frame RGBA16F pass).
   - **Golden Parity:** `[PARITY STEADY_TEMPORAL] PSNR=999.00 dB maxDiff=0 diffBytes=0/8294400 (0.0000%)` (**100.000% bit-exact!**).
-  - **CTests:** All 43/43 non-elevated CTests PASSED (including `prismshade_steady`, `fx_runtime_offscreen`, `fx_alignment`, `fx_raytracing`, `fx_compile_sample`).
+  - **CTests:** All 43/43 non-elevated CTests PASSED (including `dazed_steady`, `fx_runtime_offscreen`, `fx_alignment`, `fx_raytracing`, `fx_compile_sample`).
 
 ### Cycle 4 — Native 3D Weather, Cross-Process Feed & Motion Vectors (`WTH-01` .. `WTH-03`, `CPU-01` .. `CPU-03`)
 - **Files Created:** `windows/overlay/shaders/MSWeather.hlsl`, `tools/gen_weather_dxbc.py`, `windows/overlay/MSWeatherDxbc.h`
@@ -227,8 +227,8 @@ Measured on **NVIDIA GeForce RTX 5050 Laptop GPU** (Driver `32.0.16.2147`, DXR 1
   - `WEATHER_SNOW_PRE`: GPU **`0.295 -> 0.275–0.282 ms` (min `0.292 -> 0.270 ms`, -7.5%)**, CPU `0.019 -> 0.009 ms` (**-53%**), Golden Parity **`105.56 dB` (`maxDiff=1`, `0.0002%` bytes)**.
   - `WEATHER_SNOW_POST`: GPU **`0.205 -> 0.196–0.198 ms` (min `0.202 -> 0.192 ms`, -5.0%)**, CPU **`0.023 -> 0.005 ms` (-78%)**, Golden Parity **`96.46 dB` (`maxDiff=1`, `0.0015%` bytes)**.
   - `WEATHER_RAIN_POST`: GPU `0.021 ms`, CPU `0.016 -> 0.006 ms` (**-62%**), Golden Parity **`93.52 dB` (`maxDiff=1`, `0.0029%` bytes)**.
-  - `prismshade_weather_system_test`: `compile=0.8 ms`, `avg_pre+post=0.63–0.70 ms/frame` at worst-case 1080p Blizzard @ 2000 studs.
-  - CTests: `prismshade_weather_system` (0.26s), `prismshade_motion_vectors` (0.02s), `prismshade_color_ring` (0.31s), `prismshade_overlay_manual` (0.41s) — **all PASSED**.
+  - `dazed_weather_system_test`: `compile=0.8 ms`, `avg_pre+post=0.63–0.70 ms/frame` at worst-case 1080p Blizzard @ 2000 studs.
+  - CTests: `dazed_weather_system` (0.26s), `dazed_motion_vectors` (0.02s), `dazed_color_ring` (0.31s), `dazed_overlay_manual` (0.41s) — **all PASSED**.
 
 ### Cycle 5 — Under-UI FX Runtime MRT Scene Encode & DWM IPC Short-Circuit (`ENG-03`, `ENG-04`, `ENG-05`, `CPU-04`)
 - **Files Modified:** `windows/engine/MSEffectRuntime.cpp`, `windows/overlay/MSWindowsOverlay.cpp`
@@ -236,7 +236,7 @@ Measured on **NVIDIA GeForce RTX 5050 Laptop GPU** (Driver `32.0.16.2147`, DXR 1
   - `ENG-03` + `ENG-05`: Eliminated the wasted pre-encode `ensure_backbuffer_copy()` in `MSEffectRuntime::Impl::render()` under Under-UI `sceneConvert` (having `EncodePS` sample `scene_original_srv` directly) AND added `EncodeMrtPS` + `color_copy_rtv` writing both `color` (`RT0`) and `color_copy` (`RT1`) in ONE pass (`backbuffer_dirty = false`), eliminating a second full-screen `CopyResource` before FX pass 0! Saves **2 full-screen GPU copies (-24.9 MB/frame at 1080p, -99.6 MB/frame at 4K)** on every Under-UI frame, 100% bit-exact.
   - `ENG-04`: Replaced unconditional end-of-frame `CopyResource(color_copy, color)` with `ensure_backbuffer_copy()` and upgraded `EncodeDepthPS` to direct 1:1 `raw_depth.Load()` + constant-folded `1.0 / log(1.01)`.
   - `CPU-04`: Short-circuited `window_shown_to_user(targetWindow)` in `MSWindowsOverlay.cpp` on `!focused && !menuOpen && targetReady`, eliminating 60–240 cross-process `DwmGetWindowAttribute(DWMWA_CLOAKED)` IPC calls/sec during focused gameplay.
-- **Verification:** Full Release `ALL_BUILD` succeeded with **0 warnings** (`/W4 /WX`). **43/43 non-elevated CTests PASSED** (including `fx_runtime_offscreen`, `fx_alignment`, `fx_raytracing`, `prismshade_steady`).
+- **Verification:** Full Release `ALL_BUILD` succeeded with **0 warnings** (`/W4 /WX`). **43/43 non-elevated CTests PASSED** (including `fx_runtime_offscreen`, `fx_alignment`, `fx_raytracing`, `dazed_steady`).
 
 ---
 
@@ -298,13 +298,13 @@ Because integrated GPUs share system DRAM with the CPU and are overwhelmingly **
 ### 7.2 Realistic Assessment of 60 FPS (`16.67 ms`) on Integrated Graphics at Full Quality
 - **Non-DXR iGPUs (Intel UHD / Iris Xe / Vega):**
   - Hardware DXR 1.1 is unsupported in silicon and cleanly disabled (`RayTracingRenderer` returns unsupported).
-  - Remaining PrismShade overhead per 1080p frame after this overhaul:
+  - Remaining Dazed overhead per 1080p frame after this overhaul:
     - Under-UI `MSEffectRuntime` (typical 3–5 light/medium `.fx` preset + MRT encode/decode): ~`1.5–3.0 ms`
     - `MSSteady` (LDS compute + MRT): ~`1.5–2.5 ms` (down from ~`3.5–5.0 ms` bandwidth-bound PS)
     - `MSWeatherSystem` (Pre + Post + 34K particles): ~`1.5–2.5 ms`
     - `FSR 3.1 Upscaling` (NativeAA / Quality): ~`2.5–4.5 ms`
     - `InteropPresenter` closed-menu DMA present: ~`0.4–0.8 ms`
-  - **Conclusion:** With Roblox itself taking ~`8–11 ms` at 1080p on Iris Xe / RDNA2+ iGPUs, PrismShade's optimized non-RT pipeline (~`3–6 ms` for FX + Weather/Steady, or `~6–9 ms` with FSR 3.1 Upscaling) brings **native 60 FPS** within reach on mid/modern iGPUs (Iris Xe, Radeon 680M/780M, Intel Arc iGPU) for standard `.fx` presets, and **60+ displayed FPS** via FSR 3.1 Frame Generation (2×) on weaker UHD iGPUs (while honestly tracking native rendered FPS ~`30–45 FPS` separately from displayed FPS ~`60–90 FPS`).
+  - **Conclusion:** With Roblox itself taking ~`8–11 ms` at 1080p on Iris Xe / RDNA2+ iGPUs, Dazed's optimized non-RT pipeline (~`3–6 ms` for FX + Weather/Steady, or `~6–9 ms` with FSR 3.1 Upscaling) brings **native 60 FPS** within reach on mid/modern iGPUs (Iris Xe, Radeon 680M/780M, Intel Arc iGPU) for standard `.fx` presets, and **60+ displayed FPS** via FSR 3.1 Frame Generation (2×) on weaker UHD iGPUs (while honestly tracking native rendered FPS ~`30–45 FPS` separately from displayed FPS ~`60–90 FPS`).
 - **DXR-Capable iGPUs (Intel Arc / AMD RDNA3 780M/890M):**
   - Full-resolution DXR 1.1 + FSR 3.1 + `.fx` chains remain compute/RT-bound at `1080p` (`~6–10 ms` for DXR alone on 8-CU RDNA3 / Arc iGPUs), making **native 60 FPS with full-quality DXR + Roblox simultaneously** constrained by iGPU RT-core throughput rather than software inefficiency — we intentionally preserved 100% full ray count, precision, and denoising quality rather than compromising visuals.
 
@@ -330,7 +330,7 @@ Because integrated GPUs share system DRAM with the CPU and are overwhelmingly **
 
 - **Full Release Build (`ALL_BUILD`, MSVC `/W4 /WX`):** **PASSED — 0 warnings, 0 errors** across all 50+ CMake targets.
 - **Automated CTest Suite:** **43/43 non-elevated tests PASSED** (100% of runnable tests, including all GPU, DXR, Interop, DLSS/FSR, Weather, Steady, FX Runtime, Alignment, Motion Vectors, Source Coverage, Package, and Loader Bounds tests).
-  - The 7 remaining tests (`#9–#15`: `prismshade_windows_*_control`) require Administrator elevation (expected and identical to untouched `bbc2e47`).
+  - The 7 remaining tests (`#9–#15`: `dazed_windows_*_control`) require Administrator elevation (expected and identical to untouched `bbc2e47`).
 - **Golden Pixel Parity Verification:** Verified bit-exact (`999.00 dB`, 0 diff bytes) on `RT_GI_ONLY`, `STEADY_TEMPORAL`, `DLSS_UPSCALE_NATIVEAA`, `DLSS_UPSCALE_QUALITY`, `DLSS_UPSCALE_SS15`, and `93–106 dB` (`maxDiff = 1` LSB) on `WEATHER_SNOW_PRE`, `WEATHER_SNOW_POST`, `WEATHER_RAIN_POST`, `FSR31_UPSCALE_NATIVEAA`.
 - **Hard Invariants Verified:**
   - `windows/stub/MSDepthStub.cpp`: Untouched (`graphics_cache.dll` `.text = 0x8AE8 < 0xA000` ceiling preserved).

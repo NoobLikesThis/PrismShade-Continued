@@ -3,7 +3,7 @@
 // A real swap chain and two D3D11 devices: the producer publishes colour and
 // paired depth into shared textures exactly as the client stub does, the
 // overlay imports the pair and renders its raw pass, and the test engine entry
-// copies the raw targets and runs the real PrismShade FX runtime once with the
+// copies the raw targets and runs the real Dazed FX runtime once with the
 // depth the raw pass just wrote.  The second frame must reach the engine with
 // its own depth and colour, and the idle draw must reuse the processed frame
 // without calling the chain again.
@@ -32,15 +32,15 @@
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
-using prismshade::windows::ColorFrame;
-using prismshade::windows::OverlayRender;
-using prismshade::windows::TextureFormat;
+using dazed::windows::ColorFrame;
+using dazed::windows::OverlayRender;
+using dazed::windows::TextureFormat;
 
 namespace {
 
 constexpr UINT kWidth = 320;
 constexpr UINT kHeight = 180;
-constexpr LPCWSTR kWindowClass = L"PrismShadeOverlayManualTest";
+constexpr LPCWSTR kWindowClass = L"DazedOverlayManualTest";
 
 struct Harness {
    ID3D11Device *device = nullptr;
@@ -238,8 +238,8 @@ ColorFrame make_color(const SharedProducer &producer, std::uint64_t index, std::
    std::uint64_t sceneTop, std::uint64_t sceneRight, std::uint64_t sceneBottom)
 {
    ColorFrame color{};
-   color.frame.flags = prismshade::windows::ColorValid | prismshade::windows::ViewportValid
-      | prismshade::windows::KeyedMutex;
+   color.frame.flags = dazed::windows::ColorValid | dazed::windows::ViewportValid
+      | dazed::windows::KeyedMutex;
    color.frame.session = 0x51A7;
    color.frame.generation = 1;
    color.frame.index = index;
@@ -405,7 +405,7 @@ int main()
       windowClass.hInstance = GetModuleHandleW(nullptr);
       windowClass.lpszClassName = kWindowClass;
       require(RegisterClassW(&windowClass) != 0, "window class registration failed");
-      const HWND window = CreateWindowExW(0, kWindowClass, L"PrismShade overlay manual test",
+      const HWND window = CreateWindowExW(0, kWindowClass, L"Dazed overlay manual test",
          WS_OVERLAPPEDWINDOW, 0, 0, kWidth, kHeight, nullptr, nullptr, windowClass.hInstance, nullptr);
       require(window != nullptr, "test window creation failed");
       ShowWindow(window, SW_HIDE);
@@ -440,7 +440,7 @@ int main()
       harness.processed = processed.Get();
 
       const std::filesystem::path effectDirectory =
-         std::filesystem::temp_directory_path() / "prismshade-overlay-manual-test";
+         std::filesystem::temp_directory_path() / "dazed-overlay-manual-test";
       write_depth_probe_effect(effectDirectory);
       MSEffectRuntime runtime;
       std::string errors;

@@ -23,7 +23,7 @@
 #include <iterator>
 #include <vector>
 
-using prismshade::windows::BridgeSharedDepth;
+using dazed::windows::BridgeSharedDepth;
 
 // ID3D11DeviceContext slots, mirrored from windows/stub/MSDepthStub.cpp (they
 // are file-local there).  One block, asserted against the clear anchor, so no
@@ -54,7 +54,7 @@ static void require(bool value, const char *message)
    }
 }
 
-static const wchar_t *kWindowClass = L"PrismShadeStubSelfTest";
+static const wchar_t *kWindowClass = L"DazedStubSelfTest";
 
 static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
 {
@@ -65,7 +65,7 @@ int main(int argc, char **argv)
 {
    std::setvbuf(stdout, nullptr, _IONBF, 0);
    if (argc < 2) {
-      std::cerr << "usage: stub_self_test <path to PrismShadeDepthStub.dll>\n";
+      std::cerr << "usage: stub_self_test <path to DazedDepthStub.dll>\n";
       return 2;
    }
    wchar_t path[MAX_PATH]{};
@@ -80,12 +80,12 @@ int main(int argc, char **argv)
          std::istreambuf_iterator<char>());
       std::uint32_t widest = 0;
       std::uint32_t offender = 0;
-      require(!prismshade::windows::detection::image_executable_over_floor(
+      require(!dazed::windows::detection::image_executable_over_floor(
                 image.data(), image.size(), &widest, &offender),
          "the stub must keep every executable section under Hyperion's 0xA000 floor");
       std::printf("STUB exec widest=0x%x floor=0x%llx\n",
          static_cast<unsigned>(widest),
-         static_cast<unsigned long long>(prismshade::windows::detection::kExecutableFloor));
+         static_cast<unsigned long long>(dazed::windows::detection::kExecutableFloor));
    }
 
    const HMODULE stub = LoadLibraryW(path);
@@ -107,7 +107,7 @@ int main(int argc, char **argv)
       MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
    require(bridge != nullptr, "The bridge page must be allocatable");
    const std::uint64_t key = 0x5A17C0DE12345678ULL;
-   std::memcpy(bridge + prismshade::windows::BridgeKeyOffset, &key, sizeof(key));
+   std::memcpy(bridge + dazed::windows::BridgeKeyOffset, &key, sizeof(key));
 
    WNDCLASSW windowClass{};
    windowClass.lpfnWndProc = window_proc;
@@ -138,8 +138,8 @@ int main(int argc, char **argv)
       return 3;
    }
 
-   prismshade::windows::ManualMapArg argument{};
-   argument.structSize = sizeof(prismshade::windows::ManualMapArg);
+   dazed::windows::ManualMapArg argument{};
+   argument.structSize = sizeof(dazed::windows::ManualMapArg);
    argument.bridgeBase = reinterpret_cast<DWORD64>(bridge);
    argument.bridgeSize = static_cast<DWORD>(kBridgeBytes);
    argument.swapchainObject = reinterpret_cast<DWORD64>(swapchain);
@@ -201,15 +201,15 @@ int main(int argc, char **argv)
    require(sampleNow() == 1, "A bound scene-sized depth surface must be published");
 
    const auto *record = reinterpret_cast<const volatile BridgeSharedDepth *>(
-      bridge + prismshade::windows::BridgeSharedOffset);
+      bridge + dazed::windows::BridgeSharedOffset);
    const std::uint64_t sequence = record->sequence;
    require(sequence != 0 && (sequence & 1U) == 0, "The record must be written whole");
-   const std::uint64_t handle = prismshade::windows::bridge_field(record->handle, key,
-      prismshade::windows::BridgeLaneSharedHandle);
-   const std::uint32_t width = prismshade::windows::bridge_field32(record->width, key,
-      prismshade::windows::BridgeLaneSharedWidth);
-   const std::uint32_t height = prismshade::windows::bridge_field32(record->height, key,
-      prismshade::windows::BridgeLaneSharedHeight);
+   const std::uint64_t handle = dazed::windows::bridge_field(record->handle, key,
+      dazed::windows::BridgeLaneSharedHandle);
+   const std::uint32_t width = dazed::windows::bridge_field32(record->width, key,
+      dazed::windows::BridgeLaneSharedWidth);
+   const std::uint32_t height = dazed::windows::bridge_field32(record->height, key,
+      dazed::windows::BridgeLaneSharedHeight);
    require(handle != 0, "The record must carry a shared handle");
    require(width == 640 && height == 360, "The record must describe the depth surface");
    std::printf("STUB record size=%ux%u handle=%llu\n", width, height,

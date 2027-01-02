@@ -177,7 +177,7 @@ export function Dlss({ kitDir, onOpenFrameGen }: { kitDir: string | null; onOpen
             <div className="section-head">
                <div className="section-head__text">
                   <h2 className="section-title">DLSS 5 setup</h2>
-                  <span className="section-meta">2-step install into your PrismShade kit</span>
+                  <span className="section-meta">2-step install into your Dazed kit</span>
                </div>
             </div>
 
@@ -199,9 +199,9 @@ export function Dlss({ kitDir, onOpenFrameGen }: { kitDir: string | null; onOpen
                   </div>
                   <p className="upscale-card__text">
                      DLSS5-Feeder by jlrouzies-fr (MIT). Downloaded from its GitHub release and verified against a pinned
-                     SHA-256. Nothing is bundled with PrismShade.
+                     SHA-256. Nothing is bundled with Dazed.
                   </p>
-                  {!kitDir ? <p className="upscale-card__text">Start PrismShade once so the kit folder exists, then install.</p> : null}
+                  {!kitDir ? <p className="upscale-card__text">Start Dazed once so the kit folder exists, then install.</p> : null}
                   <div className="upscale-card__footer">
                      {!ready ? (
                         <button className="button button--primary" type="button" disabled={busy !== ""} onClick={() => void run("Downloading DLSS 5", () => dlss5Download(kitDir), "Downloaded.")}>
@@ -213,7 +213,7 @@ export function Dlss({ kitDir, onOpenFrameGen }: { kitDir: string | null; onOpen
                      {ready && kitDir && !status.installed ? (
                         <button className="button button--primary" type="button" disabled={busy !== ""} onClick={() => void run("Installing", () => dlss5Install(kitDir), "Installed into the kit. Restart the overlay.")}>
                            {busy === "Installing" ? <span className="spinner" aria-hidden="true" /> : null}
-                           {busy === "Installing" ? "Installing…" : "Install to PrismShade"}
+                           {busy === "Installing" ? "Installing…" : "Install to Dazed"}
                         </button>
                      ) : null}
 

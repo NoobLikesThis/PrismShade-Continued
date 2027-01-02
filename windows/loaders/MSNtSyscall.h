@@ -14,7 +14,7 @@
 // Only the primitives the manual mapper needs are exposed here. Everything is
 // x64 Windows; the stub layout assumes the Windows x64 calling convention.
 
-namespace prismshade::windows::nt {
+namespace dazed::windows::nt {
 
 using NtStatus = LONG;
 
@@ -96,4 +96,4 @@ NtStatus NtResumeThread(HANDLE thread, PULONG previousCount);
 NtStatus NtGetContextThread(HANDLE thread, PCONTEXT context);
 NtStatus NtSetContextThread(HANDLE thread, PCONTEXT context);
 
-} // namespace prismshade::windows::nt
+} // namespace dazed::windows::nt

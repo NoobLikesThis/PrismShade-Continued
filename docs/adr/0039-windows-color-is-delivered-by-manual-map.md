@@ -14,7 +14,7 @@ Roblox, and no alternative loader is built. The same ADR's context paragraph
 notes that the remote-thread delivery is "what its anti-cheat is for" and that
 "the project's rules allow no alternative loader on failure."
 
-That decision is preserved for the *standard* path: `prismshade-injector.exe
+That decision is preserved for the *standard* path: `dazed-injector.exe
 {start|stop}` still uses the loader module's standard `LoadLibraryW`, as
 [ADR 0032](0032-windows-depth-test-uses-standard-loading-and-cpu-readback.md)
 requires. This ADR adds a *second* explicit delivery — manual map — for the
@@ -30,19 +30,19 @@ point. It is **not vendored** into the tree: the README requires provenance
 before reuse, the partner code uses obfuscated strings and MSVC-only CRT, and
 the repo's CMake cross-compiles with both MSVC and MinGW. The manual-map code
 in `windows/loaders/MSManualMap.{h,cpp}` is written in this repo's style,
-shares `namespace prismshade::windows`, `Handle<>` RAII, and the strict-
+shares `namespace dazed::windows`, `Handle<>` RAII, and the strict-
 warnings function.
 
 ## Decision
 
-- Add `manual` as a subcommand of `prismshade-injector.exe`. The documented
+- Add `manual` as a subcommand of `dazed-injector.exe`. The documented
   `start|stop` contract is unchanged and still uses the standard delivery.
   `manual` is a new, explicit delivery chosen by the caller, with its own
   preflight and its own contract.
 
 - `manual` reads the PE image, `VirtualAllocEx` at the preferred base, writes
   headers and sections, applies relocations, builds the normal and delay IATs
-  and runs TLS callbacks, and calls `prism_runtime_start` (or `stop`) by
+  and runs TLS callbacks, and calls `dazed_runtime_start` (or `stop`) by
   hijacking an existing target thread: `SuspendThread`, rewrite `Rip`/`Rcx`,
   `ResumeThread`, wait on a named event the entry sets, `SuspendThread`
   again, read `Rax`, restore context, `ResumeThread`. No `CreateRemoteThread`.
@@ -55,13 +55,13 @@ warnings function.
   The entry point (added below) opens that event and sets it before
   returning. The host waits on it with a bounded timeout.
 
-- `PrismShadeRuntime.dll` gains two exports:
-  - `prism_runtime_manual_begin(HANDLE completionEvent, DWORD* resultSlot)` —
+- `DazedRuntime.dll` gains two exports:
+  - `dazed_runtime_manual_begin(HANDLE completionEvent, DWORD* resultSlot)` —
     sets the module handle explicitly (bypassing the PEB module list that
-    `prism_runtime_start` would search), then calls `capture_start`.
-  - `prism_runtime_manual_end(HANDLE completionEvent)` — calls
+    `dazed_runtime_start` would search), then calls `capture_start`.
+  - `dazed_runtime_manual_end(HANDLE completionEvent)` — calls
     `capture_stop`.
-  - The existing `prism_runtime_start`/`prism_runtime_stop` are unchanged
+  - The existing `dazed_runtime_start`/`dazed_runtime_stop` are unchanged
     for the standard delivery; their `GetModuleHandleExW(... PIN ...)` call
     is now best-effort so a manually-mapped module (not in the PEB) does not
     fail the pin.

@@ -4,7 +4,7 @@
 #include <cstdlib>
 #include <limits>
 
-using namespace prismshade::windows;
+using namespace dazed::windows;
 
 static void require(bool condition, const char *message)
 {

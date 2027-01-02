@@ -30,7 +30,7 @@
 #include <string>
 #include "MSApiResolve.h"
 
-// Manual-map PE loader: maps PrismShadeRuntime.dll into the target process
+// Manual-map PE loader: maps DazedRuntime.dll into the target process
 // without calling LoadLibrary.  No new thread is created — an existing target
 // thread is hijacked for the duration of the entry call.
 //
@@ -50,7 +50,7 @@
 // Every memory, process and thread primitive goes through the direct-syscall
 // layer (MSNtSyscall.h) so user-mode hooks on ntdll never see the operation.
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 static DWORD64 probe_local_present_rva();
 
@@ -409,7 +409,7 @@ std::filesystem::path handoff_path(const wchar_t *name, DWORD pid)
    wchar_t folder[MAX_PATH]{};
    if (GetTempPathW(MAX_PATH, folder) == 0) return {};
    wchar_t file[MAX_PATH]{};
-   _snwprintf_s(file, MAX_PATH, _TRUNCATE, L"%lsprismshade-%ls-%lu.txt", folder, name,
+   _snwprintf_s(file, MAX_PATH, _TRUNCATE, L"%lsdazed-%ls-%lu.txt", folder, name,
       static_cast<unsigned long>(pid));
    return std::filesystem::path(file);
 }
@@ -679,13 +679,13 @@ static bool complete_om_relay(HANDLE process, DWORD64 bridge, std::uint64_t tram
    // trampoline that holds the displaced prologue instead of on the hook body.
    // Bytes patched, no stub code run - the one variable that separates "the
    // client ends on the patch" from "the client ends inside the hook".
-   if (GetEnvironmentVariableW(L"PRISMSHADE_SELF_JUMP", nullptr, 0) != 0) {
+   if (GetEnvironmentVariableW(L"DAZED_SELF_JUMP", nullptr, 0) != 0) {
       target = record.trampoline;
       log("MANUALMAP om relay: self-jump target=0x%llx (prologue only)\n",
          static_cast<unsigned long long>(target));
-   } else if (GetEnvironmentVariableW(L"PRISMSHADE_PRIVATE_TRAMPOLINE", nullptr, 0) == 0) {
+   } else if (GetEnvironmentVariableW(L"DAZED_PRIVATE_TRAMPOLINE", nullptr, 0) == 0) {
       // Shipped default: a target inside a loaded module's code section, not the
-      // mapper's private page.  PRISMSHADE_PRIVATE_TRAMPOLINE=1 restores the old
+      // mapper's private page.  DAZED_PRIVATE_TRAMPOLINE=1 restores the old
       // target for A/B.
       DWORD64 thunk = 0;
       DWORD64 cave = 0;
@@ -825,13 +825,13 @@ static bool complete_om_relay(HANDLE process, DWORD64 bridge, std::uint64_t tram
    write_remote(process, reinterpret_cast<void *>(bridge + ackAt), &ack, sizeof(ack));
    {
       wchar_t restoreText[16]{};
-      const DWORD holdMs = GetEnvironmentVariableW(L"PRISMSHADE_RESTORE_MS",
+      const DWORD holdMs = GetEnvironmentVariableW(L"DAZED_RESTORE_MS",
          restoreText, 16) > 0 ? static_cast<DWORD>(_wtoi(restoreText)) : 0;
       wchar_t idleText[16]{};
-      const DWORD idleMs = GetEnvironmentVariableW(L"PRISMSHADE_CYCLE_IDLE_MS",
+      const DWORD idleMs = GetEnvironmentVariableW(L"DAZED_CYCLE_IDLE_MS",
          idleText, 16) > 0 ? static_cast<DWORD>(_wtoi(idleText)) : 0;
       wchar_t cycleText[16]{};
-      const DWORD cycles = GetEnvironmentVariableW(L"PRISMSHADE_CYCLES",
+      const DWORD cycles = GetEnvironmentVariableW(L"DAZED_CYCLES",
          cycleText, 16) > 0 ? static_cast<DWORD>(_wtoi(cycleText)) : 1;
       if (holdMs > 0 && haveOriginal) {
          // The first window is closed here.  The cycle loop below only re-arms for
@@ -1490,7 +1490,7 @@ bool install_context_capture(HANDLE process, DWORD pid, DWORD64 bridgeBase)
    // word travels in the bridge page.  With it set the slot is still installed
    // and not sampled, which separates "the copy kills" from "the install kills".
    {
-      DWORD64 sampleOff = flag_file_present(L"prismshade-no-sample.flag") ? 1 : 0;
+      DWORD64 sampleOff = flag_file_present(L"dazed-no-sample.flag") ? 1 : 0;
       // 0x3D0, not 0x350.  The capture request occupies 0x330..0x35F and its
       // slot 4 (the PSSetShader entry) sits on 0x350, so the no-sample switch read
       // a live function pointer as "do not sample": om33=32132, held=2674,
@@ -1501,7 +1501,7 @@ bool install_context_capture(HANDLE process, DWORD pid, DWORD64 bridgeBase)
       if (sampleOff != 0) log("MANUALMAP no-sample armed\n");
       // Bare hook: the entry is called and does nothing beyond the client's own
       // call, so a run with the flip on and this set isolates the flip itself.
-      DWORD64 hookBare = flag_file_present(L"prismshade-hook-bare.flag") ? 1 : 0;
+      DWORD64 hookBare = flag_file_present(L"dazed-hook-bare.flag") ? 1 : 0;
       // 0x3E8, not 0x358.  The capture request starts at 0x330 and its slot 5
       // (the ClearDepthStencilView entry) lands on 0x358, so the bare-hook switch
       // shared a word with a live function pointer.  The stub read the pointer as
@@ -1514,7 +1514,7 @@ bool install_context_capture(HANDLE process, DWORD pid, DWORD64 bridgeBase)
       // Inline entry patch: the stub patches the real OMSetRenderTargets entry and
       // keeps its displaced bytes in the mapper's trampoline page, so no vtable
       // of the client's is touched at all.
-      DWORD64 inlineOm = flag_file_present(L"prismshade-inline-om.flag") ? 1 : 0;
+      DWORD64 inlineOm = flag_file_present(L"dazed-inline-om.flag") ? 1 : 0;
       WriteProcessMemory(process,
          reinterpret_cast<void *>(static_cast<std::uintptr_t>(bridgeBase)
             + ::psbridge::kBisectInlineOm),
@@ -1548,7 +1548,7 @@ bool install_context_capture(HANDLE process, DWORD pid, DWORD64 bridgeBase)
    // and nothing is written anywhere.  The no-flip run still took the client
    // down, so the next question is whether any of this host's writes does it or
    // whether the stub's own attach is enough on its own.
-   if (flag_file_present(L"prismshade-no-thunks.flag")) {
+   if (flag_file_present(L"dazed-no-thunks.flag")) {
       log("MANUALMAP capture probe-only context=0x%llx slot=0x%llx no-writes\n",
          static_cast<unsigned long long>(context),
          static_cast<unsigned long long>(original[kOMSetSlot]));
@@ -1563,7 +1563,7 @@ bool install_context_capture(HANDLE process, DWORD pid, DWORD64 bridgeBase)
    // from a cached pointer, so the clone buys nothing and the flip costs a
    // destabiised window.  The stub asks for this route by writing the flag file
    // the launcher drops in the kit folder.
-   if (flag_file_present(L"prismshade-om-patch.flag")) {
+   if (flag_file_present(L"dazed-om-patch.flag")) {
       log("MANUALMAP capture entry-patch route: no clone, no vptr flip slot=0x%llx\n",
          static_cast<unsigned long long>(original[kOMSetSlot]));
       return true;
@@ -1581,7 +1581,7 @@ bool install_context_capture(HANDLE process, DWORD pid, DWORD64 bridgeBase)
    // frames 415..625 at 1920x1080 from the same slots.  A call through a vtable
    // into the manually mapped image evidently does not survive this client, so
    // the cave is the default again and direct entry stays behind its flag.
-   const bool directEntry = flag_file_present(L"prismshade-direct-thunk.flag");
+   const bool directEntry = flag_file_present(L"dazed-direct-thunk.flag");
    if (directEntry) {
       thunk = hook;
       log("MANUALMAP capture direct-entry slot=0x%llx no-cave\n",
@@ -1652,8 +1652,8 @@ bool install_context_capture(HANDLE process, DWORD pid, DWORD64 bridgeBase)
    // pointer write and not anything the thunks do; if it dies anyway, the flip
    // is innocent and the capture has to come off the context vtable entirely.
    wchar_t noFlipText[8]{};
-   const bool noFlip = (GetEnvironmentVariableW(L"PRISMSHADE_NO_FLIP", noFlipText, 8) > 0
-      && noFlipText[0] == L'1') || flag_file_present(L"prismshade-no-flip.flag");
+   const bool noFlip = (GetEnvironmentVariableW(L"DAZED_NO_FLIP", noFlipText, 8) > 0
+      && noFlipText[0] == L'1') || flag_file_present(L"dazed-no-flip.flag");
    if (noFlip) {
       log("MANUALMAP capture clone-only context=0x%llx clone=0x%llx thunk=0x%llx thunk34=0x%llx no-flip\n",
          static_cast<unsigned long long>(context),
@@ -3012,9 +3012,9 @@ static int context_spy_all(HANDLE process, const DWORD64 *objects, std::size_t c
    return 0;
 }
 
-// The kit ships PrismShade's dxgi.dll beside injector.exe, so this process's own
+// The kit ships Dazed's dxgi.dll beside injector.exe, so this process's own
 // dxgi is the proxy, not the system module.  A Present offset measured here
-// therefore lands inside PrismShade and past the end of the client's image, where
+// therefore lands inside Dazed and past the end of the client's image, where
 // MinHook correctly refuses it as not executable.  A live swapchain object in
 // the target points at the real table, and its slot 8 begins with dxgi's
 // Present prologue, which is exactly what the scanner matches, so the address
@@ -3143,10 +3143,10 @@ static DWORD64 discover_remote_present(HANDLE process, DWORD pid, DWORD64 *swapc
 bool resolve_remote_hook_targets(DWORD pid, DWORD64 out[5])
 
 {
-   // The kit ships PrismShade's dxgi.dll next to injector.exe, and the loader
+   // The kit ships Dazed's dxgi.dll next to injector.exe, and the loader
    // searches the application directory before System32.  A probe built without
-   // this step takes its swapchain vtable from PrismShade, so every translated RVA
-   // is a PrismShade offset and the build-stamp check rejects all five targets.
+   // this step takes its swapchain vtable from Dazed, so every translated RVA
+   // is a Dazed offset and the build-stamp check rejects all five targets.
    // Loading System32's dxgi by absolute path first makes it the module d3d11
    // binds to, so the probe measures the build the client actually runs.
    wchar_t systemDirectory[MAX_PATH]{};
@@ -3165,7 +3165,7 @@ bool resolve_remote_hook_targets(DWORD pid, DWORD64 out[5])
    }
 
    const HINSTANCE instance = GetModuleHandleW(nullptr);
-   const wchar_t *className = L"PrismShadeHookProbe";
+   const wchar_t *className = L"DazedHookProbe";
    WNDCLASSW windowClass{};
    windowClass.lpfnWndProc = DefWindowProcW;
    windowClass.hInstance = instance;
@@ -3243,8 +3243,8 @@ bool resolve_remote_hook_targets(DWORD pid, DWORD64 out[5])
       }
    }
    // Present is taken from the target, never from the local probe: the probe's
-   // swapchain belongs to PrismShade when the kit's dxgi shadows System32, and a
-   // rebased PrismShade offset is not a valid system-dxgi address.
+   // swapchain belongs to Dazed when the kit's dxgi shadows System32, and a
+   // rebased Dazed offset is not a valid system-dxgi address.
    // Present's address is already derived above by rebasing the probe's slot 8
    // onto the target's own dxgi.  That derivation is only trusted when the
    // target serves the same sixteen bytes - the same module build, same
@@ -3338,7 +3338,7 @@ bool resolve_remote_hook_targets(DWORD pid, DWORD64 out[5])
             remoteStamp = remoteNt->FileHeader.TimeDateStamp;
             remoteSize = remoteNt->OptionalHeader.SizeOfImage;
          }
-         // The injector runs from the kit folder, which ships the PrismShade
+         // The injector runs from the kit folder, which ships the Dazed
          // proxy under the name dxgi.dll; GetModuleHandleW would describe that
          // proxy rather than the module the client maps.  The target loads
          // System32\dxgi.dll, so that file is the build to compare against.
@@ -3918,9 +3918,9 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
    if (!write_text_file(outDirectory / L"offsets.json", json))
       return fail(L"offsets.json could not be written");
 
-   std::string header = "// generated by prismshade-injector dump -- do not edit\n";
+   std::string header = "// generated by dazed-injector dump -- do not edit\n";
    header += "#pragma once\n\n#include <cstdint>\n\n";
-   header += "namespace prismshade::offsets {\n";
+   header += "namespace dazed::offsets {\n";
    header += "inline constexpr std::uint64_t ClientSize = " + hex_value(dump.clientSize) + ";\n";
    header += "inline constexpr std::uint32_t ClientStamp = " + hex_value(dump.clientTimestamp) + ";\n";
    header += "inline constexpr std::uint64_t ClientDllSize = " + hex_value(dump.clientDllSize) + ";\n";
@@ -3939,7 +3939,7 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
    header += "// Measured camera: client RVA -> VisualEngine*, and the view-matrix offset.\n";
    header += "inline constexpr std::uint64_t VisualEngineRva = " + hex_value(dump.visualEngineRva) + ";\n";
    header += "inline constexpr std::uint64_t VisualEngineViewMatrix = " + hex_value(dump.visualEngineViewMatrix) + ";\n";
-   header += "} // namespace prismshade::offsets\n";
+   header += "} // namespace dazed::offsets\n";
    if (!write_text_file(outDirectory / L"offsets.h", header))
       return fail(L"offsets.h could not be written");
 
@@ -4203,7 +4203,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // The shipped payload is sealed (tools/harden/seal.py): what sits on disk is
    // not a PE file, so no static reader gets its headers, sections or strings.
    // Unseal first, in memory, before any of the PE validation below.
-   if (!prismshade::windows::unseal_payload(image)) {
+   if (!dazed::windows::unseal_payload(image)) {
       log("MANUALMAP unseal-failed bytes=%llu\n",
          static_cast<unsigned long long>(image.size()));
       return false;
@@ -4562,7 +4562,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          // post-map block was losing that race (bench stage 78 = gate refused).
          {
             wchar_t stageText[8]{};
-            const DWORD stageGot = GetEnvironmentVariableW(L"PRISMSHADE_BODY_STAGE",
+            const DWORD stageGot = GetEnvironmentVariableW(L"DAZED_BODY_STAGE",
                stageText, 8);
             const long stageSel = stageGot > 0 ? _wtol(stageText) : 0;
             if (stageSel == 23 || stageSel == 24) {
@@ -4570,7 +4570,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
                // is patched, which is the shape the reference external uses and the
                // only one that survives a section-integrity scan.  The prologue
                // route stays as an opt-in for comparing the two.
-               DWORD64 wantInline = flag_file_present(L"prismshade-inline-om.flag") ? 1 : 0;
+               DWORD64 wantInline = flag_file_present(L"dazed-inline-om.flag") ? 1 : 0;
                if (!write_remote(process, bridge + ::psbridge::kBisectInlineOm, &wantInline,
                       sizeof(wantInline)))
                   log("MANUALMAP route early-write-failed\n");
@@ -4579,7 +4579,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
                      static_cast<unsigned long long>(wantInline));
                // Bisect: build the trampoline but arm no debug register, so a
                // death after stage 61 is the Dr1 arm and nothing else.
-               if (flag_file_present(L"prismshade-om-buildonly.flag")) {
+               if (flag_file_present(L"dazed-om-buildonly.flag")) {
                   DWORD64 buildOnly = 1;
                   if (!write_remote(process, bridge + 0x368, &buildOnly, sizeof(buildOnly)))
                      log("MANUALMAP om-buildonly-write-failed\n");
@@ -4589,22 +4589,22 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
                // Stop-early bisect: 1 = map and enter only, 2 = attach the context
                // and stop.  Written before dispatch, like the inline word.
                DWORD64 early = 0;
-               if (flag_file_present(L"prismshade-stop-after-map.flag")) early = 1;
-               else if (flag_file_present(L"prismshade-stop-after-attach.flag")) early = 2;
-               else if (flag_file_present(L"prismshade-stop-after-publish.flag")) early = 3;
-               else if (flag_file_present(L"prismshade-decode-only.flag")) early = 4;
+               if (flag_file_present(L"dazed-stop-after-map.flag")) early = 1;
+               else if (flag_file_present(L"dazed-stop-after-attach.flag")) early = 2;
+               else if (flag_file_present(L"dazed-stop-after-publish.flag")) early = 3;
+               else if (flag_file_present(L"dazed-decode-only.flag")) early = 4;
                // Inline write-patch route: trampoline plus a five-byte jump in the
                // entry, and no debug register anywhere.  This is the mechanism the
                // Present hook already proves on this image, pointed at the OM
                // entry; the Dr1 arm it replaces is what ended the 16:55 client.
-               if (flag_file_present(L"prismshade-om-patch.flag")) {
+               if (flag_file_present(L"dazed-om-patch.flag")) {
                   DWORD64 omPatch = 1;
                   if (!write_remote(process, bridge + 0x390, &omPatch, sizeof(omPatch)))
                      log("MANUALMAP om-patch-write-failed\n");
                   else
                      log("MANUALMAP om patch: entry will be patched, no Dr1\n");
                }
-                // Window mode: the patch is restored on a clock (PRISMSHADE_RESTORE_MS),
+                // Window mode: the patch is restored on a clock (DAZED_RESTORE_MS),
                 // the only shape that has ever survived the live client with a copy
                 // in it (2 s window: real depth, alive 258 s).  A standing patch ended
                 // the live session 1.8 s after the second relay landed (19:13 GUI run,
@@ -4613,7 +4613,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
                 // the copy, because slot 9 is never patched in this shape.
                 {
                    wchar_t restoreText[16]{};
-                   if (GetEnvironmentVariableW(L"PRISMSHADE_RESTORE_MS",
+                   if (GetEnvironmentVariableW(L"DAZED_RESTORE_MS",
                           restoreText, 16) > 0 && _wtoi(restoreText) > 0) {
                       DWORD64 windowMode = 1;
                       if (!write_remote(process, bridge + 0x3B8, &windowMode, sizeof(windowMode)))
@@ -4624,7 +4624,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
                 }
                 // Bisect: stop right before the trampoline copy, so a survivor
                 // proves the copy is the kill and a death puts it earlier.
-                if (flag_file_present(L"prismshade-om-stop-before-copy.flag")) {
+                if (flag_file_present(L"dazed-om-stop-before-copy.flag")) {
                    DWORD64 noCopy = 1;
                    if (!write_remote(process, bridge + 0x3B0, &noCopy, sizeof(noCopy)))
                       log("MANUALMAP om-stop-copy-write-failed\n");
@@ -4633,7 +4633,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
                 }
                 // Bisect: park the patch immediately before it flips the entry's
                 // page, so a death with this flag up can only belong to the build.
-                if (flag_file_present(L"prismshade-om-stop-before-write.flag")) {
+                if (flag_file_present(L"dazed-om-stop-before-write.flag")) {
                    DWORD64 parked = 1;
                    if (!write_remote(process, bridge + ::psbridge::kBisectParkBeforeWrite,
                          &parked, sizeof(parked)))
@@ -4643,7 +4643,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
                 }
                // No-trampoline route retired 19 Nov: the stub refuses it at stage 133
                // (zero records in every cell, fatal arm live).
-               if (flag_file_present(L"prismshade-om-notrampoline.flag")) {
+               if (flag_file_present(L"dazed-om-notrampoline.flag")) {
                   DWORD64 noTramp = 1;
                   if (!write_remote(process, bridge + ::psbridge::kBisectNoTrampoline,
                          &noTramp, sizeof(noTramp)))
@@ -4685,10 +4685,10 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // arg page, and a host built before the field existed left the stub reading
    // whatever occupied those bytes - which is exactly how the 21:12 run reached
    // stage 4 with the gate nominally off and died on the vtable write.
-   // The client's chain is owned by the kit's PrismShade dxgi proxy, and swapping
-   // a table PrismShade already swapped is the one thing that has crashed the
+   // The client's chain is owned by the kit's Dazed dxgi proxy, and swapping
+   // a table Dazed already swapped is the one thing that has crashed the
    // client.  Delivery (map + no touch) stays the default; the sampling route
-   // is opt-in until it is proven against a live PrismShade chain.
+   // is opt-in until it is proven against a live Dazed chain.
    argument.patchSwapchain = 0;
    // The reference scores depth candidates on every frame boundary.  The sky
    // cluster is an optimisation, not the policy, so this is on unless an
@@ -4696,7 +4696,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    argument.sampleOnPresent = 1;
    {
       wchar_t sampleText[8]{};
-      const DWORD sampleGot = GetEnvironmentVariableW(L"PRISMSHADE_SAMPLE_ON_PRESENT",
+      const DWORD sampleGot = GetEnvironmentVariableW(L"DAZED_SAMPLE_ON_PRESENT",
          sampleText, 8);
       if (sampleGot > 0 && sampleGot < 8 && sampleText[0] >= L'0' && sampleText[0] <= L'1')
          argument.sampleOnPresent = static_cast<DWORD>(sampleText[0] - L'0');
@@ -4705,7 +4705,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       // Runtime switch so one binary can prove the delivery (default, touches
       // nothing of the client's) and then exercise the hooks without a rebuild.
       wchar_t patchText[8]{};
-      const DWORD patchGot = GetEnvironmentVariableW(L"PRISMSHADE_PATCH_SWAPCHAIN",
+      const DWORD patchGot = GetEnvironmentVariableW(L"DAZED_PATCH_SWAPCHAIN",
          patchText, 8);
       if (patchGot > 0 && patchGot < 8 && patchText[0] >= L'0' && patchText[0] <= L'1')
          argument.patchSwapchain = static_cast<DWORD>(patchText[0] - L'0');
@@ -4717,29 +4717,29 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    argument.bringUp = g_bringUp ? 1U : 0U;
    // Bisect switch, read here because the target cannot walk its environment.
    // Present only.  The context's Draw slots cannot be translated from this
-   // process: the kit's PrismShade dxgi is what this process loads, so the probe's
-   // context vtable entries all belong to PrismShade and MinHook rejects them as
+   // process: the kit's Dazed dxgi is what this process loads, so the probe's
+   // context vtable entries all belong to Dazed and MinHook rejects them as
    // not executable (observed: entry result 107 = 100 + MH_ERROR_NOT_EXECUTABLE).
    // Depth is sampled from the render targets bound at Present instead, which
    // needs no Draw hook at all.
    argument.hookLimit = 1;
    {
       wchar_t limitText[16]{};
-      const DWORD limitGot = GetEnvironmentVariableW(L"PRISMSHADE_HOOK_LIMIT", limitText, 16);
+      const DWORD limitGot = GetEnvironmentVariableW(L"DAZED_HOOK_LIMIT", limitText, 16);
       if (limitGot > 0 && limitGot < 16 && limitText[0] >= L'0' && limitText[0] <= L'5')
          argument.hookLimit = static_cast<DWORD>(limitText[0] - L'0');
    }
    argument.stopStage = 0;
    {
       wchar_t stopText[16]{};
-      const DWORD stopGot = GetEnvironmentVariableW(L"PRISMSHADE_STOP_STAGE", stopText, 16);
+      const DWORD stopGot = GetEnvironmentVariableW(L"DAZED_STOP_STAGE", stopText, 16);
       if (stopGot > 0 && stopGot < 16 && stopText[0] >= L'0' && stopText[0] <= L'9')
          argument.stopStage = static_cast<DWORD>(stopText[0] - L'0');
    }
    argument.bodyStage = 4;
    {
       wchar_t bodyText[16]{};
-      const DWORD bodyGot = GetEnvironmentVariableW(L"PRISMSHADE_BODY_STAGE", bodyText, 16);
+      const DWORD bodyGot = GetEnvironmentVariableW(L"DAZED_BODY_STAGE", bodyText, 16);
       // 9 is the stub's dry run: decode and range-check the patch, write nothing.
       // 1..24, not 1..15.  The upper bound was written when the body stages
       // stopped at 9, and it silently discarded every external stage: 24 became
@@ -4800,14 +4800,14 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       static_cast<unsigned long long>(argument.hookTargets[0]),
       static_cast<unsigned long long>(argument.hookTargets[1]),
       static_cast<unsigned long long>(argument.hookTargets[2]));
-   // Offsets from `prismshade-injector.exe dump`.  Nothing is taken from the
+   // Offsets from `dazed-injector.exe dump`.  Nothing is taken from the
    // file unless the running client matches the recorded build, so a stale dump
    // is refused instead of applied to a build whose layout moved.
    OffsetDump loadedOffsets{};
    bool offsetsActive = false;
    {
       wchar_t offsetsPath[MAX_PATH * 2]{};
-      const DWORD offsetsLength = GetEnvironmentVariableW(L"PRISMSHADE_OFFSETS",
+      const DWORD offsetsLength = GetEnvironmentVariableW(L"DAZED_OFFSETS",
          offsetsPath, MAX_PATH * 2);
       if (offsetsLength > 0 && offsetsLength < MAX_PATH * 2) {
          std::wstring offsetsError;
@@ -4855,7 +4855,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // Feed mode: the detour publishes from inside, the host completes only the
    // trampoline and the jump.  No swapchain scan, no pre-emptive protect, and the
    // trampoline is an absolute-jump page so nothing has to sit near dxgi.
-   const bool feedOnly = env_flag(L"PRISMSHADE_FEED_ONLY");
+   const bool feedOnly = env_flag(L"DAZED_FEED_ONLY");
    if (start && argument.hookTargets[0] != 0) {
       const DWORD64 present = argument.hookTargets[0];
       const DWORD64 anchor = present & ~static_cast<DWORD64>(0xFFFF);
@@ -4867,7 +4867,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       // allocation with no address hint and takes whatever the target hands back.
       const bool absoluteOnly = feedOnly
          || ((argument.bodyStage == 23 || argument.bodyStage == 24)
-             && flag_file_present(L"prismshade-om-patch.flag"));
+             && flag_file_present(L"dazed-om-patch.flag"));
       if (absoluteOnly) {
          // Writable only.  The runtime fills this page and then promotes it to
          // execute-read itself, so a fresh RWX allocation never exists inside a
@@ -4993,7 +4993,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          }
       }
       wchar_t indexText[8]{};
-      if (GetEnvironmentVariableW(L"PRISMSHADE_SWAPCHAIN_INDEX", indexText, 8) > 0
+      if (GetEnvironmentVariableW(L"DAZED_SWAPCHAIN_INDEX", indexText, 8) > 0
           && indexText[0] >= L'0' && indexText[0] < L'0' + 8)
          chosen = static_cast<std::size_t>(indexText[0] - L'0');
       argument.swapchainObject = chosen < hitCount ? swapchainHits[chosen] : 0;
@@ -5010,7 +5010,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       // One page per session.  The doc's patch budget is one site per window;
       // two protection flips is the fastest death in the log (11.1 s against the
       // documented 115 s), so the second page is opt-in only.
-      if (chosen < hitCount && GetEnvironmentVariableW(L"PRISMSHADE_CHAIN_PAGE", nullptr, 0) != 0) {
+      if (chosen < hitCount && GetEnvironmentVariableW(L"DAZED_CHAIN_PAGE", nullptr, 0) != 0) {
          make_code_writable(process, slotHits[chosen], "chain-present-page");
       }
       // The scan only sees a table whose Present slot lands in dxgi, and on a
@@ -5018,7 +5018,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       // An operator who already knows the object - from an offset dump, or from
       // a bench target that names it - supplies it here and skips the scan.
       wchar_t objectText[32]{};
-      if (GetEnvironmentVariableW(L"PRISMSHADE_SWAPCHAIN_OBJECT", objectText, 32) > 0
+      if (GetEnvironmentVariableW(L"DAZED_SWAPCHAIN_OBJECT", objectText, 32) > 0
           && objectText[0] != L'\0') {
          const DWORD64 supplied = static_cast<DWORD64>(_wcstoui64(objectText, nullptr, 16));
          if (supplied != 0) {
@@ -5032,7 +5032,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // target is set, so it is the last useful interception surface.
    {
       wchar_t contextMode[8]{};
-      if (GetEnvironmentVariableW(L"PRISMSHADE_CONTEXT_SPY", contextMode, 8) > 0
+      if (GetEnvironmentVariableW(L"DAZED_CONTEXT_SPY", contextMode, 8) > 0
           && argument.hookTargets[1] != 0 && argument.hookTargets[2] != 0) {
          const std::uintptr_t d3d11Base = remote_module_base(targetPid, L"d3d11.dll");
          if (d3d11Base == 0) {
@@ -5069,7 +5069,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // Measurement pass: no mapping, and the table swap is restored afterwards.
    {
       wchar_t spy[8]{};
-      if (GetEnvironmentVariableW(L"PRISMSHADE_WRAPPER_SPY", spy, 8) > 0
+      if (GetEnvironmentVariableW(L"DAZED_WRAPPER_SPY", spy, 8) > 0
           && argument.swapchainObject != 0) {
          const std::uintptr_t gameBase = remote_module_base(targetPid, L"RobloxPlayerBeta.dll");
          if (gameBase == 0) {
@@ -5135,7 +5135,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // Read-only wrapper recon: no mapping, no hook, the client keeps running.
    {
       wchar_t wrapperScan[8]{};
-      if (GetEnvironmentVariableW(L"PRISMSHADE_WRAPPER_SCAN", wrapperScan, 8) > 0
+      if (GetEnvironmentVariableW(L"DAZED_WRAPPER_SCAN", wrapperScan, 8) > 0
           && argument.swapchainObject != 0) {
          const std::uintptr_t gameBase = remote_module_base(targetPid, L"RobloxPlayerBeta.dll");
          if (gameBase == 0) {
@@ -5184,7 +5184,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    }
    {
       wchar_t scanOnly[8]{};
-      if (GetEnvironmentVariableW(L"PRISMSHADE_SCAN_ONLY", scanOnly, 8) > 0) {
+      if (GetEnvironmentVariableW(L"DAZED_SCAN_ONLY", scanOnly, 8) > 0) {
          log("MANUALMAP scan-only stop\n");
          return false;
       }
@@ -5299,7 +5299,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          // The scan reads gigabytes of the client's heap.  It is off by default: the
          // sessions that ran it died young even with nothing installed.
          wchar_t scanMode[8]{};
-         const bool wantScan = GetEnvironmentVariableW(L"PRISMSHADE_SCAN_CONTEXT", scanMode, 8) > 0;
+         const bool wantScan = GetEnvironmentVariableW(L"DAZED_SCAN_CONTEXT", scanMode, 8) > 0;
          const DWORD64 clientD3d11 = wantScan
             ? remote_module_base(targetPid, L"d3d11.dll") : 0;
          if (clientD3d11 != 0) {
@@ -5492,7 +5492,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       }
       const std::size_t tailRoom = sizeof(entryStub) - tailAt;
       wchar_t tailMode[16]{};
-      const DWORD tailGot = GetEnvironmentVariableW(L"PRISMSHADE_ENTRY_TAIL", tailMode, 16);
+      const DWORD tailGot = GetEnvironmentVariableW(L"DAZED_ENTRY_TAIL", tailMode, 16);
       // Default is the park.  Measured 19 Nov on the bench, one variable per
       // cell, all with the blob's breadcrumb in the control page:
       //   return tail  the delivery worker resumes the pool loop and a pool
@@ -5596,7 +5596,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       // call; NOPing it is found by pattern so no offset can drift.  Every run
       // that executed CRT init died, so the init is worth isolating from the
       // export, which does nothing at stage 6 but return.
-      if (GetEnvironmentVariableW(L"PRISMSHADE_NO_CRT", nullptr, 0) > 0) {
+      if (GetEnvironmentVariableW(L"DAZED_NO_CRT", nullptr, 0) > 0) {
          for (std::size_t index = 10; index + 1 < sizeof(entryStub); ++index) {
             // `mov rax, imm64` is 48 B8 plus eight bytes; the CRT call is the two
             // bytes right after it.  Requiring the mov keeps an address whose
@@ -5695,7 +5695,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          log("MANUALMAP stub-write-failed error=%lu\n", GetLastError());
       } else if (!build_entry_wrapper(process, ownStub, fakePage, &markedEntry)) {
          log("MANUALMAP wrapper-write-failed error=%lu\n", GetLastError());
-      } else if (GetEnvironmentVariableW(L"PRISMSHADE_NO_ENTRY", nullptr, 0) > 0) {
+      } else if (GetEnvironmentVariableW(L"DAZED_NO_ENTRY", nullptr, 0) > 0) {
          log("MANUALMAP entry-skipped map-only=1\n");
       } else if (dispatch_via_thread_pool(process, targetPid,
                     reinterpret_cast<void *>(markedEntry),
@@ -5735,7 +5735,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // Bisect: the image is in the target and nothing has been called in it.  If a
    // client survives this, the map is safe and only the entry is fatal; if it
    // dies here, the mapped image itself is what the client reacts to.
-   if (GetEnvironmentVariableW(L"PRISMSHADE_NO_ENTRY", nullptr, 0) > 0) {
+   if (GetEnvironmentVariableW(L"DAZED_NO_ENTRY", nullptr, 0) > 0) {
       log("MANUALMAP map-only return=1\n");
       return true;
    }
@@ -5833,13 +5833,13 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       }
       const ULONGLONG now = GetTickCount64();
       // Timed release: five seconds after the entry starts, the valve opens.
-      // Opt-in (PRISMSHADE_RELEASE_WORKER): with the park tail the release is
+      // Opt-in (DAZED_RELEASE_WORKER): with the park tail the release is
       // the measured death - waking the worker sends it into the pool loop the
       // return cells died in.  Kept for bisecting the hold on a live client.
       wchar_t releaseWanted[8]{};
       if (releaseEvent != nullptr && started && !released
           && now - startedAt >= 5000
-          && GetEnvironmentVariableW(L"PRISMSHADE_RELEASE_WORKER",
+          && GetEnvironmentVariableW(L"DAZED_RELEASE_WORKER",
              releaseWanted, 8) > 0) {
          released = true;
          SetEvent(releaseEvent);
@@ -5906,7 +5906,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
     // thing the mapper writes into the target after a clean entry, so a run
     // without it separates a fatal blank from a fatal entry.
     const bool blankHeaders =
-       GetEnvironmentVariableW(L"PRISMSHADE_KEEP_HEADERS", nullptr, 0) == 0;
+       GetEnvironmentVariableW(L"DAZED_KEEP_HEADERS", nullptr, 0) == 0;
     log("MANUALMAP headers blank=%u base=%p\n", blankHeaders ? 1UL : 0UL,
        reinterpret_cast<void *>(static_cast<std::uintptr_t>(argument.imageBase)));
     if (argument.imageBase != 0 && blankHeaders) {
@@ -6221,7 +6221,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
                         // That question is answered - no slot held it - so the
                         // sweep is off unless a run asks for it by name.
                         const bool slotScan =
-                           GetEnvironmentVariableW(L"PRISMSHADE_FAULT_SLOT_SCAN",
+                           GetEnvironmentVariableW(L"DAZED_FAULT_SLOT_SCAN",
                               nullptr, 0) != 0;
                         if (!slotScan)
                            log("MANUALMAP fault-slot-scan disabled\n");
@@ -6411,7 +6411,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // and its cave thunk are not written at all.  The probe-only run published a
    // viewport and then died, so this removes the last two writes this host makes
    // into the client and leaves only the stub's own bring-up.
-   const bool cloneSkipped = flag_file_present(L"prismshade-no-clone.flag");
+   const bool cloneSkipped = flag_file_present(L"dazed-no-clone.flag");
    if (cloneSkipped)
       log("MANUALMAP clone-skipped object=0x%llx no-writes\n",
          static_cast<unsigned long long>(argument.swapchainObject));
@@ -6427,9 +6427,9 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // into a private page, points one slot at a thunk that lives in a code cave of
    // an already-loaded module, and flips the object's vptr from outside.  That is
    // install_context_capture, so it is the default now; the prologue route stays
-   // available behind prismshade-inline-om.flag for comparing the two.
+   // available behind dazed-inline-om.flag for comparing the two.
    const bool inlineOm = (argument.bodyStage == 23 || argument.bodyStage == 24)
-      && flag_file_present(L"prismshade-inline-om.flag");
+      && flag_file_present(L"dazed-inline-om.flag");
    if (inlineOm) {
       log("MANUALMAP inline-om route: capture install skipped, entry patched by the stub\n");
       // The word lived inside install_context_capture, which this route skips, so
@@ -6814,7 +6814,7 @@ bool manual_map_rehunt(DWORD pid, DWORD waitMs)
 
    // The producer publishes its detour when it runs; wait for that before anything.
    wchar_t name[96]{};
-   swprintf_s(name, L"Local\\PrismShadeRehunt-%lu", static_cast<unsigned long>(pid));
+   swprintf_s(name, L"Local\\DazedRehunt-%lu", static_cast<unsigned long>(pid));
    HANDLE section = nullptr;
    for (int attempt = 0; attempt < 40 && section == nullptr; ++attempt) {
       section = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
@@ -6885,7 +6885,7 @@ bool manual_map_arm_break(DWORD pid, DWORD waitMs)
    if (!process) { log("MANUALMAP arm open-failed pid=%lu\n", pid); return false; }
 
    wchar_t name[96]{};
-   swprintf_s(name, L"Local\\PrismShadeBreak-%lu", static_cast<unsigned long>(pid));
+   swprintf_s(name, L"Local\\DazedBreak-%lu", static_cast<unsigned long>(pid));
    HANDLE section = nullptr;
    for (int attempt = 0; attempt < 60 && section == nullptr; ++attempt) {
       section = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
@@ -7327,7 +7327,7 @@ static void deliver_visual_engine_rva(HANDLE process, std::uint8_t *bridge, DWOR
 {
    if (process == nullptr || bridge == nullptr) return;
    wchar_t offsetsPath[MAX_PATH * 2]{};
-   const DWORD length = GetEnvironmentVariableW(L"PRISMSHADE_OFFSETS",
+   const DWORD length = GetEnvironmentVariableW(L"DAZED_OFFSETS",
       offsetsPath, MAX_PATH * 2);
    if (length == 0 || length >= MAX_PATH * 2) return;
    OffsetDump loaded{};
@@ -7352,7 +7352,7 @@ static void deliver_visual_engine_rva(HANDLE process, std::uint8_t *bridge, DWOR
 bool manual_map_bringup_stub(DWORD pid)
 {
    wchar_t bringText[8]{};
-   const DWORD bringGot = GetEnvironmentVariableW(L"PRISMSHADE_BRINGUP", bringText, 8);
+   const DWORD bringGot = GetEnvironmentVariableW(L"DAZED_BRINGUP", bringText, 8);
    if (bringGot == 0 || bringText[0] != L'1') return false;
    Handle process(nt::open_process(pid, PROCESS_VM_OPERATION | PROCESS_VM_READ
       | PROCESS_VM_WRITE | PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION));
@@ -7952,7 +7952,7 @@ bool manual_map_disguised(DWORD pid, const std::filesystem::path &stubPath,
 // is the same file the client maps, so base + rva is the client's Present.
 //
 // The measurement is only valid when Present is inside the dxgi just loaded.  A
-// PrismShade proxy sitting beside the injector can own the probe chain's vtable
+// Dazed proxy sitting beside the injector can own the probe chain's vtable
 // instead, and its offset means nothing in the client's dxgi: the scan below
 // would then match nothing.  Refuse the probe rather than write a hook at an
 // address that happens to hold some other code.
@@ -7978,7 +7978,7 @@ static DWORD64 probe_local_present_rva()
    WNDCLASSW windowClass{};
    windowClass.lpfnWndProc = DefWindowProcW;
    windowClass.hInstance = GetModuleHandleW(nullptr);
-   windowClass.lpszClassName = L"PrismShadePresentProbe";
+   windowClass.lpszClassName = L"DazedPresentProbe";
    RegisterClassW(&windowClass);
    HWND window = CreateWindowW(windowClass.lpszClassName, L"", WS_OVERLAPPED, 0, 0, 32, 32,
       nullptr, nullptr, windowClass.hInstance, nullptr);
@@ -8034,7 +8034,7 @@ static DWORD64 probe_local_present_rva()
          // Present.  Measure it in a copy of this exe placed where no dxgi lies
          // beside it, and read the RVA back from a file.
          wchar_t child[4]{};
-         if (GetEnvironmentVariableW(L"PRISMSHADE_PRESENT_PROBE_CHILD", child, 4) == 0) {
+         if (GetEnvironmentVariableW(L"DAZED_PRESENT_PROBE_CHILD", child, 4) == 0) {
             wchar_t exe[MAX_PATH]{};
             wchar_t temp[MAX_PATH]{};
             if (GetModuleFileNameW(nullptr, exe, MAX_PATH) != 0
@@ -8052,7 +8052,7 @@ static DWORD64 probe_local_present_rva()
                   }
                }
                DeleteFileW(result.c_str());
-               SetEnvironmentVariableW(L"PRISMSHADE_PRESENT_PROBE_CHILD", L"1");
+               SetEnvironmentVariableW(L"DAZED_PRESENT_PROBE_CHILD", L"1");
                STARTUPINFOW startup{};
                startup.cb = sizeof(startup);
                PROCESS_INFORMATION process{};
@@ -8063,7 +8063,7 @@ static DWORD64 probe_local_present_rva()
                   CloseHandle(process.hThread);
                   CloseHandle(process.hProcess);
                }
-               SetEnvironmentVariableW(L"PRISMSHADE_PRESENT_PROBE_CHILD", nullptr);
+               SetEnvironmentVariableW(L"DAZED_PRESENT_PROBE_CHILD", nullptr);
                HANDLE file = CreateFileW(result.c_str(), GENERIC_READ, FILE_SHARE_READ,
                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
                if (file != INVALID_HANDLE_VALUE) {
@@ -8111,7 +8111,7 @@ static std::size_t find_present_tables(HANDLE process, DWORD pid,
       log("PATCHOM present rva=0 tables=0 no-client-dxgi\n");
       return 0;
    }
-   // The probe can be blinded by the kit's PrismShade dxgi loaded beside the
+   // The probe can be blinded by the kit's Dazed dxgi loaded beside the
    // injector.  The scan itself is exact, so trying the RVAs measured on this
    // machine's dxgi builds is safe: a wrong value matches no table and writes
    // nothing.
@@ -8638,7 +8638,7 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    // Bring-up isolation: a run can arm one hook at a time so a fault is named.
    wchar_t isolate[8]{};
    const bool skipPresent =
-      GetEnvironmentVariableW(L"PRISMSHADE_SKIP_PRESENT", isolate, 8) != 0;
+      GetEnvironmentVariableW(L"DAZED_SKIP_PRESENT", isolate, 8) != 0;
    const bool havePresentHook = !skipPresent && find_export_rva(
       laidOut.data(), laidOut.size(), nt, "DxCachePresentHook", presentHookRva);
    if (havePresentHook) {
@@ -8647,7 +8647,7 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       log("PATCHOM present export-missing\n");
    }
    DWORD rsHookRva = 0;
-   const bool skipRsView = GetEnvironmentVariableW(L"PRISMSHADE_SKIP_RSVIEW", isolate, 8) != 0;
+   const bool skipRsView = GetEnvironmentVariableW(L"DAZED_SKIP_RSVIEW", isolate, 8) != 0;
    const bool haveRsHook = !skipRsView && find_export_rva(
       laidOut.data(), laidOut.size(), nt, "DxCacheRsSetViewports", rsHookRva);
    DWORD psHookRva = 0;
@@ -8781,7 +8781,7 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       }
    }
    wchar_t skipOmText[8]{};
-   const bool skipOmEnv = GetEnvironmentVariableW(L"PRISMSHADE_SKIP_OM", skipOmText, 8) != 0;
+   const bool skipOmEnv = GetEnvironmentVariableW(L"DAZED_SKIP_OM", skipOmText, 8) != 0;
    const bool skipOm = alreadyPatched || skipOmEnv;
    DWORD old = 0;
    if (!skipOm && !VirtualProtectEx(process.get(), reinterpret_cast<void *>(slotAddress),
@@ -8954,9 +8954,9 @@ bool manual_map_progress_address(DWORD pid, std::uintptr_t *address)
    return true;
 }
 
-} // namespace prismshade::windows
+} // namespace dazed::windows
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 bool manual_map_rearm_clear(DWORD pid)
 {
@@ -9038,4 +9038,4 @@ void manual_map_clear_detection()
    g_detectionTriggered = false;
 }
 
-}   // namespace prismshade::windows
+}   // namespace dazed::windows

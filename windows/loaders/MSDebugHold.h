@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // Holds a debug object on a live process for a bounded time, pumping the debug
 // events so the target keeps running, and releases it at the end.
@@ -16,4 +16,4 @@ namespace prismshade::windows {
 // kill-on-exit off so releasing it cannot end the target.
 bool debug_hold(std::uint32_t pid, unsigned long milliseconds);
 
-} // namespace prismshade::windows
+} // namespace dazed::windows

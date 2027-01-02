@@ -102,7 +102,7 @@ int wmain(int argc, wchar_t **argv)
    }
    printf("alloc base=0x%llx size=0x1000\n", (unsigned long long)base);
 
-   const char pattern[] = "prismshade kernel round trip";
+   const char pattern[] = "dazed kernel round trip";
    if (!psd_write(provider, GetCurrentProcessId(), base, pattern, (DWORD)sizeof(pattern))) {
       fwprintf(stderr, L"write failed (error %lu)\n", GetLastError());
       CloseHandle(provider);

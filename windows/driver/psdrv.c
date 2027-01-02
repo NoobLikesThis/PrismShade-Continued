@@ -1,4 +1,4 @@
-// Kernel memory provider for PrismShade's manual mapper.
+// Kernel memory provider for Dazed's manual mapper.
 //
 // Hyperion is a user-mode component.  The injected payload can be mapped from
 // ring 0 with the four Zw memory primitives below, and its user-mode layer never

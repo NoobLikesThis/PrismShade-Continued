@@ -1,10 +1,10 @@
-PrismShade third-party notices
+Dazed third-party notices
 ==============================
 
-This folder ships with PrismShade in the installer and the launcher payload.
+This folder ships with Dazed in the installer and the launcher payload.
 It contains the license texts and notices for the bundled components:
 
-- PrismShade-LICENSE.txt       PrismShade project license (proprietary; see LICENSE)
+- Dazed-LICENSE.txt       Dazed project license (proprietary; see LICENSE)
 - FX-Compiler-LICENSE.md       FX effect compiler, BSD-3-Clause (Patrick Mours)
 - ImGui-LICENSE.txt            Dear ImGui, MIT License (Omar Cornut)
 - MinHook-LICENSE.txt          MinHook, BSD-2-Clause (Tsuda Kageyu)
@@ -14,4 +14,4 @@ It contains the license texts and notices for the bundled components:
 - Roboto-LICENSE.txt           Roboto font, Apache License 2.0
 
 Community shader packs are installed separately and are not redistributed with
-PrismShade.
+Dazed.

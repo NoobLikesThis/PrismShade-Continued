@@ -1,6 +1,6 @@
 #include "MSSkyCluster.h"
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 void SkyCluster::reset()
 {

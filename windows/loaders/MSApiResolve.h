@@ -15,7 +15,7 @@
 
 #include <cstdint>
 
-namespace prismshade::windows::api {
+namespace dazed::windows::api {
 
 inline std::uint32_t fnv1a(const char *text)
 {
@@ -93,10 +93,10 @@ inline BOOL WINAPI virtual_free_ex(HANDLE process, LPVOID address, SIZE_T size, 
    return fn != nullptr ? fn(process, address, size, type) : FALSE;
 }
 
-} // namespace prismshade::windows::api
+} // namespace dazed::windows::api
 
-#define VirtualAllocEx prismshade::windows::api::virtual_alloc_ex
-#define WriteProcessMemory prismshade::windows::api::write_process_memory
-#define CreateRemoteThread prismshade::windows::api::create_remote_thread
-#define VirtualProtectEx prismshade::windows::api::virtual_protect_ex
-#define VirtualFreeEx prismshade::windows::api::virtual_free_ex
+#define VirtualAllocEx dazed::windows::api::virtual_alloc_ex
+#define WriteProcessMemory dazed::windows::api::write_process_memory
+#define CreateRemoteThread dazed::windows::api::create_remote_thread
+#define VirtualProtectEx dazed::windows::api::virtual_protect_ex
+#define VirtualFreeEx dazed::windows::api::virtual_free_ex

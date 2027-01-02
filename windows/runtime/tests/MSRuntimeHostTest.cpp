@@ -1,4 +1,4 @@
-// Host-level check for the runtime bridge: loads PrismShadeRuntime.dll, lets
+// Host-level check for the runtime bridge: loads DazedRuntime.dll, lets
 // its Present detour run, and confirms the engine built its effects inside the
 // host. No Roblox, no local dxgi, no remote injection.
 
@@ -41,7 +41,7 @@ bool create_device(ComPtr<ID3D11Device> &device, ComPtr<ID3D11DeviceContext> &co
 
 int main(int argc, char **argv) {
    if (argc < 3) {
-      std::printf("usage: prismshade_runtime_host_test <PrismShadeRuntime.dll> <PrismShade.addon>\n");
+      std::printf("usage: dazed_runtime_host_test <DazedRuntime.dll> <Dazed.addon>\n");
       return 1;
    }
 
@@ -76,7 +76,7 @@ int main(int argc, char **argv) {
    }
 
    {
-      std::ofstream config(directory / "PrismShadeEngine.ini", std::ios::trunc);
+      std::ofstream config(directory / "DazedEngine.ini", std::ios::trunc);
       config << "[GENERAL]\nEffectSearchPaths=.\\test-shaders\\Shaders\\**\n";
       config << "TextureSearchPaths=.\\test-shaders\\Textures\\**\n";
       config << "PresetPath=.\\runtime-preset.ini\n[INPUT]\nKeyOverlay=36,0,0,0\n";
@@ -90,17 +90,17 @@ int main(int argc, char **argv) {
    }
 
    std::error_code code;
-   std::filesystem::copy_file(argv[2], directory / "PrismShade.addon",
+   std::filesystem::copy_file(argv[2], directory / "Dazed.addon",
                               std::filesystem::copy_options::overwrite_existing, code);
 
    HINSTANCE instance = GetModuleHandleW(nullptr);
    WNDCLASSW window_class = {};
    window_class.lpfnWndProc = test_window_proc;
    window_class.hInstance = instance;
-   window_class.lpszClassName = L"PrismShadeRuntimeHostTest";
+   window_class.lpszClassName = L"DazedRuntimeHostTest";
    RegisterClassW(&window_class);
 
-   HWND window = CreateWindowExW(0, window_class.lpszClassName, L"PrismShade runtime test", WS_OVERLAPPEDWINDOW,
+   HWND window = CreateWindowExW(0, window_class.lpszClassName, L"Dazed runtime test", WS_OVERLAPPEDWINDOW,
                                  0, 0, 640, 360, nullptr, nullptr, instance, nullptr);
 
    if (window == nullptr) {
@@ -176,7 +176,7 @@ int main(int argc, char **argv) {
 
    wchar_t folder[MAX_PATH] = {};
    GetTempPathW(MAX_PATH, folder);
-   std::filesystem::path log = std::filesystem::path(folder) / "prismshade-runtime-effects.txt";
+   std::filesystem::path log = std::filesystem::path(folder) / "dazed-runtime-effects.txt";
    std::ifstream input(log);
    std::string line;
 
@@ -184,8 +184,8 @@ int main(int argc, char **argv) {
       std::printf("%s\n", line.c_str());
    }
 
-   const bool loaded = std::filesystem::exists(directory / "PrismShade.addon")
-      && GetModuleHandleW(L"PrismShade.addon") != nullptr;
+   const bool loaded = std::filesystem::exists(directory / "Dazed.addon")
+      && GetModuleHandleW(L"Dazed.addon") != nullptr;
 
    DestroyWindow(window);
    UnregisterClassW(window_class.lpszClassName, instance);

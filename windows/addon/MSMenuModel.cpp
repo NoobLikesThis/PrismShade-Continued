@@ -9,7 +9,7 @@
 #include <system_error>
 #include <unordered_set>
 
-namespace prismshade::menu {
+namespace dazed::menu {
 
 const std::vector<std::uint64_t> &EffectList::update(const std::string &preset,
                                                      const std::vector<TechniqueEntry> &techniques)
@@ -154,12 +154,12 @@ std::string empty_notice(const EmptyState &state)
    }
 
    if (state.technique_count == 0) {
-      return "PrismShade found no effects. Put .fx files in its effect search paths (Settings in PrismShade's own "
+      return "Dazed found no effects. Put .fx files in its effect search paths (Settings in Dazed's own "
              "menu), then reload effects there.";
    }
 
    return "This preset turns no effects on. Add one below, from the " + std::to_string(state.technique_count)
-      + " effects PrismShade loaded.";
+      + " effects Dazed loaded.";
 }
 
 std::string escaped_units(std::string_view units)
@@ -191,9 +191,9 @@ std::string float_format(float step, std::string_view units)
 
 namespace {
 
-// Effects such as qUINT mark ranged values "drag", which PrismShade draws as a
+// Effects such as qUINT mark ranged values "drag", which Dazed draws as a
 // number box without a slider bar. With the preference on, a drag with both
-// limits is drawn as PrismShade's slider with step buttons instead.
+// limits is drawn as Dazed's slider with step buttons instead.
 bool drag_shows_as_slider(const UniformAnnotations &annotations, bool drag_as_slider)
 {
    bool is_drag = annotations.ui_type == "drag";
@@ -1027,8 +1027,8 @@ EngineStatus engine_status(const EngineSummary &summary)
    if (summary.technique_count == 0) {
       status.light = EngineLight::loading;
       status.label = "Loading effects";
-      status.detail = "Waiting for PrismShade";
-      status.tooltip = "PrismShade is compiling its effect library, or found no effects in its search paths.";
+      status.detail = "Waiting for Dazed";
+      status.tooltip = "Dazed is compiling its effect library, or found no effects in its search paths.";
    } else if (!summary.effects_enabled) {
       status.light = EngineLight::off;
       status.label = "Effects off";
@@ -1073,7 +1073,7 @@ std::string depth_notice(DepthSource source)
 {
    switch (source) {
       case DepthSource::none:
-         return "No scene depth is available. Color effects still work. Open PrismShade → Diagnostics → Depth health for the exact cause and fix.";
+         return "No scene depth is available. Color effects still work. Open Dazed → Diagnostics → Depth health for the exact cause and fix.";
       case DepthSource::candidate:
          return "External depth: reconstructed from the game's scene each frame by the outside reader, refreshed "
             "with every color frame. It is not the client's own depth buffer, so thin objects and transparent "
@@ -1083,19 +1083,19 @@ std::string depth_notice(DepthSource source)
       case DepthSource::validated:
          return "Scene depth available.";
       case DepthSource::waiting_scene:
-         return "No scene depth yet. Roblox is probably on a menu, loading screen, or in a 2D place. Join a 3D place and wait a second. If this is already a 3D scene, open PrismShade → Diagnostics → Depth health.";
+         return "No scene depth yet. Roblox is probably on a menu, loading screen, or in a 2D place. Join a 3D place and wait a second. If this is already a 3D scene, open Dazed → Diagnostics → Depth health.";
       case DepthSource::host_unavailable:
-         return "No scene depth is arriving from the depth host. Make sure PrismShade was started as administrator and you accepted UAC; allow the PrismShade kit folder in antivirus; use the standard 64-bit Roblox client. PrismShade → Diagnostics → Depth health names the exact blocker.";
+         return "No scene depth is arriving from the depth host. Make sure Dazed was started as administrator and you accepted UAC; allow the Dazed kit folder in antivirus; use the standard 64-bit Roblox client. Dazed → Diagnostics → Depth health names the exact blocker.";
       case DepthSource::shared_rejected:
-         return "Roblox's depth surface could not be opened on the overlay's GPU adapter. On hybrid-graphics laptops set both Roblox and PrismShade to the same GPU in Windows Settings → System → Display → Graphics, update the GPU driver, then restart Roblox. Diagnostics → Depth health has the exact error code.";
+         return "Roblox's depth surface could not be opened on the overlay's GPU adapter. On hybrid-graphics laptops set both Roblox and Dazed to the same GPU in Windows Settings → System → Display → Graphics, update the GPU driver, then restart Roblox. Diagnostics → Depth health has the exact error code.";
       case DepthSource::unsupported_format:
-         return "Roblox is using a depth format PrismShade cannot read. Lower/change Roblox graphics quality or MSAA and restart the session. If it persists, send PrismShade → Diagnostics → Depth health to the developer.";
+         return "Roblox is using a depth format Dazed cannot read. Lower/change Roblox graphics quality or MSAA and restart the session. If it persists, send Dazed → Diagnostics → Depth health to the developer.";
       case DepthSource::stale:
-         return "Scene depth stopped refreshing. Bring Roblox to the foreground; if it stays stale, restart the session from PrismShade. Diagnostics → Depth health has the last depth status.";
+         return "Scene depth stopped refreshing. Bring Roblox to the foreground; if it stays stale, restart the session from Dazed. Diagnostics → Depth health has the last depth status.";
       case DepthSource::target_missing:
-         return "PrismShade has not found the Roblox window. Bring Roblox to the foreground, make sure it is not minimized, or click Roblox once. If it still fails, restart the session from PrismShade.";
+         return "Dazed has not found the Roblox window. Bring Roblox to the foreground, make sure it is not minimized, or click Roblox once. If it still fails, restart the session from Dazed.";
       default:
-         return "Depth status unknown. Depth effects are available; scene depth has not been confirmed. Open PrismShade → Diagnostics → Depth health.";
+         return "Depth status unknown. Depth effects are available; scene depth has not been confirmed. Open Dazed → Diagnostics → Depth health.";
    }
 }
 

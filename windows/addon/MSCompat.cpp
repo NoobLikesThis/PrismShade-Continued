@@ -28,9 +28,9 @@ struct CompatHost {
    ComPtr<ID3D11Device> device;
    ComPtr<ID3D11DeviceContext> context;
    MSEffectRuntime *runtime = nullptr;
-   std::unique_ptr<prism::api::device> api_device;
-   std::unique_ptr<prism::api::command_queue> api_queue;
-   prism::api::effect_runtime *api_runtime = nullptr;
+   std::unique_ptr<dazed::api::device> api_device;
+   std::unique_ptr<dazed::api::command_queue> api_queue;
+   dazed::api::effect_runtime *api_runtime = nullptr;
    std::filesystem::path config_path;
    MSEffectIni config;
    std::filesystem::file_time_type config_modified{};
@@ -44,7 +44,7 @@ CompatHost &host() {
    return instance;
 }
 
-// PrismShade writes PrismShadeEngine.ini too (its own Settings page, a preset
+// Dazed writes DazedEngine.ini too (its own Settings page, a preset
 // load), so the in-memory copy is only trusted while the file has not moved.
 // Reading it again before a read or a whole-file save keeps this add-on from
 // answering from a stale snapshot or reverting the other writer.
@@ -69,8 +69,8 @@ bool reload_config_if_changed(bool force = false) {
       // Said once; a file that appears later is picked up by the next read.
       if (!state.config_loaded) {
          state.config_loaded = true;
-         std::string line = "PrismShadeEngine.ini could not be read: " + error.message();
-         prism::log::message(prism::log::level::warning, line.c_str());
+         std::string line = "DazedEngine.ini could not be read: " + error.message();
+         dazed::log::message(dazed::log::level::warning, line.c_str());
       }
 
       return false;
@@ -86,9 +86,9 @@ bool reload_config_if_changed(bool force = false) {
    state.config_loaded = true;
 
    if (!loaded) {
-      std::string line = "PrismShadeEngine.ini could not be read";
+      std::string line = "DazedEngine.ini could not be read";
       line += errors.empty() ? "." : ": " + errors;
-      prism::log::message(prism::log::level::warning, line.c_str());
+      dazed::log::message(dazed::log::level::warning, line.c_str());
    }
 
    return loaded;
@@ -96,11 +96,11 @@ bool reload_config_if_changed(bool force = false) {
 
 std::mutex g_log_lock;
 
-// The driver's filter module and PrismShade's own engine are two full-screen
+// The driver's filter module and Dazed's own engine are two full-screen
 // chains on the same swapchain; running both pays twice. Withhold the depth
-// attachment while PrismShade effects are on so only one chain does work.
+// attachment while Dazed effects are on so only one chain does work.
 void tell_overlay_driver_depth(bool expose) {
-   using namespace prismshade::windows;
+   using namespace dazed::windows;
    const UINT message = RegisterWindowMessageW(OverlayMessage);
    if (message == 0) return;
    HWND window = host().window;
@@ -134,15 +134,15 @@ bool copy_string(const std::string &text, char *buffer, std::size_t *size) {
    return true;
 }
 
-DXGI_FORMAT dxgi_format(prism::api::format value) {
+DXGI_FORMAT dxgi_format(dazed::api::format value) {
    switch (value) {
-      case prism::api::format::r8g8b8a8_unorm:
+      case dazed::api::format::r8g8b8a8_unorm:
          return DXGI_FORMAT_R8G8B8A8_UNORM;
-      case prism::api::format::r32_typeless:
+      case dazed::api::format::r32_typeless:
          return DXGI_FORMAT_R32_TYPELESS;
-      case prism::api::format::r32_sint:
+      case dazed::api::format::r32_sint:
          return DXGI_FORMAT_R32_SINT;
-      case prism::api::format::r32_uint:
+      case dazed::api::format::r32_uint:
          return DXGI_FORMAT_R32_UINT;
       default:
          return DXGI_FORMAT_UNKNOWN;
@@ -204,7 +204,7 @@ std::vector<MSEffectAnnotationView> technique_annotations(std::uint64_t handle) 
 
 }  // namespace
 
-namespace prism {
+namespace dazed {
 
 bool register_addon(HMODULE, HMODULE) {
    return true;
@@ -233,7 +233,7 @@ void message(level value, const char *text) {
       return;
    }
 
-   const std::wstring path = std::wstring(folder) + L"prismshade-menu.log";
+   const std::wstring path = std::wstring(folder) + L"dazed-menu.log";
    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 
@@ -284,7 +284,7 @@ bool set_config_value(api::effect_runtime *, const char *section, const char *ke
       return false;
    }
 
-   // Start from what is on disk now, so a whole-file save keeps PrismShade's
+   // Start from what is on disk now, so a whole-file save keeps Dazed's
    // own edits rather than writing them back to an older snapshot.
    reload_config_if_changed(true);
    host().config.set(section, key, value);
@@ -854,9 +854,9 @@ bool effect_runtime::get_texture_binding(effect_texture_variable, resource_view 
 }
 
 bool is_non_preset_ini_name(const std::wstring &name) {
-   return _wcsicmp(name.c_str(), L"PrismShade.ini") == 0
-       || _wcsicmp(name.c_str(), L"PrismShadeEngine.ini") == 0
-       || _wcsicmp(name.c_str(), L"PrismShadeEngine2.ini") == 0
+   return _wcsicmp(name.c_str(), L"Dazed.ini") == 0
+       || _wcsicmp(name.c_str(), L"DazedEngine.ini") == 0
+       || _wcsicmp(name.c_str(), L"DazedEngine2.ini") == 0
        || _wcsicmp(name.c_str(), L"Session.ini") == 0;
 }
 
@@ -884,7 +884,7 @@ bool managed_kit_profile_root(const std::filesystem::path &kit_dir, std::filesys
    if (length == 0 || length >= std::size(local_appdata)) {
       return false;
    }
-   const std::filesystem::path root = std::filesystem::path(local_appdata) / L"PrismShade";
+   const std::filesystem::path root = std::filesystem::path(local_appdata) / L"Dazed";
    if (!same_path_ci(kit_dir, root / L"kit")) {
       return false;
    }
@@ -946,7 +946,7 @@ void persist_active_preset(const std::filesystem::path &preset_path, bool update
    const std::filesystem::path kit_dir = config_path.parent_path();
    if (update_selection) {
       const std::string formatted = format_engine_preset_path(kit_dir, preset_path);
-      prism::set_config_value(nullptr, "GENERAL", "PresetPath", formatted.c_str());
+      dazed::set_config_value(nullptr, "GENERAL", "PresetPath", formatted.c_str());
    }
 
    // Mirror preset selection and saved preset edits straight into the persistent
@@ -1118,11 +1118,11 @@ std::uint32_t overlay_key() {
    }
 
    // One default for the add-on: the key action table's fallback.
-   return prismshade::menu::key_action_info(
-      static_cast<std::size_t>(prismshade::menu::KeyAction::overlay)).fallback.key;
+   return dazed::menu::key_action_info(
+      static_cast<std::size_t>(dazed::menu::KeyAction::overlay)).fallback.key;
 }
 
 }  // namespace compat
 
-}  // namespace prism
+}  // namespace dazed
 

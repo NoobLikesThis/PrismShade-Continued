@@ -1,6 +1,6 @@
 #pragma once
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // Both the physical key-state poll and WM_HOTKEY describe the same press.
 // Consume it once, and wait for release before accepting another.

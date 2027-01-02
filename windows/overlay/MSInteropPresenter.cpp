@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <cstring>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 namespace {
 
@@ -44,7 +44,7 @@ float4 ps(VOut input) : SV_Target {
       : scene.Load(int3(pixel, 0)).rgb;
    float3 finalColour = colour;
    if (flags.x > 0.75f) {
-      // PRISMSHADE_MV_DEBUG visualization:
+      // DAZED_MV_DEBUG visualization:
       // - Stationary (mv == 0): clean dark blue depth tint (no green wash).
       // - Motion: +X = Red, -X = Cyan, +Y = Green, -Y = Yellow (amplified).
       // - Reset: Magenta tint.
@@ -374,11 +374,11 @@ bool InteropPresenter::create_pipeline()
    Microsoft::WRL::ComPtr<ID3DBlob> vertexBlob;
    Microsoft::WRL::ComPtr<ID3DBlob> pixelBlob;
    Microsoft::WRL::ComPtr<ID3DBlob> errors;
-   if (FAILED(D3DCompile(kCompositeSource, std::strlen(kCompositeSource), "PrismShade interop presenter",
+   if (FAILED(D3DCompile(kCompositeSource, std::strlen(kCompositeSource), "Dazed interop presenter",
           nullptr, nullptr, "vs", "vs_5_0",
           D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
           vertexBlob.GetAddressOf(), errors.GetAddressOf()))
-       || FAILED(D3DCompile(kCompositeSource, std::strlen(kCompositeSource), "PrismShade interop presenter",
+       || FAILED(D3DCompile(kCompositeSource, std::strlen(kCompositeSource), "Dazed interop presenter",
           nullptr, nullptr, "ps", "ps_5_0",
           D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
           pixelBlob.GetAddressOf(), errors.ReleaseAndGetAddressOf()))) {
@@ -2184,4 +2184,4 @@ bool InteropPresenter::finish_standalone_neural(const PresentParams &params,
    return ran;
 }
 
-}  // namespace prismshade::windows
+}  // namespace dazed::windows

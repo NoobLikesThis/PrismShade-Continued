@@ -12,12 +12,12 @@
 
 $ErrorActionPreference = 'Stop'
 $kit = Join-Path $PSScriptRoot 'out\launcher\target\release'
-$host = Join-Path $kit 'prismshade-injector.exe'
+$host = Join-Path $kit 'dazed-injector.exe'
 $logs = Join-Path $kit 'logs'
 
 if (-not (Test-Path $host)) { Write-Host "missing $host"; exit 1 }
 New-Item -ItemType Directory -Force -Path (Join-Path $kit 'client') | Out-Null
-Set-Content -Path (Join-Path $kit 'client\prismshade-client-patch.flag') -Value '1' -NoNewline
+Set-Content -Path (Join-Path $kit 'client\dazed-client-patch.flag') -Value '1' -NoNewline
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
 
 Write-Host 'waiting for Roblox (join a game; Ctrl+C to give up) ...'
@@ -33,7 +33,7 @@ while ((Get-Date) -lt $deadline) {
 if ($null -eq $pidFound) { Write-Host 'no client found, nothing started'; exit 2 }
 
 $log = Join-Path $logs ("depth-{0}.log" -f $pidFound)
-$inner = '/c set PRISMSHADE_BODY_STAGE=24&& set PRISMSHADE_PATCH_SWAPCHAIN=1&& ' +
+$inner = '/c set DAZED_BODY_STAGE=24&& set DAZED_PATCH_SWAPCHAIN=1&& ' +
    '"' + $host + '" external ' + $pidFound + ' 0 > "' + $log + '" 2>&1'
 
 Write-Host ("client pid {0}; starting the depth host elevated" -f $pidFound)

@@ -8,7 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$subject = 'CN=PrismShade Builder ' + (Get-Date -Format 'MMddHHmm')
+$subject = 'CN=Dazed Builder ' + (Get-Date -Format 'MMddHHmm')
 $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject `
    -CertStoreLocation 'Cert:\LocalMachine\My' -KeyUsage DigitalSignature `
    -KeyExportPolicy NonExportable `

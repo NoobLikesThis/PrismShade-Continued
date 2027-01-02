@@ -1,6 +1,6 @@
 /* Home hub, game cards, setup list, diagnostics, AI upscaling, starter packs. */
 
-/* Full-bleed HD PrismShade × BLOWOUT Cinematic Home */
+/* Full-bleed HD Dazed × BLOWOUT Cinematic Home */
 
 .cinema-home {
    display: flex;
@@ -37,13 +37,13 @@
    height: 100%;
    object-fit: cover;
    object-position: center 26%;
-   filter: url(#prism-banner-crisp) saturate(1.08) contrast(1.04) brightness(0.92);
+   filter: url(#dazed-banner-crisp) saturate(1.08) contrast(1.04) brightness(0.92);
    pointer-events: none;
    user-select: none;
 }
 
-/* Subtle PrismShade accent horizon sheen — uniquely PrismShade */
-.cinema-hero__prism {
+/* Subtle Dazed accent horizon sheen — uniquely Dazed */
+.cinema-hero__dazed {
    position: absolute;
    inset: 0;
    background:
@@ -210,7 +210,7 @@
    cursor: default;
 }
 
-/* Luminous BLOWOUT Accent Primary CTA (adapts to all 6 PrismShade accents) */
+/* Luminous BLOWOUT Accent Primary CTA (adapts to all 6 Dazed accents) */
 .cinema-btn--accent {
    border: 0;
    background: var(--accent);
@@ -412,7 +412,7 @@
    border-color: rgba(255, 255, 255, 0.28);
 }
 
-/* Signature PrismShade Accent Rim + Glow (distinct from plain white TV rings) */
+/* Signature Dazed Accent Rim + Glow (distinct from plain white TV rings) */
 .cinema-card.is-selected .cinema-card__thumb {
    border-color: var(--accent);
    box-shadow:

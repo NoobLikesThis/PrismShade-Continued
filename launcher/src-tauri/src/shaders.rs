@@ -12,7 +12,7 @@ const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_EXPANDED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TREE_BYTES: u64 = 16 * 1024 * 1024;
-const USER_AGENT: &str = "PrismShade-Effects/0.1";
+const USER_AGENT: &str = "Dazed-Effects/0.1";
 
 // Everything except unreserved path bytes is escaped for raw.githubusercontent.com;
 // catalog paths contain spaces and brackets often enough that leaving them raw breaks.
@@ -535,8 +535,8 @@ pub fn install(kit_dir: &Path, shaders: &[ShaderToInstall], progress: Option<&dy
 // the engine's search path beside the kit's library.
 fn effects_root(kit_dir: &Path) -> PathBuf {
    match std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-      Some(profile) => profile.join("PrismShade").join("user-effects"),
-      None => kit_dir.join("prismshade-shaders"),
+      Some(profile) => profile.join("Dazed").join("user-effects"),
+      None => kit_dir.join("dazed-shaders"),
    }
 }
 
@@ -635,7 +635,7 @@ fn write_package(kit_dir: &Path, files: &[(PathBuf, Vec<u8>)], sources: &[Source
       fs::create_dir_all(destination.parent().unwrap()).map_err(|error| format!("Could not create collection folder: {error}"))?;
       fs::write(&destination, contents).map_err(|error| format!("Could not save {}: {error}", relative.display()))?;
    }
-   let provenance = root.join("Licenses/Community").join(&sources[0].namespace).join("PrismShade-source.json");
+   let provenance = root.join("Licenses/Community").join(&sources[0].namespace).join("Dazed-source.json");
    fs::create_dir_all(provenance.parent().unwrap()).map_err(|error| error.to_string())?;
    let metadata = serde_json::json!({ "archive": sources[0].archive_url, "effects": sources.iter().map(|source| source.path.to_string_lossy()).collect::<Vec<_>>(), "licenseStatus": "Upstream terms apply; catalog inclusion is not a redistribution grant" });
    fs::write(provenance, serde_json::to_vec_pretty(&metadata).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
@@ -656,7 +656,7 @@ pub fn list_installed(kit_dir: &Path) -> Vec<String> {
    // Both roots, relative to their Shaders folder so the paths match effectPath:
    // the kit's own library, and everything installed since.
    let mut names = Vec::new();
-   for root in [effects_root(kit_dir).join("Shaders"), kit_dir.join("prismshade-shaders/Shaders")] {
+   for root in [effects_root(kit_dir).join("Shaders"), kit_dir.join("dazed-shaders/Shaders")] {
       if !root.is_dir() {
          continue;
       }
@@ -714,11 +714,11 @@ fn batch_techniques(text: &str) -> Vec<String> {
 // What the kit's active preset points at and which techniques it enables. The
 // launcher only reads here; the overlay engine owns loading the preset itself.
 pub fn preset_status(kit_dir: &Path) -> PresetStatus {
-   let configured = fs::read_to_string(kit_dir.join("PrismShadeEngine.ini"))
+   let configured = fs::read_to_string(kit_dir.join("DazedEngine.ini"))
       .ok()
       .and_then(|text| text.lines().find_map(|line| ini_value(line, "PresetPath").map(str::to_string)));
-   let chosen = configured.unwrap_or_else(|| ".\\PrismShadePreset.ini".to_string());
-   let path = preset_file_in(kit_dir, &chosen).or_else(|| preset_file_in(kit_dir, ".\\PrismShadePreset.ini"));
+   let chosen = configured.unwrap_or_else(|| ".\\DazedPreset.ini".to_string());
+   let path = preset_file_in(kit_dir, &chosen).or_else(|| preset_file_in(kit_dir, ".\\DazedPreset.ini"));
    let Some(path) = path else {
       return PresetStatus::default();
    };
@@ -733,10 +733,10 @@ mod tests {
 
    #[test]
    fn reads_the_active_preset_and_its_enabled_techniques() {
-      let dir = std::env::temp_dir().join(format!("prismshade-preset-status-{}", std::process::id()));
+      let dir = std::env::temp_dir().join(format!("dazed-preset-status-{}", std::process::id()));
       let _ = fs::remove_dir_all(&dir);
       fs::create_dir_all(dir.join("presets")).unwrap();
-      fs::write(dir.join("PrismShadeEngine.ini"), "[GENERAL]\r\nPresetPath=.\\presets\\Cinematic.ini\r\n").unwrap();
+      fs::write(dir.join("DazedEngine.ini"), "[GENERAL]\r\nPresetPath=.\\presets\\Cinematic.ini\r\n").unwrap();
       fs::write(dir.join("presets/Cinematic.ini"), "Techniques=Bloom@PD80_02_Bloom.fx,SSR@qUINT_ssr.fx\r\nTechniqueSorting=Ignored@x.fx\r\n").unwrap();
 
       let status = preset_status(&dir);
@@ -744,29 +744,29 @@ mod tests {
       assert_eq!(status.techniques, vec!["Bloom", "SSR"]);
 
       // A path escaping the kit falls back to the bundled preset instead of reading outside.
-      fs::write(dir.join("PrismShadeEngine.ini"), "[GENERAL]\r\nPresetPath=..\\..\\Windows\\win.ini\r\n").unwrap();
-      fs::write(dir.join("PrismShadePreset.ini"), "Techniques=Color@PrismShadeColor.fx\r\n").unwrap();
+      fs::write(dir.join("DazedEngine.ini"), "[GENERAL]\r\nPresetPath=..\\..\\Windows\\win.ini\r\n").unwrap();
+      fs::write(dir.join("DazedPreset.ini"), "Techniques=Color@DazedColor.fx\r\n").unwrap();
       let status = preset_status(&dir);
-      assert_eq!(status.name.as_deref(), Some("PrismShadePreset"));
+      assert_eq!(status.name.as_deref(), Some("DazedPreset"));
       assert_eq!(status.techniques, vec!["Color"]);
       fs::remove_dir_all(&dir).unwrap();
    }
 
    #[test]
    fn discovers_bundled_and_nested_effects_without_replacing_the_preset() {
-      let dir = std::env::temp_dir().join(format!("prismshade-effects-{}", std::process::id()));
-      let nested = dir.join("prismshade-shaders/Shaders/Community");
+      let dir = std::env::temp_dir().join(format!("dazed-effects-{}", std::process::id()));
+      let nested = dir.join("dazed-shaders/Shaders/Community");
       fs::create_dir_all(&nested).unwrap();
       fs::write(nested.join("Community.fx"), "technique Community {}").unwrap();
-      fs::write(nested.parent().unwrap().join("PrismShadeColor.fx"), "technique Color {}").unwrap();
-      fs::write(dir.join("PrismShadePreset.ini"), "Techniques=MySavedLook").unwrap();
+      fs::write(nested.parent().unwrap().join("DazedColor.fx"), "technique Color {}").unwrap();
+      fs::write(dir.join("DazedPreset.ini"), "Techniques=MySavedLook").unwrap();
       // The list covers two roots: the kit's own library and the person's installed
       // effects. Only the kit half is under this test's control.
       let listed = list_installed(&dir);
       assert!(listed.contains(&"Community/Community.fx".to_string()));
-      assert!(listed.contains(&"PrismShadeColor.fx".to_string()));
+      assert!(listed.contains(&"DazedColor.fx".to_string()));
       assert!(install(&dir, &[], None).unwrap().failed.is_empty());
-      assert_eq!(fs::read_to_string(dir.join("PrismShadePreset.ini")).unwrap(), "Techniques=MySavedLook");
+      assert_eq!(fs::read_to_string(dir.join("DazedPreset.ini")).unwrap(), "Techniques=MySavedLook");
       fs::remove_dir_all(dir).unwrap();
    }
 }
@@ -799,7 +799,7 @@ mod collection_tests {
 
    #[test]
    fn rejects_unlisted_sources_before_any_network_request() {
-      let dir = std::env::temp_dir().join(format!("prismshade-unlisted-effects-{}", std::process::id()));
+      let dir = std::env::temp_dir().join(format!("dazed-unlisted-effects-{}", std::process::id()));
       let result = install(&dir, &[ShaderToInstall { name: "Outside.fx".into(), github_url: "https://github.com/elsewhere/repo/blob/main/Outside.fx".into() }], None).unwrap();
       assert!(result.installed.is_empty());
       assert!(result.failed[0].reason.contains("catalog"));
@@ -872,12 +872,12 @@ mod collection_tests {
 
    #[test]
    fn a_collection_whose_licence_is_already_on_disk_is_not_probed_again() {
-      let dir = std::env::temp_dir().join(format!("prismshade-licences-{}", std::process::id()));
+      let dir = std::env::temp_dir().join(format!("dazed-licences-{}", std::process::id()));
       let namespace = Path::new("owner/repo/main");
       let _ = fs::remove_dir_all(&dir);
       assert!(!licenses_present(&dir, namespace));
       fs::create_dir_all(dir.join(namespace)).unwrap();
-      fs::write(dir.join(namespace).join("PrismShade-source.json"), "{}").unwrap();
+      fs::write(dir.join(namespace).join("Dazed-source.json"), "{}").unwrap();
       assert!(!licenses_present(&dir, namespace), "provenance alone is not a licence");
       fs::write(dir.join(namespace).join("LICENSE"), "text").unwrap();
       assert!(licenses_present(&dir, namespace));

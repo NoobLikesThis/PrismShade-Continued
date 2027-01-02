@@ -12,7 +12,7 @@
 
 #include <cstdio>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 namespace {
 
 DWORD pump_debug_events(DWORD milliseconds, bool *exited)
@@ -64,4 +64,4 @@ bool debug_hold(std::uint32_t pid, unsigned long milliseconds)
    return !exited;
 }
 
-} // namespace prismshade::windows
+} // namespace dazed::windows

@@ -13,7 +13,7 @@
 #include <string>
 #include <utility>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 class Handle {
 public:
@@ -58,12 +58,12 @@ Function function_address(HMODULE module, const char *name)
 
 inline std::wstring depth_pipe(DWORD process)
 {
-   return L"\\\\.\\pipe\\PrismShadeDepth-" + std::to_wstring(process);
+   return L"\\\\.\\pipe\\DazedDepth-" + std::to_wstring(process);
 }
 
 inline std::wstring color_pipe(DWORD process)
 {
-   return L"\\\\.\\pipe\\PrismShadeColor-" + std::to_wstring(process);
+   return L"\\\\.\\pipe\\DazedColor-" + std::to_wstring(process);
 }
 
 inline FILE *open_file(const wchar_t *path, const wchar_t *mode)

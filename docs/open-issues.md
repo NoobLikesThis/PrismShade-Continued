@@ -9,8 +9,8 @@ closed by being mentioned; it is a work queue, not a changelog.
 > file is the ReShade-era work queue (written 2026-11-22 and updated through
 > 2026-12-14), kept as history. The current build does not host or install ReShade:
 > - **Own engine and menu:** the overlay loads the own D3D11 FX engine and
->   `PrismShade.addon` through `PrismShadeEngine.dll` / the kit's `dxgi.dll`; the
->   engine uses `PrismShadeEngine.ini` and `prism::` compatibility layer
+>   `Dazed.addon` through `DazedEngine.dll` / the kit's `dxgi.dll`; the
+>   engine uses `DazedEngine.ini` and `dazed::` compatibility layer
 >   (`windows/addon/MSCompat.cpp`), not ReShade config or the ReShade add-on API.
 > - **Colour and depth:** the mapped client stub (`graphics_cache.dll`) publishes
 >   client colour and paired depth into shared rings through the bridge page. Window
@@ -28,14 +28,14 @@ closed by being mentioned; it is a work queue, not a changelog.
 > - **Frame generation:** the current own-engine path is the manual post-FX path in
 >   `windows/overlay/MSOverlayRender.cpp` (`manualMode`): the raw scene plus paired
 >   depth is drawn into one of two `postFxTexture_[2]` targets, the engine chain runs
->   once per new client frame via `PrismShadeDrawFrameTo`, and only the two processed
+>   once per new client frame via `DazedDrawFrameTo`, and only the two processed
 >   frames are cross-faded (50/50, 2x cap). Idle/menu draws reuse the last processed
->   frame. Offscreen control: `prismshade_overlay_manual`
+>   frame. Offscreen control: `dazed_overlay_manual`
 >   (`windows/tests/MSOverlayManualTest.cpp`). The old ReShade `render_effects` /
 >   automatic-Present notes below describe the previous host and are historical. Live
 >   measurement of the 2026-12-19 manual path is not recorded here.
 > - **Automated overlay frame-path coverage:** the earlier "no automated test covers the
->   overlay frame path" statement below is superseded in part; `prismshade_overlay_manual`
+>   overlay frame path" statement below is superseded in part; `dazed_overlay_manual`
 >   now offscreen-tests the paired colour/depth import, raw pass, engine manual post-FX
 >   chain, idle reuse, cropped scene rect and stale import. It still does not cover a live
 >   capture/client session.
@@ -70,7 +70,7 @@ counted both sides — `FRAME … depth=<frames> missed=<misses>`.
 **Historical:** the `depth=` and `missed=` fields are gone from the current `FRAME`
 line, which now prints unconditionally every second. Current depth state appears on
 the SYNC line (`depth=colour=120/s seen=120/s lag-binds=0 src=present` in the live
-capture check). `PRISMSHADE_DEPTH_DIAG` is not effective on the patchom route.
+capture check). `DAZED_DEPTH_DIAG` is not effective on the patchom route.
 
 Needed: a live sample from a machine while the trails are visible. Current capture
 evidence shows clean paired depth (`lag-binds=0`); the issue remains open for a
@@ -133,7 +133,7 @@ resolution; off/0 disables it). That removes the 1.78×
 ReShade effect pixel cost, oversize overlay composition, 2560×1440 → 1080p Present
 stretch and menu UI rescale. Depth and colour remain resampled together into
 `outputDepth_` (same size as colour / ReShade `DEPTH`), and `read_frame` depth uses
-colour's dimensions under output height. `PRISMSHADE_UI_SCALE` is derived from the
+colour's dimensions under output height. `DAZED_UI_SCALE` is derived from the
 renderer's actual `present_size` and normally cleared (the add-on falls back to 1.0).
 This is sharpening at game-window resolution, not supersampling.
 
@@ -142,17 +142,17 @@ This is sharpening at game-window resolution, not supersampling.
 **Current (2026-12-19 own-engine path).** Frame generation remains a 50/50 cross-fade
 between two frames, capped at 2×, not motion compensation; fast motion shows a double
 image. With the own engine attached, `MSOverlayRender::draw` uses the manual post-FX
-path when `frameGeneration_` is on and `PrismShadeDrawFrameTo` is available: the raw
+path when `frameGeneration_` is on and `DazedDrawFrameTo` is available: the raw
 client scene and its paired depth are drawn into `postFxTexture_[current]` (depth
 written into `outputDepth_`), the client colour key is released, the engine chain runs
-once per new client frame into that target via `PrismShadeDrawFrameTo`, then the
+once per new client frame into that target via `DazedDrawFrameTo`, then the
 interpolated Present cross-fades the two already-processed `postFxView_` targets with
 depth disabled and the real Present shows the newest processed target. The menu is
 drawn on both Presents. Idle/menu draws reuse the last processed frame without calling
 the chain; `frame-gen-now=0` only when a draw did not interpolate. If the engine frame
 entry is present but `ensure_postfx_targets()` fails, the non-manual path disables
 interpolation (`drawFrame_ != nullptr`) so colour and depth stay paired. Offscreen
-control: `prismshade_overlay_manual`. No live measurement of this 2026-12-19 manual
+control: `dazed_overlay_manual`. No live measurement of this 2026-12-19 manual
 path is recorded in this repository; the earlier 2026-12-14 live frame-generation
 numbers below were for the previous ReShade-hosted path.
 
@@ -171,11 +171,11 @@ effects off (present 236 fps for a 118 fps client), and with ReShade effects on
 
 ### 7. The offline renderer resamples, it does not run effects
 
-`prismshade-render.exe` decodes, resamples (box down / bilinear + unsharp up), encodes
+`dazed-render.exe` decodes, resamples (box down / bilinear + unsharp up), encodes
 and carries the depth sidecar. It still does not load a preset or run the FX chain; the
 preset name is carried into `render.json` only. The own engine now has a real compiler
 and offscreen runtime (`windows/engine/tools/MSFxCompile.cpp`,
-`prismfx-runtime-test`), but the take renderer is wired only to resampling.
+`dazedfx-runtime-test`), but the take renderer is wired only to resampling.
 
 ### 8. `validated=0` with `shared=1`
 
@@ -196,7 +196,7 @@ reachable. Hardware tracing would need in-client work.
 Recorded in `docs/ui-parity.md`. Updated 2026-12-14: the launcher web UI was rewritten
 with BLOWOUT Material 3 HCT dark schemes for five accent seeds, local Jua + Roboto
 fonts, unified tokens and M3 controls; the in-game shell was restyled from a friend's
-standalone PrismShade menu (tonal backdrop/flare, logo mark, rail vector icons, status
+standalone Dazed menu (tonal backdrop/flare, logo mark, rail vector icons, status
 chip, tonal cards, stat tiles + graph, empty/loading states) while keeping its pages
 and performance fixes. Jua now ships in the fresh asset
 (`windows/assets/fonts/Jua-Latin.ttf`) and `Font=.\fonts\Jua-Latin.ttf` loads; Segoe UI
@@ -215,7 +215,7 @@ and ellipsis discipline on long labels.
   `Shaders/Color.fx` failure was the test comparing a Windows backslash path against a
   slash string, not a staging bug.
 - No automated test covers a live overlay frame capture path (GPU + live client needed).
-  The offscreen `prismshade_overlay_manual` / `prismshade_color_ring` controls cover the
+  The offscreen `dazed_overlay_manual` / `dazed_color_ring` controls cover the
   paired shared ring, raw pass, manual post-FX chain and idle reuse without Roblox. The
   depth probe, the recorder and the colour scaler do have tests.
 - `tools/stage-test-kit.ps1` is still run by hand between builds. Every packaging
@@ -249,7 +249,7 @@ shader output and menu); `CAPTURE overlay-excluded=0/1` logs the state, and
 Known limitation: window/game capture of the Roblox window still sees the raw game
 because the overlay is a separate top-level window; full-screen/display capture and
 direct overlay-window capture (if listed) show the shaders. ReShade screenshot path
-is fixed to `[SCREENSHOT] SavePath=%USERPROFILE%\Pictures\PrismShade` (not the
+is fixed to `[SCREENSHOT] SavePath=%USERPROFILE%\Pictures\Dazed` (not the
 ignored `ScreenshotPath`); ReShade's default screenshot key is PrintScreen. Also
 kept: a one-pixel black stand-in so the menu has a frame to draw into, the recorder's
 capture rate, the depth wait (MXAO), and the FRAME line (client, swap, DPI, monitor,
@@ -262,15 +262,15 @@ adjusted one gate at a time.
 ## Where effects live, and what an uninstall may touch
 
 Every effect a person installs or imports lives in
-`%LOCALAPPDATA%\PrismShade\user-effects`. The kit is disposable: an update replaces
+`%LOCALAPPDATA%\Dazed\user-effects`. The kit is disposable: an update replaces
 it, and nothing in it belongs to the person.
 
 - The catalog installer writes `user-effects\Shaders\...`, `Textures\...` and
   `Licenses\...`. **Import .fx** writes loose `.fx`/`.fxh` files at the folder's root.
-- **Current host:** the own engine reads `PrismShadeEngine.ini` (not ReShade.ini) and
+- **Current host:** the own engine reads `DazedEngine.ini` (not ReShade.ini) and
   resolves each search-path key against the config folder; the launcher writes single
-  unquoted globs (`.\prismshade-shaders\Shaders\**`,
-  `.\prismshade-shaders\Textures\**`) and the controller mirrors `user-effects` into
+  unquoted globs (`.\dazed-shaders\Shaders\**`,
+  `.\dazed-shaders\Textures\**`) and the controller mirrors `user-effects` into
   the kit search tree. The old ReShade error-123 note below is historical.
 - (Historical) This ReShade resolves `EffectSearchPaths` and `TextureSearchPaths` as
   **one glob** each. The two-entry form (`...\Shaders\**;...\user-effects\**`) failed as
@@ -286,15 +286,15 @@ it, and nothing in it belongs to the person.
   pruned from the mirror, so a search path never lists a file that no longer exists.
   Removing the kit removes only the links.
 - An upgrade deletes the kit before the launcher runs, so the installer moves the old
-  `kit\reshade-shaders` to `%LOCALAPPDATA%\PrismShade\pending-effects`. The launcher
+  `kit\reshade-shaders` to `%LOCALAPPDATA%\Dazed\pending-effects`. The launcher
   moves everything the payload did not ship into `user-effects`, then deletes the
-  staging folder. `PrismShade.exe --extract-kit <real kit folder>` does the same, which
+  staging folder. `Dazed.exe --extract-kit <real kit folder>` does the same, which
   is how that path is tested without opening a window.
 - The uninstaller has a page listing the count of installed effects with two boxes,
-  both on by default: keep them, and write a copy to `Documents\PrismShade Effects`.
+  both on by default: keep them, and write a copy to `Documents\Dazed Effects`.
   The copy is written before anything is removed; unticking Keep deletes the folder
   afterwards. A silent uninstall (`/S`) keeps the folder and writes no copy.
-- The installer and uninstaller delete `...\PrismShade\kit` and `...\PrismShade\Logs`
+- The installer and uninstaller delete `...\Dazed\kit` and `...\Dazed\Logs`
   only. `user-effects` and the Documents copy are never removed by a wipe.
 
 ## Depth follows the frame when the output is scaled
@@ -329,7 +329,7 @@ Resolved or improved (see `docs/re/2026-11-22-performance-audit.md` for the audi
 - Overlay pacing and Win32 churn: bridge reader waits on stopped+timer with a
   high-resolution waitable timer; refresh interval is set on all colour paths so
   display pacing no longer draws and `Present(0,0)`s every pass; `drawRegardless`
-  includes editing/menu open. `PRISMSHADE_UI_SCALE` only on change, alignment only
+  includes editing/menu open. `DAZED_UI_SCALE` only on change, alignment only
   when needed and invalidated by `WM_*` display/DPI/move/size/DWM messages, target
   window poll ~200 ms, hotkey poll ~60 Hz, and `GetClientRect`/DPI are log-only inside
   the 1 Hz block.
@@ -348,7 +348,7 @@ Resolved or improved (see `docs/re/2026-11-22-performance-audit.md` for the audi
   `set_source_size` is recomputed at the end of `resize` so stale scale flags clear;
   colour and depth are resampled together at the same UVs into `outputDepth_` (same
   size as colour / ReShade `DEPTH`); recording `read_frame` depth dimensions match
-  colour under output height; `PRISMSHADE_UI_SCALE` is derived from the renderer's
+  colour under output height; `DAZED_UI_SCALE` is derived from the renderer's
   actual `present_size` and normally cleared (the add-on falls back to 1.0).
 - Stub: one pair attempt per presented frame with slot locked first and publish only
   on depth+colour success; original frame-depth predicate order kept (the
@@ -376,7 +376,7 @@ Resolved or improved (see `docs/re/2026-11-22-performance-audit.md` for the audi
   both search paths as single globs and insert missing keys under `[GENERAL]`;
   ReShade.ini/ReShade2.ini/Session.ini no longer restored, only PresetPath, and the
   payload prefers the stored user preset and validates `PresetPath` exists (falling
-  back to `PrismShadePreset.ini`); adaptive depth supervisor; overlay process name via
+  back to `DazedPreset.ini`); adaptive depth supervisor; overlay process name via
   Mutex (the processes refresher rechecks the name each cycle instead of pinning the
   first fallback); kit LogCache; offsets update waits for bridge+armed with at most two
   dump attempts; bring-up handoff writes swapchain pointer so patchom reuses it
@@ -414,7 +414,7 @@ was run; no output-scale/frame-gen numbers are claimed.
 
 ### 10. Cold-start depth arming waits for the client swapchain
 
-The launcher arms depth from `prismshade-injector.exe mapdisguised` followed by
+The launcher arms depth from `dazed-injector.exe mapdisguised` followed by
 `patchom`. Roblox creates its loading window before its D3D swapchain, so a launch
 started immediately by the app found no swapchain in bring-up (`MANUALMAP section
 bring-up no-chain`, `PATCHOM swapchain not-found`), left the stub Present hook

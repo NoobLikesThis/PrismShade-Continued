@@ -1,8 +1,8 @@
 # Holds a named mutex and a named pipe server with chosen names, then idles.
 # Used to test whether the Roblox client reacts to the controller's kernel objects.
 param(
-   [string]$Mutex = "Local\PrismShadeWindowsController",
-   [string]$Pipe = "PrismShadeControl",
+   [string]$Mutex = "Local\DazedWindowsController",
+   [string]$Pipe = "DazedControl",
    [int]$Seconds = 24
 )
 

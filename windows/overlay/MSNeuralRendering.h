@@ -21,7 +21,7 @@
 #include <string>
 #include <vector>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 struct NeuralFrameParams {
    UINT width = 0;
@@ -40,7 +40,7 @@ struct NeuralFrameParams {
    OverlayNeuralSettings settings{};
 };
 
-// Native D3D12 Neural Rendering & AAA PrismNeural PBR engine.
+// Native D3D12 Neural Rendering & AAA DazedNeural PBR engine.
 // Runs directly inside InteropPresenter's existing D3D12 command list —
 // zero ReShade add-ons, zero OptiScaler hijacking, zero software optical flow,
 // true Under-UI 3D-scene execution.
@@ -89,7 +89,7 @@ private:
    bool render_dlss5_ngx(ID3D12GraphicsCommandList *list, ID3D12Resource *colour, DXGI_FORMAT colourFormat,
       ID3D12Resource *depth, ID3D12Resource *motion, ID3D12Resource *output,
       const NeuralFrameParams &params, UINT workW, UINT workH, bool foveated, float effScale);
-   bool render_prism_neural_pbr(ID3D12GraphicsCommandList *list, ID3D12Resource *colour, DXGI_FORMAT colourFormat,
+   bool render_dazed_neural_pbr(ID3D12GraphicsCommandList *list, ID3D12Resource *colour, DXGI_FORMAT colourFormat,
       ID3D12Resource *depth, ID3D12Resource *motion, ID3D12Resource *output,
       const NeuralFrameParams &params, UINT halfW, UINT halfH,
       UINT passIndex, UINT totalPasses, UINT slot);
@@ -141,7 +141,7 @@ private:
    D3D12_RESOURCE_STATES workDepthState_ = D3D12_RESOURCE_STATE_COMMON;
    D3D12_RESOURCE_STATES workMotionState_ = D3D12_RESOURCE_STATE_COMMON;
 
-   // AAA PrismNeural PBR resources (lazy — 0 VRAM when disabled!)
+   // AAA DazedNeural PBR resources (lazy — 0 VRAM when disabled!)
    UINT relightW_ = 0;
    UINT relightH_ = 0;
    UINT bloomW_[3]{};
@@ -187,4 +187,4 @@ private:
    bool ngxNeedReset_ = true;
 };
 
-}  // namespace prismshade::windows
+}  // namespace dazed::windows

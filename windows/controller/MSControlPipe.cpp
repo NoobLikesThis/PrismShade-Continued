@@ -3,7 +3,7 @@
 #include <sddl.h>
 #include <vector>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 static std::vector<unsigned char> token_user(HANDLE process)
 {
@@ -64,7 +64,7 @@ std::wstring control_pipe_name()
    if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER *>(data.data())->User.Sid, &sid)) return {};
    DWORD session = 0;
    const bool valid = ProcessIdToSessionId(GetCurrentProcessId(), &session) != FALSE;
-   const auto name = valid ? L"\\\\.\\pipe\\PrismShadeControl-v1-" + std::wstring(sid) + L"-" + std::to_wstring(session) : L"";
+   const auto name = valid ? L"\\\\.\\pipe\\DazedControl-v1-" + std::wstring(sid) + L"-" + std::to_wstring(session) : L"";
    LocalFree(sid);
    return name;
 }

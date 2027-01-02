@@ -40,7 +40,7 @@ else.
 - `windows/platform/MSProtect.h` decodes on use into a thread-local buffer. The macros
   expand to their arguments when `MS_PROTECT_ENABLED` is 0, so debug builds, editor
   tooling and the portable checks are unchanged.
-- Protection is opt-in: `-DPRISMSHADE_PROTECT=ON`. Off by default so a plain
+- Protection is opt-in: `-DDAZED_PROTECT=ON`. Off by default so a plain
   `cmake -S windows -B out/...` works without Python or generated state.
 - The build key is derived from a gitignored `.msprotect.seed` plus the git commit, so
   every build differs and a recovered value does not decrypt the next release.

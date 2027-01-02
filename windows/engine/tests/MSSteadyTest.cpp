@@ -72,7 +72,7 @@ ComPtr<IDXGISwapChain> create_swapchain(ID3D11Device *device, HWND *out_window, 
    window_class.cbSize = sizeof(window_class);
    window_class.lpfnWndProc = DefWindowProcW;
    window_class.hInstance = GetModuleHandleW(nullptr);
-   window_class.lpszClassName = L"PrismSteadyTest";
+   window_class.lpszClassName = L"DazedSteadyTest";
    RegisterClassExW(&window_class);
 
    HWND window = CreateWindowExW(0, window_class.lpszClassName, L"steady", WS_POPUP, 0, 0,

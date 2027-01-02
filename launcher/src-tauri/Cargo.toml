@@ -1,15 +1,15 @@
 [package]
-name = "prismshade-windows-launcher"
+name = "dazed-windows-launcher"
 version = "0.3.0"
-description = "PrismShade launcher for Windows"
+description = "Dazed launcher for Windows"
 edition = "2021"
 rust-version = "1.88"
 publish = false
 # The payload tool is a second binary in this package; say which one is the app.
-default-run = "prismshade-windows-launcher"
+default-run = "dazed-windows-launcher"
 
 [lib]
-name = "prismshade_windows_launcher_lib"
+name = "dazed_windows_launcher_lib"
 crate-type = ["rlib"]
 
 [features]

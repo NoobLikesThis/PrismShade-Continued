@@ -45,22 +45,22 @@ bool create_device(ComPtr<ID3D11Device> &device, ComPtr<ID3D11DeviceContext> &co
 
 int main(int argc, char **argv) {
    if (argc < 2) {
-      std::printf("usage: prismshade_proxy_test <dxgi.dll>\n");
+      std::printf("usage: dazed_proxy_test <dxgi.dll>\n");
       return 1;
    }
 
    const std::filesystem::path source_proxy = argv[1];
    const std::filesystem::path source_directory = source_proxy.parent_path();
    // Work from an isolated copy with a tiny config: the installed kit's
-   // PrismShadeEngine.ini points at the full shader library and this test only needs the
+   // DazedEngine.ini points at the full shader library and this test only needs the
    // proxy, the addon and an empty effect search path.
-   const std::filesystem::path directory = std::filesystem::temp_directory_path() / "prismshade-proxy-host-test";
+   const std::filesystem::path directory = std::filesystem::temp_directory_path() / "dazed-proxy-host-test";
    std::error_code setupError;
    std::filesystem::create_directories(directory, setupError);
    const std::filesystem::path proxy_path = directory / "dxgi.dll";
-   const std::filesystem::path config_path = directory / "PrismShadeEngine.ini";
+   const std::filesystem::path config_path = directory / "DazedEngine.ini";
    std::filesystem::copy_file(source_proxy, proxy_path, std::filesystem::copy_options::overwrite_existing, setupError);
-   std::filesystem::copy_file(source_directory / "PrismShade.addon", directory / "PrismShade.addon",
+   std::filesystem::copy_file(source_directory / "Dazed.addon", directory / "Dazed.addon",
       std::filesystem::copy_options::overwrite_existing, setupError);
    {
       std::ofstream config(config_path, std::ios::trunc);
@@ -95,10 +95,10 @@ int main(int argc, char **argv) {
    WNDCLASSW window_class = {};
    window_class.lpfnWndProc = test_window_proc;
    window_class.hInstance = instance;
-   window_class.lpszClassName = L"PrismShadeProxyTest";
+   window_class.lpszClassName = L"DazedProxyTest";
    RegisterClassW(&window_class);
 
-   HWND window = CreateWindowExW(0, window_class.lpszClassName, L"PrismShade proxy test", WS_OVERLAPPEDWINDOW,
+   HWND window = CreateWindowExW(0, window_class.lpszClassName, L"Dazed proxy test", WS_OVERLAPPEDWINDOW,
                                  0, 0, 960, 540, nullptr, nullptr, instance, nullptr);
 
    if (window == nullptr) {
@@ -143,8 +143,8 @@ int main(int argc, char **argv) {
    // overlay uses rather than expecting Present to host the engine.
    using InitFn = int (*)(void *, void *, void *);
    using DrawFrameFn = int (*)(void *, void *, void *, void *, unsigned long long);
-   const auto init = reinterpret_cast<InitFn>(reinterpret_cast<void *>(GetProcAddress(proxy, "PrismShadeInitEngine")));
-   const auto draw_frame = reinterpret_cast<DrawFrameFn>(reinterpret_cast<void *>(GetProcAddress(proxy, "PrismShadeDrawFrame")));
+   const auto init = reinterpret_cast<InitFn>(reinterpret_cast<void *>(GetProcAddress(proxy, "DazedInitEngine")));
+   const auto draw_frame = reinterpret_cast<DrawFrameFn>(reinterpret_cast<void *>(GetProcAddress(proxy, "DazedDrawFrame")));
 
    if (init == nullptr || draw_frame == nullptr) {
       std::printf("FAIL proxy engine exports\n");
@@ -166,7 +166,7 @@ int main(int argc, char **argv) {
       return 1;
    }
 
-   HMODULE addon = GetModuleHandleW(L"PrismShade.addon");
+   HMODULE addon = GetModuleHandleW(L"Dazed.addon");
 
    if (addon == nullptr) {
       std::printf("FAIL addon not loaded by proxy\n");
@@ -175,8 +175,8 @@ int main(int argc, char **argv) {
 
    std::printf("proxy presented; addon loaded at %p\n", static_cast<void *>(addon));
 
-   auto toggle = reinterpret_cast<void (*)()>(GetProcAddress(addon, "PrismShadeMenuToggle"));
-   auto open = reinterpret_cast<bool (*)()>(GetProcAddress(addon, "PrismShadeMenuOpen"));
+   auto toggle = reinterpret_cast<void (*)()>(GetProcAddress(addon, "DazedMenuToggle"));
+   auto open = reinterpret_cast<bool (*)()>(GetProcAddress(addon, "DazedMenuOpen"));
 
    if (toggle == nullptr || open == nullptr) {
       std::printf("FAIL addon menu exports\n");
@@ -248,7 +248,7 @@ int main(int argc, char **argv) {
 
    using ShutdownFn = void (*)();
    const auto shutdown = reinterpret_cast<ShutdownFn>(reinterpret_cast<void *>(
-      GetProcAddress(proxy, "PrismShadeShutdownEngine")));
+      GetProcAddress(proxy, "DazedShutdownEngine")));
    if (shutdown != nullptr) shutdown();
    DestroyWindow(window);
    UnregisterClassW(window_class.lpszClassName, instance);

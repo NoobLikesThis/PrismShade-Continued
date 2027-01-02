@@ -22,6 +22,6 @@ soak-final.log
 launcher/src-tauri/target/
 graphify-out/
 # Signed frame-generation runtime DLLs (NVIDIA Streamline / AMD FidelityFX) are
-# intentionally tracked in prismshade-framegen/; this is a private repository and
+# intentionally tracked in dazed-framegen/; this is a private repository and
 # successors need the exact shipped binaries to rebuild the kit.
 

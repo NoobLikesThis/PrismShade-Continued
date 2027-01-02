@@ -13,7 +13,7 @@
 // the trailer, and keeps the bytes. `intact()` then compares those bytes with what
 // is actually in memory, so a patch applied while the program runs is caught by the
 // watchdog rather than only at load.
-namespace prismshade::windows::spoof::integrity {
+namespace dazed::windows::spoof::integrity {
 
 // Returns false when the image has been altered before it ran. A build without a
 // guard trailer returns true: nothing to check.
@@ -28,4 +28,4 @@ std::uint32_t expected_checksum();
 // True once arm() has seen a trailer and cached the text it covers.
 bool armed();
 
-} // namespace prismshade::windows::spoof::integrity
+} // namespace dazed::windows::spoof::integrity

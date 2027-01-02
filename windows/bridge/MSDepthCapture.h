@@ -2,7 +2,7 @@
 
 #include "../platform/MSWin32.h"
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 DWORD capture_start();
 DWORD capture_stop();

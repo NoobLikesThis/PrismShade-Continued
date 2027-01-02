@@ -5,23 +5,23 @@
 #include <string>
 #include <vector>
 
-// The effect files PrismShade loads, found the way it finds them, and the file
-// names it loads from more than one place. PrismShade searches every folder
+// The effect files Dazed loads, found the way it finds them, and the file
+// names it loads from more than one place. Dazed searches every folder
 // below a search path that ends in "**" and loads each .fx file it meets, so
 // a file copied into the shaders folder beside the pack folder it came from
 // loads twice; a preset names techniques by file name, so it turns both
 // copies on. Portable and unit tested.
-namespace prismshade::menu {
+namespace dazed::menu {
 
-// One folder PrismShade searches; `recursive` for a search path ending in "**".
+// One folder Dazed searches; `recursive` for a search path ending in "**".
 struct SearchFolder {
    std::filesystem::path folder;
    bool recursive = false;
 };
 
-// PrismShade's EffectSearchPaths as its configuration returns them, separated
+// Dazed's EffectSearchPaths as its configuration returns them, separated
 // by NUL characters or commas, resolved against `base` and made unique as
-// PrismShade makes them: a folder listed both ways is searched recursively.
+// Dazed makes them: a folder listed both ways is searched recursively.
 std::vector<SearchFolder> search_folders(const std::string &listed, const std::filesystem::path &base);
 
 struct EffectFile {
@@ -30,7 +30,7 @@ struct EffectFile {
    double modified = 0.0;
 };
 
-// The .fx files in the folders, in the order PrismShade meets them; a file two
+// The .fx files in the folders, in the order Dazed meets them; a file two
 // overlapping folders both reach is listed once.
 std::vector<EffectFile> find_effect_files(const std::vector<SearchFolder> &folders);
 
@@ -44,14 +44,14 @@ struct DuplicateEffect {
 // Copies written this close together count as equally new.
 inline constexpr double kSameTimeSeconds = 2.0;
 
-// The file names found more than once. Names match exactly, as PrismShade
+// The file names found more than once. Names match exactly, as Dazed
 // matches a preset's effect names: "cEnsor.fx" and "Censor.fx" are two
 // effects to it. The copy kept is the newest, and of copies equally new the
 // deepest in the folders, which is a pack's own copy beside the headers the
 // pack ships, rather than one copied out of it.
 std::vector<DuplicateEffect> duplicate_effects(const std::vector<EffectFile> &files);
 
-// Whether PrismShade would load an effect file at `path`.
+// Whether Dazed would load an effect file at `path`.
 bool searched(const std::filesystem::path &path, const std::vector<SearchFolder> &folders);
 
 // Where an extra copy goes below `store`: at its path relative to `base`, or

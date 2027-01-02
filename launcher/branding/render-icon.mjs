@@ -11,7 +11,7 @@ import { Resvg } from "@resvg/resvg-js";
 const games = join(dirname(fileURLToPath(import.meta.url)), "..");
 const icons = join(games, "src-tauri", "icons");
 const svg = readFileSync(join(games, "branding", "app-icon.svg"), "utf8");
-const iconset = join(games, "..", "out", "games", "branding", "PrismShadeGames.iconset");
+const iconset = join(games, "..", "out", "games", "branding", "DazedGames.iconset");
 
 function render(size) {
    return new Resvg(svg, { fitTo: { mode: "width", value: size } }).render().asPng();

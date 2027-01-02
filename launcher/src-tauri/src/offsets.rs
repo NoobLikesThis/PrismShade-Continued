@@ -1,7 +1,7 @@
 // The offsets the kit records for a client build, and whether the cached ones
 // still describe the build that is installed.
 //
-// The cache lives where the injector writes it: %LOCALAPPDATA%\PrismShade\offsets
+// The cache lives where the injector writes it: %LOCALAPPDATA%\Dazed\offsets
 // \<stamp>-<size>\offsets.json.  A dump is current when it was written in the
 // route format (5), carries the build identity of the client exe and DLL, the
 // OM route, and the measured-camera pointer RVA and view-matrix offset.
@@ -69,7 +69,7 @@ pub(crate) fn pe_identity(path: &Path) -> Option<(u64, u32)> {
 }
 
 pub fn cache_root() -> Option<PathBuf> {
-   std::env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join("PrismShade").join("offsets"))
+   std::env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join("Dazed").join("offsets"))
 }
 
 fn installed_key(local: &Path) -> Option<String> {
@@ -197,7 +197,7 @@ fn dump_route(host: &Path, kit_dir: &Path, pid: u32, entry: &Path) -> Result<boo
 
    let output = command
       .output()
-      .map_err(|error| format!("could not start prismshade-injector.exe: {error}"))?;
+      .map_err(|error| format!("could not start dazed-injector.exe: {error}"))?;
 
    Ok(output.status.success())
 }
@@ -244,7 +244,7 @@ fn collect(
       }
    }
 
-   Err("prismshade-injector.exe could not dump the complete route and camera offsets; keep the client open on a place and try Update offsets again.".to_string())
+   Err("dazed-injector.exe could not dump the complete route and camera offsets; keep the client open on a place and try Update offsets again.".to_string())
 }
 
 // Starts the client the way the Start menu does: visible, in the user's session.
@@ -287,9 +287,9 @@ fn update_inner(kit_dir: &Path, progress: &dyn Fn(&str)) -> Result<OffsetsStatus
 
    fs::create_dir_all(&entry).map_err(|error| format!("could not create {}: {error}", entry.display()))?;
 
-   let host = kit_dir.join("prismshade-injector.exe");
+   let host = kit_dir.join("dazed-injector.exe");
    if !host.is_file() {
-      return Err("prismshade-injector.exe is missing from the kit folder.".to_string());
+      return Err("dazed-injector.exe is missing from the kit folder.".to_string());
    }
 
    // The stub is only mapped while the depth supervisor runs, and the launcher
@@ -335,7 +335,7 @@ mod tests {
    use super::*;
 
    fn scratch(name: &str) -> PathBuf {
-      let folder = std::env::temp_dir().join(format!("prismshade-offsets-test-{name}-{}", std::process::id()));
+      let folder = std::env::temp_dir().join(format!("dazed-offsets-test-{name}-{}", std::process::id()));
       let _ = fs::remove_dir_all(&folder);
       fs::create_dir_all(&folder).unwrap();
       folder

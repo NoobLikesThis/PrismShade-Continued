@@ -1,11 +1,11 @@
-import logoUrl from "../assets/prismshade-logo.svg";
+import logoUrl from "../assets/dazed-logo.svg";
 
 interface LogoProps {
    size?: number;
    className?: string;
 }
 
-// The official PrismShade launcher mark (the rotated glass tile in the blue squircle),
+// The official Dazed launcher mark (the rotated glass tile in the blue squircle),
 // used directly from the brand SVG so every surface shows the real logo.
 export function Logo({ size = 28, className }: LogoProps) {
    return (
@@ -16,7 +16,7 @@ export function Logo({ size = 28, className }: LogoProps) {
          height={size}
          alt=""
          role="img"
-         aria-label="PrismShade"
+         aria-label="Dazed"
          draggable={false}
       />
    );

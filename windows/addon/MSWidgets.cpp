@@ -18,7 +18,7 @@
 
 #include "MSMenuIcons.h"
 
-namespace prismshade::menu {
+namespace dazed::menu {
 
 const char *rendered_text_end(const char *label)
 {

@@ -1,5 +1,5 @@
 // Depth-of-field control: a file named DOF.fx always reads real distance,
-// even with PrismShadeRealDepth off and no measured camera. Green is the
+// even with DazedRealDepth off and no measured camera. Green is the
 // decoded distance in studs (scaled to fit a byte), blue is bufready_depth.
 
 #ifndef RESHADE_DEPTH_INPUT_IS_REVERSED

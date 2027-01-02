@@ -1,4 +1,4 @@
-// Offscreen smoke test for the ported menu: loads PrismShade.addon, hosts it
+// Offscreen smoke test for the ported menu: loads Dazed.addon, hosts it
 // against a real D3D11 device, opens the simple view and reads back pixels from
 // an offscreen target. It proves the add-on draws through the own engine host.
 
@@ -48,16 +48,16 @@ bool create_device(ComPtr<ID3D11Device> &device, ComPtr<ID3D11DeviceContext> &co
 
 int main(int argc, char **argv) {
    if (argc < 2) {
-      std::printf("usage: prismshade-menu-test <PrismShade.addon>\n");
+      std::printf("usage: dazed-menu-test <Dazed.addon>\n");
       return 1;
    }
 
    std::filesystem::path addon_path = argv[1];
-   std::filesystem::path temporary = std::filesystem::temp_directory_path() / "prismshade-menu-test";
+   std::filesystem::path temporary = std::filesystem::temp_directory_path() / "dazed-menu-test";
    std::filesystem::create_directories(temporary);
 
    {
-      std::ofstream config(temporary / "PrismShadeEngine.ini", std::ios::trunc);
+      std::ofstream config(temporary / "DazedEngine.ini", std::ios::trunc);
       config << "[INPUT]\nKeyOverlay=36,0,0,0\n";
    }
 
@@ -65,10 +65,10 @@ int main(int argc, char **argv) {
    WNDCLASSW window_class = {};
    window_class.lpfnWndProc = test_window_proc;
    window_class.hInstance = instance;
-   window_class.lpszClassName = L"PrismShadeMenuTest";
+   window_class.lpszClassName = L"DazedMenuTest";
    RegisterClassW(&window_class);
 
-   HWND window = CreateWindowExW(0, window_class.lpszClassName, L"PrismShade menu test", WS_OVERLAPPEDWINDOW,
+   HWND window = CreateWindowExW(0, window_class.lpszClassName, L"Dazed menu test", WS_OVERLAPPEDWINDOW,
                                  0, 0, kWidth, kHeight, nullptr, nullptr, instance, nullptr);
 
    if (window == nullptr) {
@@ -133,13 +133,13 @@ int main(int argc, char **argv) {
       return 1;
    }
 
-   auto menu_init = reinterpret_cast<bool (*)(const PrismShadeMenuHost *)>(
-      GetProcAddress(addon, "PrismShadeMenuInit"));
+   auto menu_init = reinterpret_cast<bool (*)(const DazedMenuHost *)>(
+      GetProcAddress(addon, "DazedMenuInit"));
    auto menu_render = reinterpret_cast<void (*)(ID3D11Texture2D *)>(
-      GetProcAddress(addon, "PrismShadeMenuRender"));
-   auto menu_open = reinterpret_cast<bool (*)()>(GetProcAddress(addon, "PrismShadeMenuOpen"));
-   auto menu_toggle = reinterpret_cast<void (*)()>(GetProcAddress(addon, "PrismShadeMenuToggle"));
-   auto menu_shutdown = reinterpret_cast<void (*)()>(GetProcAddress(addon, "PrismShadeMenuShutdown"));
+      GetProcAddress(addon, "DazedMenuRender"));
+   auto menu_open = reinterpret_cast<bool (*)()>(GetProcAddress(addon, "DazedMenuOpen"));
+   auto menu_toggle = reinterpret_cast<void (*)()>(GetProcAddress(addon, "DazedMenuToggle"));
+   auto menu_shutdown = reinterpret_cast<void (*)()>(GetProcAddress(addon, "DazedMenuShutdown"));
 
    if (menu_init == nullptr || menu_render == nullptr || menu_open == nullptr || menu_toggle == nullptr
        || menu_shutdown == nullptr) {
@@ -147,9 +147,9 @@ int main(int argc, char **argv) {
       return 1;
    }
 
-   PrismShadeMenuHost host;
+   DazedMenuHost host;
    std::wstring addon_directory = temporary.wstring();
-   std::wstring config_path = (temporary / "PrismShadeEngine.ini").wstring();
+   std::wstring config_path = (temporary / "DazedEngine.ini").wstring();
    host.window = window;
    host.device = device.Get();
    host.context = context.Get();

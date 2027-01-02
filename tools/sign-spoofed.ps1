@@ -14,7 +14,7 @@
     key anyone with the build can use.
 
     Signing order matters for the single-file build: the payload section is embedded
-    into PrismShade.exe by the builder, and that changes the file, so the outer image
+    into Dazed.exe by the builder, and that changes the file, so the outer image
     is signed after embedding, never before.
 
     Re-signing a guarded image moves the guard trailer away from EOF; re-run
@@ -52,7 +52,7 @@ function Find-SignTool {
 
 function New-SelfSignedCertificateForTest {
     $cert = New-SelfSignedCertificate `
-        -Subject "CN=PrismShade Self Test" `
+        -Subject "CN=Dazed Self Test" `
         -Type CodeSigningCert `
         -KeyUsage DigitalSignature `
         -CertStoreLocation "Cert:\CurrentUser\My" `
@@ -84,7 +84,7 @@ if ($null -eq $signtool) {
 Write-Host "signtool: $signtool"
 
 if ($SelfTest) {
-    $target = Join-Path $env:TEMP "prismshade-sign-test.exe"
+    $target = Join-Path $env:TEMP "dazed-sign-test.exe"
     Copy-Item (Get-Process -Id $PID).Path $target -Force
 
     $cert = New-SelfSignedCertificateForTest

@@ -3,7 +3,7 @@
 #include <cstdlib>
 #include <iostream>
 
-using namespace prismshade::windows;
+using namespace dazed::windows;
 
 static void require(bool value, const char *message)
 {
@@ -21,7 +21,7 @@ int main()
    const wchar_t *setup[] = {L"overlay.exe", L"--setup"};
    const wchar_t *manualCheck[] = {L"overlay.exe", L"--manual-check"};
    require(overlay_launch(2, manualCheck).mode == OverlayMode::ManualCheck, "Manual synthetic control unavailable");
-   require(overlay_launch(2, setup).mode == OverlayMode::Setup, "Explicit PrismShade setup unavailable");
+   require(overlay_launch(2, setup).mode == OverlayMode::Setup, "Explicit Dazed setup unavailable");
    const wchar_t *captureCheck[] = {L"overlay.exe", L"--capture-check"};
    require(overlay_launch(2, captureCheck).mode == OverlayMode::CaptureCheck, "Window capture control unavailable");
    const wchar_t *game[] = {L"overlay.exe", L"--pid", L"1234"};

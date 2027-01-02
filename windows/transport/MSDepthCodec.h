@@ -19,7 +19,7 @@
 //
 // Only recordings use this. The live depth path keeps the client's surface
 // untouched: quantising there would round the depth the effects sample.
-namespace prismshade::windows::depthcodec {
+namespace dazed::windows::depthcodec {
 
 constexpr std::uint32_t kDroppedBits = 5;
 constexpr std::uint32_t kPlanes = 4;
@@ -41,4 +41,4 @@ std::size_t encode(const float *depth, std::uint32_t width, std::uint32_t height
 bool decode(const std::uint8_t *encoded, std::size_t size, std::uint32_t width, std::uint32_t height,
    float *out);
 
-} // namespace prismshade::windows::depthcodec
+} // namespace dazed::windows::depthcodec

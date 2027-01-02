@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // Values are the OverlayDepth query's wire contract. Zero also covers older
 // hosts which do not handle the query. Append new states without renumbering.

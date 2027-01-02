@@ -3,7 +3,7 @@
 #include <cstdlib>
 #include <iostream>
 
-using namespace prismshade::windows;
+using namespace dazed::windows;
 
 static void require(bool value, const char *message)
 {
@@ -21,12 +21,12 @@ int main()
    WNDCLASSW windowClass{};
    windowClass.lpfnWndProc = DefWindowProcW;
    windowClass.hInstance = instance;
-   windowClass.lpszClassName = L"PrismShadeWindowControl";
+   windowClass.lpszClassName = L"DazedWindowControl";
    require(RegisterClassW(&windowClass) != 0, "Control window class unavailable");
-   const HWND target = CreateWindowW(windowClass.lpszClassName, L"PrismShade synthetic target",
+   const HWND target = CreateWindowW(windowClass.lpszClassName, L"Dazed synthetic target",
       WS_OVERLAPPEDWINDOW, 80, 80, 900, 650, nullptr, nullptr, instance, nullptr);
    const HWND overlay = CreateWindowExW(OverlayExtendedStyle, windowClass.lpszClassName,
-      L"PrismShade synthetic overlay", OverlayWindowStyle, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr);
+      L"Dazed synthetic overlay", OverlayWindowStyle, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr);
    require(target && overlay, "Synthetic windows unavailable");
    ShowWindow(target, SW_SHOWNOACTIVATE);
    require(configure_overlay_window(overlay), "Layered transparent window configuration failed");
@@ -54,7 +54,7 @@ int main()
       "Overlay intercepts input by default");
    require((GetWindowLongPtrW(overlay, GWL_STYLE) & (WS_CAPTION | WS_THICKFRAME)) == 0,
       "Overlay has opaque window chrome");
-   require(set_overlay_editing(overlay, true), "PrismShade editing input unavailable");
+   require(set_overlay_editing(overlay, true), "Dazed editing input unavailable");
    require((GetWindowLongPtrW(overlay, GWL_EXSTYLE) & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) == 0,
       "Editing mode remains click-through");
    require(set_overlay_editing(overlay, false), "Click-through restoration failed");
@@ -63,7 +63,7 @@ int main()
 
    require(window_shown_to_user(target), "A shown window reads as hidden from the person");
    require(!window_shown_to_user(nullptr), "No window reads as shown");
-   const HWND empty = CreateWindowW(windowClass.lpszClassName, L"PrismShade synthetic empty",
+   const HWND empty = CreateWindowW(windowClass.lpszClassName, L"Dazed synthetic empty",
       WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
    require(empty != nullptr, "Synthetic empty window unavailable");
    ShowWindow(empty, SW_SHOWNOACTIVATE);

@@ -1,6 +1,6 @@
 @echo off
 setlocal enabledelayedexpansion
-title PrismShade - live depth test
+title Dazed - live depth test
 cd /d "%~dp0out\launcher\target\release"
 
 set "MODE=%~1"
@@ -33,22 +33,22 @@ rem place on every test is what started the client timing out on its own load,
 rem and a session that is already in the place is a better test anyway.
 if /i "%MODE%"=="reattach" goto keepClient
 taskkill /F /IM overlay.exe                     >nul 2>&1
-taskkill /F /IM prismshade-injector.exe         >nul 2>&1
+taskkill /F /IM dazed-injector.exe         >nul 2>&1
 taskkill /F /IM injector.exe                    >nul 2>&1
 taskkill /F /IM RobloxPlayerBeta.exe            >nul 2>&1
 ping -n 3 127.0.0.1 >nul
 :keepClient
 
 echo   [2/5] clearing every bisect switch
-for %%F in (prismshade-no-thunks.flag prismshade-no-sample.flag prismshade-no-clone.flag prismshade-direct-thunk.flag prismshade-no-flip.flag prismshade-inline-om.flag prismshade-no-inline.flag prismshade-om-buildonly.flag prismshade-om-patch.flag prismshade-stop-after-map.flag prismshade-stop-after-attach.flag prismshade-stop-after-publish.flag prismshade-decode-only.flag) do (
+for %%F in (dazed-no-thunks.flag dazed-no-sample.flag dazed-no-clone.flag dazed-direct-thunk.flag dazed-no-flip.flag dazed-inline-om.flag dazed-no-inline.flag dazed-om-buildonly.flag dazed-om-patch.flag dazed-stop-after-map.flag dazed-stop-after-attach.flag dazed-stop-after-publish.flag dazed-decode-only.flag) do (
     if exist "%%F" del "%%F" >nul 2>&1
 )
-if /i "%MODE%"=="map"            echo 1> "prismshade-stop-after-map.flag"
-if /i "%MODE%"=="attach"         echo 1> "prismshade-stop-after-attach.flag"
-if /i "%MODE%"=="buildonly"      echo 1> "prismshade-om-buildonly.flag"
-if /i "%MODE%"=="publish"        echo 1> "prismshade-stop-after-publish.flag"
-if /i "%MODE%"=="decode"        echo 1> "prismshade-decode-only.flag"
-if /i "%MODE%"=="patch"         echo 1> "prismshade-om-patch.flag"
+if /i "%MODE%"=="map"            echo 1> "dazed-stop-after-map.flag"
+if /i "%MODE%"=="attach"         echo 1> "dazed-stop-after-attach.flag"
+if /i "%MODE%"=="buildonly"      echo 1> "dazed-om-buildonly.flag"
+if /i "%MODE%"=="publish"        echo 1> "dazed-stop-after-publish.flag"
+if /i "%MODE%"=="decode"        echo 1> "dazed-decode-only.flag"
+if /i "%MODE%"=="patch"         echo 1> "dazed-om-patch.flag"
 
 if /i "%MODE%"=="reattach" (
     echo   [3/5] keeping the client that is already open
@@ -101,8 +101,8 @@ if !ticks! LSS 16 goto waitScene
 if !settled! LSS 6 goto waitScene
 echo   [4/5] settled on PID !NOW! after !ticks!s
 
-set "PRISMSHADE_BODY_STAGE=23"
-set "PRISMSHADE_PATCH_SWAPCHAIN=1"
+set "DAZED_BODY_STAGE=23"
+set "DAZED_PATCH_SWAPCHAIN=1"
 
 echo   [5/5] attaching the depth host, ~15 second window, up to 3 attempts
 echo.
@@ -128,7 +128,7 @@ set "OUTLOG=%LOG%\depth-!LIVE!-live-!RANDOM!.log"
 rem Bounded, not 0: frames=0 means "stream until the game exits", and that is what
 rem made this window sit on "attempt 1" forever with the host happily streaming
 rem depth=waiting into the log.  450 host frames is about fifteen seconds.
-".\prismshade-injector.exe" external !LIVE! 450 > "!OUTLOG!" 2>&1
+".\dazed-injector.exe" external !LIVE! 450 > "!OUTLOG!" 2>&1
 set "HOSTEXIT=!errorlevel!"
 findstr /c:"attach ok=1" "!OUTLOG!" >nul 2>&1
 if not errorlevel 1 goto attached
@@ -155,7 +155,7 @@ if errorlevel 1 (
 echo   host exit=!HOSTEXIT!  log=!OUTLOG!
 
 :done
-for %%F in (prismshade-stop-after-map.flag prismshade-stop-after-attach.flag prismshade-stop-after-publish.flag prismshade-decode-only.flag prismshade-om-buildonly.flag prismshade-om-patch.flag) do if exist "%%F" del "%%F" >nul 2>&1
+for %%F in (dazed-stop-after-map.flag dazed-stop-after-attach.flag dazed-stop-after-publish.flag dazed-decode-only.flag dazed-om-buildonly.flag dazed-om-patch.flag) do if exist "%%F" del "%%F" >nul 2>&1
 echo.
 echo   Window closes itself in 30 seconds.
 ping -n 31 127.0.0.1 >nul

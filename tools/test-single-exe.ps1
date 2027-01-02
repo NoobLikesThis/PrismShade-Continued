@@ -1,7 +1,7 @@
 param([Parameter(Mandatory = $true)][string]$Executable)
 $ErrorActionPreference = "Stop"
 $exe = (Resolve-Path -LiteralPath $Executable).Path
-$reportPath = Join-Path $env:LOCALAPPDATA "PrismShade\bootstrap-last-run.json"
+$reportPath = Join-Path $env:LOCALAPPDATA "Dazed\bootstrap-last-run.json"
 function Prepare-Kit {
    $process = Start-Process -FilePath $exe -ArgumentList "--prepare-only" -PassThru -Wait
    if ($process.ExitCode -ne 0) { throw "Preparation failed: $(Get-Content -LiteralPath $reportPath -Raw)" }
@@ -17,10 +17,10 @@ foreach ($entry in $manifest.sha256.PSObject.Properties) {
    if ($actual -ne $entry.Value) { throw "Extracted hash mismatch: $($entry.Name)" }
 }
 $active = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($kit, [StringComparison]::OrdinalIgnoreCase) }
-if ($active) { throw "Close the running PrismShade build before testing repair." }
-$preset = Join-Path $kit "PrismShadePreset.ini"
+if ($active) { throw "Close the running Dazed build before testing repair." }
+$preset = Join-Path $kit "DazedPreset.ini"
 $originalPreset = [IO.File]::ReadAllBytes($preset)
-$probe = Join-Path $kit "prismshade-shaders\Shaders\Community\PrismShadeBootstrapControl.fx"
+$probe = Join-Path $kit "dazed-shaders\Shaders\Community\DazedBootstrapControl.fx"
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $probe) | Out-Null
 $runtime = Join-Path $kit "dxgi.dll"
 try {

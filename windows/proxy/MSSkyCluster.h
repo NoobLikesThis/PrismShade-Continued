@@ -20,7 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // Where one PSSetShader call came from, plus the moment it was seen.
 struct ShaderCallSite {

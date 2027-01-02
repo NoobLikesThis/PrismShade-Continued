@@ -111,7 +111,7 @@ export interface AppInfo {
 
 export type Place = "kit" | "logs" | "shaders" | "presets";
 
-export const SETTINGS_CHANGED = "prismshade:settings-changed";
+export const SETTINGS_CHANGED = "dazed:settings-changed";
 
 export function appInfo(): Promise<AppInfo> {
    return invoke<AppInfo>("app_info");
@@ -210,7 +210,7 @@ export function gamesFeed(force = false): Promise<GamesFeed> {
    return invoke<GamesFeed>("games_feed", { force });
 }
 
-// Starts or reuses the PrismShade session, joins the place through Roblox's deep link and records it as recent.
+// Starts or reuses the Dazed session, joins the place through Roblox's deep link and records it as recent.
 export function playGame(placeId: number, name: string): Promise<void> {
    return invoke<void>("play_game", { placeId, name });
 }
@@ -352,7 +352,7 @@ export interface CustomizationStatus {
 }
 
 // Custom Roblox cursor / emote wheel PNGs and font files, stored under
-// %LOCALAPPDATA%\PrismShade\customization and applied to installed versions.
+// %LOCALAPPDATA%\Dazed\customization and applied to installed versions.
 export function customizationStatus(): Promise<CustomizationStatus> {
    return invoke<CustomizationStatus>("customization_status");
 }
@@ -441,7 +441,7 @@ export function dlss5OpenFolder(): Promise<void> {
 }
 
 // The two NVIDIA runtimes are not redistributable; the person points at the copies
-// they already have and PrismShade keeps them beside its own download.
+// they already have and Dazed keeps them beside its own download.
 export async function chooseRuntimeFiles(): Promise<string[]> {
    const picked = await open({
       title: "Choose nvngx_dlss.dll and nvngx_dlssnr.dll",
@@ -454,7 +454,7 @@ export async function chooseRuntimeFiles(): Promise<string[]> {
 }
 
 export async function chooseKitFolder(): Promise<string | null> {
-   const picked = await open({ title: "Choose the PrismShade kit folder", directory: true, multiple: false });
+   const picked = await open({ title: "Choose the Dazed kit folder", directory: true, multiple: false });
 
    return typeof picked === "string" ? picked : null;
 }

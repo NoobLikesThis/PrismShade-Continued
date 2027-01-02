@@ -42,7 +42,7 @@ struct Bridge {
       wchar_t temp[MAX_PATH]{};
       if (GetTempPathW(MAX_PATH, temp) == 0) return false;
       wchar_t path[MAX_PATH]{};
-      std::swprintf(path, MAX_PATH, L"%lsprismshade-bridge-%lu.txt", temp, static_cast<unsigned long>(pid));
+      std::swprintf(path, MAX_PATH, L"%lsdazed-bridge-%lu.txt", temp, static_cast<unsigned long>(pid));
       HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
       if (file == INVALID_HANDLE_VALUE) return false;

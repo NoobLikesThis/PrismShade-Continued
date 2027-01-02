@@ -8,7 +8,7 @@
 // menu keeps moving while the game is still. On the hook path the loop runs
 // once per display refresh and the refresh interval stays zero, so display
 // pacing draws on every pass.
-namespace prismshade::windows {
+namespace dazed::windows {
 
 enum class FramePacing {
    display,

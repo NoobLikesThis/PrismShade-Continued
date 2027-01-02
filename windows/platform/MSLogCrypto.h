@@ -10,10 +10,10 @@
 //
 // A build carries one key, baked in at configure time, and every log the previous
 // session wrote is encrypted with it at start-up. The same key is compiled into
-// PrismShade-LogView.exe, which ships beside the installer so a log can still be
+// Dazed-LogView.exe, which ships beside the installer so a log can still be
 // read back. A different build generates a different key, so a viewer from one
 // build reads only its own logs.
-namespace prismshade::logging {
+namespace dazed::logging {
 
 // True when this build was given a key. Development builds have none and leave
 // their logs as plain text.
@@ -28,7 +28,7 @@ bool encrypt_file(const std::filesystem::path &source, const std::filesystem::pa
 bool decrypt_file(const std::filesystem::path &source, std::string &text);
 
 // Encrypts every *.log under `folder` into a .plog beside it and deletes or
-// truncates the plain file. PrismShade.log included. Returns how many files were
+// truncates the plain file. Dazed.log included. Returns how many files were
 // sealed. Only safe for files whose writers have closed (start-up and tests):
 // truncating under a live writer leaves its offset past EOF, so the next write
 // looks like a fresh append; the live controller uses LogSealer instead.

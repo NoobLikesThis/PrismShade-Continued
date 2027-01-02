@@ -1,8 +1,8 @@
 # Creates one top-level window with a chosen class name and title, then idles.
 # Used to test whether the Roblox client reacts to the controller's window names.
 param(
-   [string]$ClassName = "PrismShadeController",
-   [string]$Title = "PrismShade",
+   [string]$ClassName = "DazedController",
+   [string]$Title = "Dazed",
    [int]$Seconds = 20
 )
 

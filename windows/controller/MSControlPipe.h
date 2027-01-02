@@ -5,7 +5,7 @@
 
 #include <filesystem>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 ProcessIdentity process_identity(HANDLE process);
 bool matching_process(ProcessIdentity identity);

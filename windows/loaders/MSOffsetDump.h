@@ -5,7 +5,7 @@
 #include <string>
 
 // Per-build offsets harvested from a live client by
-// `prismshade-injector.exe dump <pid> [outdir]`.
+// `dazed-injector.exe dump <pid> [outdir]`.
 //
 // Two kinds of value end up in the file and they are not interchangeable:
 //   * build-durable: module RVAs and the swapchain field offset.  These stay
@@ -16,7 +16,7 @@
 // The loader refuses a file whose recorded client build does not match the
 // process it is attached to, so a stale dump can never be applied silently.
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 struct OffsetDump {
    // Format 5: complete build identity plus the measured camera offsets.
@@ -91,4 +91,4 @@ bool offsets_match_build(const OffsetDump &dump, std::uint32_t pid);
 // keyed by.  Lets the runtime name a cache entry before it has read one.
 bool client_build_identity(std::uint32_t pid, std::uint64_t *size, std::uint32_t *stamp);
 
-} // namespace prismshade::windows
+} // namespace dazed::windows

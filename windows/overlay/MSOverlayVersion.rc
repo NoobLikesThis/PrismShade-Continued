@@ -6,7 +6,7 @@
 // name, so the NVIDIA app resolved some unrelated title and offered no filters
 // at all.
 //
-// The build names this executable eurotrucks2.exe (PRISMSHADE_WINDOWS_OVERLAY_NAME)
+// The build names this executable eurotrucks2.exe (DAZED_WINDOWS_OVERLAY_NAME)
 // and this block carries the same strings that profile has, so the NVIDIA app
 // shows one known title and hands the overlay its filter set.
 VS_VERSION_INFO VERSIONINFO

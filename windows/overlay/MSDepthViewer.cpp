@@ -11,7 +11,7 @@
 #include <thread>
 #include <vector>
 
-using namespace prismshade::windows;
+using namespace dazed::windows;
 
 static Handle stopped;
 static std::mutex imageLock;
@@ -158,7 +158,7 @@ int wmain(int count, wchar_t **arguments)
 {
    const bool check = count == 3 && wcscmp(arguments[1], L"--check") == 0;
    if (count != 2 && !check) {
-      std::fputs("usage: prismshade-depth.exe [--check] <PID>\n", stderr);
+      std::fputs("usage: dazed-depth.exe [--check] <PID>\n", stderr);
       return 2;
    }
    wchar_t *end = nullptr;
@@ -179,10 +179,10 @@ int wmain(int count, wchar_t **arguments)
       WNDCLASSW windowClass{};
       windowClass.lpfnWndProc = window_proc;
       windowClass.hInstance = instance;
-      windowClass.lpszClassName = L"PrismShadeRawDepth";
+      windowClass.lpszClassName = L"DazedRawDepth";
       windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
       RegisterClassW(&windowClass);
-      HWND window = CreateWindowExW(WS_EX_TOPMOST, windowClass.lpszClassName, L"PrismShade - raw depth diagnostic",
+      HWND window = CreateWindowExW(WS_EX_TOPMOST, windowClass.lpszClassName, L"Dazed - raw depth diagnostic",
          WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 960, 600, nullptr, nullptr, instance, nullptr);
       if (window) {
          SetTimer(window, 1, 100, nullptr);

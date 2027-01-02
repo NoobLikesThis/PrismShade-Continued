@@ -23,7 +23,7 @@ $paths | Sort-Object -Unique | ForEach-Object {
 }
 
 Write-Output "=== our binaries running right now ==="
-Get-Process prismshade-injector, PrismShadeRuntime, prismshade_depth_target |
+Get-Process dazed-injector, DazedRuntime, dazed_depth_target |
    Select-Object Id, ProcessName, Path | Format-List
 
 Write-Output "=== recent application-log entries mentioning Roblox ==="

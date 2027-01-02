@@ -2,7 +2,7 @@
 
 #include "../platform/MSWin32.h"
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 struct FixtureShutdownResult {
    DWORD pid = 0;

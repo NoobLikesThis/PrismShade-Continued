@@ -31,7 +31,7 @@
 
 // Defined beside the capture they gate in MSProxyDepth.cpp.  The header is not
 // part of this change, so the two entry points are declared here.
-namespace prismshade::windows {
+namespace dazed::windows {
 bool proxy_depth_format_supported(DXGI_FORMAT format);
 bool proxy_depth_drain(ID3D11DeviceContext *context);
 bool proxy_handoff_pointer(const char *text, std::uintptr_t &pointer);
@@ -42,13 +42,13 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 // The module has no console and the host cannot see its failures, so every step
-// that can refuse writes one line to %TEMP%\prismshade-proxy.txt.  A run that
+// that can refuse writes one line to %TEMP%\dazed-proxy.txt.  A run that
 // publishes nothing has to say which step it stopped at.
 void trace(const char *line)
 {
    wchar_t folder[MAX_PATH]{};
    if (GetTempPathW(MAX_PATH, folder) == 0) return;
-   const std::wstring path = std::wstring(folder) + L"prismshade-proxy.txt";
+   const std::wstring path = std::wstring(folder) + L"dazed-proxy.txt";
    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
    if (file == INVALID_HANDLE_VALUE) return;
@@ -77,7 +77,7 @@ void trace_loaded_once()
    if (traced.exchange(true)) return;
    wchar_t folder[MAX_PATH]{};
    if (GetTempPathW(MAX_PATH, folder) == 0) return;
-   const std::wstring path = std::wstring(folder) + L"prismshade-proxy-loaded.txt";
+   const std::wstring path = std::wstring(folder) + L"dazed-proxy-loaded.txt";
    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
       nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
    if (file == INVALID_HANDLE_VALUE) return;
@@ -151,7 +151,7 @@ ComPtr<IDXGIFactory> gFactoryObject;
 void *gOriginalCreateSwapChain = nullptr;
 void *gOriginalCreateSwapChainForHwnd = nullptr;
 
-prismshade::windows::SkyCluster gCluster;
+dazed::windows::SkyCluster gCluster;
 
 // ID3D11DeviceContext method table: IUnknown's three, ID3D11DeviceChild's four,
 // then VSSetConstantBuffers at 7 and PSSetShader at 9.
@@ -218,7 +218,7 @@ int depth_score(const D3D11_TEXTURE2D_DESC &description, UINT swapWidth, UINT sw
    if (description.Width == 0 || description.Height == 0) return 0;
    if (description.ArraySize != 1) return 0;
    if (description.Width < 320 || description.Height < 200) return 0;
-   if (!prismshade::windows::proxy_depth_format_supported(description.Format)) return 0;
+   if (!dazed::windows::proxy_depth_format_supported(description.Format)) return 0;
    const bool sameShape = description.Width == swapWidth && description.Height == swapHeight;
    if (!sameShape) {
       const bool sameAspect = static_cast<unsigned long long>(description.Width) * swapHeight
@@ -329,7 +329,7 @@ constexpr std::uint64_t kAttachMagic = 0x50534131;   // "PSA1"
 void attach_request_name(wchar_t (&name)[96])
 {
    const std::uint32_t pid = GetCurrentProcessId();
-   swprintf_s(name, L"Local\\PrismShadeAttachRequest-%u", pid);
+   swprintf_s(name, L"Local\\DazedAttachRequest-%u", pid);
 }
 
 DWORD WINAPI attach_worker(void *)
@@ -354,7 +354,7 @@ DWORD WINAPI attach_worker(void *)
       wchar_t folder[MAX_PATH]{};
       if (GetTempPathW(MAX_PATH, folder) == 0) return 0;
       wchar_t path[MAX_PATH]{};
-      swprintf_s(path, L"%lsprismshade-attach-%lu.txt", folder,
+      swprintf_s(path, L"%lsdazed-attach-%lu.txt", folder,
          static_cast<unsigned long>(GetCurrentProcessId()));
       HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -366,7 +366,7 @@ DWORD WINAPI attach_worker(void *)
             text[got] = 0;
             tracef("worker: handoff file says %s", text);
             std::uintptr_t value = 0;
-            if (prismshade::windows::proxy_handoff_pointer(text, value)) {
+            if (dazed::windows::proxy_handoff_pointer(text, value)) {
                auto *chain = reinterpret_cast<IDXGISwapChain *>(value);
                unsigned long long area = 0;
                __try {
@@ -440,11 +440,11 @@ bool sample_bound_depth()
    // cascade or a mask, not the depth every effect should sample.
    if (description.Width < 320 || description.Height < 200) return false;
    if (description.Width > 4096 || description.Height > 4096) return false;
-   prismshade::windows::proxy_depth_capture(gDevice.Get(), gContext.Get(), depth.Get(),
+   dazed::windows::proxy_depth_capture(gDevice.Get(), gContext.Get(), depth.Get(),
       gFrame.load(std::memory_order_relaxed));
    // Test seam only: it reads the queued frame synchronously.  Present never
    // waits on a copy.
-   return prismshade::windows::proxy_depth_drain(gContext.Get());
+   return dazed::windows::proxy_depth_drain(gContext.Get());
 }
 
 // Owner module of a PSSetShader caller. GetModuleHandleExW takes the loader lock
@@ -484,7 +484,7 @@ void STDMETHODCALLTYPE hook_set_shader(ID3D11DeviceContext *context, ID3D11Pixel
    if (caller == nullptr) return;
    HMODULE owner = module_of_caller(caller);
    if (owner == nullptr) return;
-   prismshade::windows::ShaderCallSite site{};
+   dazed::windows::ShaderCallSite site{};
    site.module = reinterpret_cast<std::uintptr_t>(owner);
    site.rva = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(caller)
       - reinterpret_cast<std::uintptr_t>(owner));
@@ -499,7 +499,7 @@ bool overlay_process()
 {
    static const bool overlay = [] {
       const HMODULE self = GetModuleHandleW(nullptr);
-      return self != nullptr && GetProcAddress(self, "PrismShadeOverlayDepthView") != nullptr;
+      return self != nullptr && GetProcAddress(self, "DazedOverlayDepthView") != nullptr;
    }();
    return overlay;
 }
@@ -527,7 +527,7 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
             || height != gSwapHeight.load(std::memory_order_relaxed)) {
             gSwapWidth.store(width, std::memory_order_relaxed);
             gSwapHeight.store(height, std::memory_order_relaxed);
-            prismshade::windows::proxy_depth_expect(width, height);
+            dazed::windows::proxy_depth_expect(width, height);
             gCandidate.Reset();
             gCandidateScore = 0;
             reset_considered_depth();
@@ -548,10 +548,10 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
          gCandidateScore = 0;
          // Let go of the surfaces and device references held for a candidate
          // nobody renders into any more.
-         prismshade::windows::proxy_depth_close();
+         dazed::windows::proxy_depth_close();
       } else {
          gSampleFrame = frame;
-         const bool captured = prismshade::windows::proxy_depth_capture(gDevice.Get(),
+         const bool captured = dazed::windows::proxy_depth_capture(gDevice.Get(),
             gContext.Get(), gCandidate.Get(), frame);
          static unsigned captures = 0;
          if (captures++ < 3) tracef("present: capture=%d frame=%llu score=%d",
@@ -688,7 +688,7 @@ bool attach_swapchain(IDXGISwapChain *swap)
    if (SUCCEEDED(swap->GetDesc(&shape))) {
       gSwapWidth = shape.BufferDesc.Width;
       gSwapHeight = shape.BufferDesc.Height;
-      prismshade::windows::proxy_depth_expect(shape.BufferDesc.Width, shape.BufferDesc.Height);
+      dazed::windows::proxy_depth_expect(shape.BufferDesc.Width, shape.BufferDesc.Height);
    }
    // Present first: a frame counter has to exist before the first sample.
    if (!install_present(swap)) return false;
@@ -737,7 +737,7 @@ Function real_export(const char *name)
 
 }
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // The entry points exist for the loader and for a test host that loads this
 // module directly; the hooks install themselves from the DXGI calls below.
@@ -846,7 +846,7 @@ void proxy_stop()
       gRetiredTables[index] = nullptr;
    }
    gRetiredCount = 0;
-   prismshade::windows::proxy_effects_shutdown();
+   dazed::windows::proxy_effects_shutdown();
    gLastConsideredView.Reset();
    gLastConsideredScore = 0;
    gLastConsideredChainWidth = 0;
@@ -865,7 +865,7 @@ void proxy_stop()
 }
 
 bool proxy_ready() {
-   return prismshade::windows::proxy_start(GetModuleHandleW(nullptr));
+   return dazed::windows::proxy_start(GetModuleHandleW(nullptr));
 }
 
 // The DXGI entry points a client imports.  Each one forwards to the system
@@ -931,7 +931,7 @@ HRESULT WINAPI proxy_declare_adapter_removal_support()
    return real();
 }
 
-// Roblox resolves D3D11 through the dxgi proxy, as PrismShade's proxy does; a
+// Roblox resolves D3D11 through the dxgi proxy, as Dazed's proxy does; a
 // dxgi.dll that omits these names leaves the client with no device at all.
 HMODULE ensure_d3d11()
 {
@@ -1057,69 +1057,69 @@ PS_DXGI_FORWARD(proxy_dxgi_report_adapter_configuration, "DXGIReportAdapterConfi
 // Entry the depth host calls inside the client after LoadLibrary.  Present and
 // the shader slot are exchanged on copies of the client's own tables, so this
 // writes no code page and allocates nothing in an image region.
-extern "C" __declspec(dllexport) void PrismShadeReleaseTargets(void)
+extern "C" __declspec(dllexport) void DazedReleaseTargets(void)
 {
-   prismshade::windows::proxy_effects_release_targets();
+   dazed::windows::proxy_effects_release_targets();
 }
 
-extern "C" __declspec(dllexport) int PrismShadeDrawMenu(void *backbuffer)
+extern "C" __declspec(dllexport) int DazedDrawMenu(void *backbuffer)
 {
-   prismshade::windows::proxy_effects_menu(static_cast<ID3D11Texture2D *>(backbuffer));
+   dazed::windows::proxy_effects_menu(static_cast<ID3D11Texture2D *>(backbuffer));
    return 1;
 }
 
-extern "C" __declspec(dllexport) int PrismShadeInitEngine(void *swapchain, void *device, void *context)
+extern "C" __declspec(dllexport) int DazedInitEngine(void *swapchain, void *device, void *context)
 {
-   return prismshade::windows::proxy_effects_init(static_cast<IDXGISwapChain *>(swapchain),
+   return dazed::windows::proxy_effects_init(static_cast<IDXGISwapChain *>(swapchain),
       static_cast<ID3D11Device *>(device), static_cast<ID3D11DeviceContext *>(context)) ? 1 : 0;
 }
 
-extern "C" __declspec(dllexport) int PrismShadeInitEngineEx(void *window, void *device, void *context,
+extern "C" __declspec(dllexport) int DazedInitEngineEx(void *window, void *device, void *context,
    unsigned width, unsigned height)
 {
-   return prismshade::windows::proxy_effects_init_window(static_cast<HWND>(window),
+   return dazed::windows::proxy_effects_init_window(static_cast<HWND>(window),
       static_cast<ID3D11Device *>(device), static_cast<ID3D11DeviceContext *>(context),
       width, height) ? 1 : 0;
 }
 
-extern "C" __declspec(dllexport) void PrismShadeShutdownEngine()
+extern "C" __declspec(dllexport) void DazedShutdownEngine()
 {
-   prismshade::windows::proxy_effects_shutdown();
+   dazed::windows::proxy_effects_shutdown();
 }
 
-__declspec(dllexport) int PrismShadeDrawFrame(void *swapchain, void *device, void *context,
+__declspec(dllexport) int DazedDrawFrame(void *swapchain, void *device, void *context,
    void *depth, unsigned long long frame)
 {
    // Called by the overlay from its own frame loop. No hook, no vtable write, and
    // no work triggered from inside a Present: the engine initialises on the first
    // frame the overlay draws.
-   prismshade::windows::proxy_effects_present(static_cast<IDXGISwapChain *>(swapchain),
+   dazed::windows::proxy_effects_present(static_cast<IDXGISwapChain *>(swapchain),
       static_cast<ID3D11Device *>(device), static_cast<ID3D11DeviceContext *>(context),
       static_cast<ID3D11Texture2D *>(depth), frame);
    return 1;
 }
 
-__declspec(dllexport) int PrismShadeDrawFrameTo(void *target, void *depth, unsigned long long frame)
+__declspec(dllexport) int DazedDrawFrameTo(void *target, void *depth, unsigned long long frame)
 {
-   prismshade::windows::proxy_effects_render_to(static_cast<ID3D11Texture2D *>(target),
+   dazed::windows::proxy_effects_render_to(static_cast<ID3D11Texture2D *>(target),
       static_cast<ID3D11Texture2D *>(depth), frame);
    return 1;
 }
 
-__declspec(dllexport) int PrismShadeUsesDepth(void)
+__declspec(dllexport) int DazedUsesDepth(void)
 {
-   return prismshade::windows::proxy_effects_uses_depth() ? 1 : 0;
+   return dazed::windows::proxy_effects_uses_depth() ? 1 : 0;
 }
 
-__declspec(dllexport) int PrismShadeAttachSwapchain(void *swapchain)
+__declspec(dllexport) int DazedAttachSwapchain(void *swapchain)
 {
    // Started here, not in DllMain: creating a thread under the loader lock is
    // the deadlock hazard the loader documents against.
    start_attach_worker();
-   return prismshade::windows::proxy_attach_swapchain(swapchain) ? 1 : 0;
+   return dazed::windows::proxy_attach_swapchain(swapchain) ? 1 : 0;
 }
 
-__declspec(dllexport) int PrismShadeProxySampleNow()
+__declspec(dllexport) int DazedProxySampleNow()
 {
    return sample_bound_depth() ? 1 : 0;
 }

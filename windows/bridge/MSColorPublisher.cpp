@@ -11,7 +11,7 @@
 #include <process.h>
 #include <exception>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 using Microsoft::WRL::ComPtr;
 // Defined in MSDepthPublisher.cpp beside the account-only pipe DACL.
@@ -92,7 +92,7 @@ static unsigned int __stdcall worker_entry(void *)
       catch (...) { if (log.file()) std::fputs("ERROR color publisher unknown exception\n", log.file()); }
       if (log.file()) std::fprintf(log.file(), "STOP color publisher requested=%u\n",
          WaitForSingleObject(stopped.get(), 0) == WAIT_OBJECT_0 ? 1U : 0U);
-   } catch (...) { OutputDebugStringW(L"PrismShade color publisher diagnostics failed\n"); }
+   } catch (...) { OutputDebugStringW(L"Dazed color publisher diagnostics failed\n"); }
    connected = false;
    return 0;
 }
@@ -102,7 +102,7 @@ bool color_publisher_start()
    // Same rule as the depth publisher: the page store needs no worker, and the
    // pipe worker is a development-only path.
    if (publisher_bridge_active()) return false;
-#if defined(PRISMSHADE_ALLOW_PIPE_PUBLISHER)
+#if defined(DAZED_ALLOW_PIPE_PUBLISHER)
    stopped.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
    updated.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
    if (!stopped || !updated) return false;

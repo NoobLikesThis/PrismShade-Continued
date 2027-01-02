@@ -31,9 +31,9 @@
 #include <utility>
 #include <vector>
 
-namespace pw = prismshade::windows;
+namespace pw = dazed::windows;
 
-namespace prismshade::windows {
+namespace dazed::windows {
 bool write_handoff_record(const std::filesystem::path &path, const void *data, std::size_t size);
 bool read_handoff_record(const std::filesystem::path &path, std::string &text);
 }
@@ -53,7 +53,7 @@ void require(bool condition, const char *what)
 std::filesystem::path scratch_directory()
 {
    const std::filesystem::path path = std::filesystem::temp_directory_path()
-      / ("prismshade-loader-bounds-" + std::to_string(GetCurrentProcessId()));
+      / ("dazed-loader-bounds-" + std::to_string(GetCurrentProcessId()));
    std::error_code ignored;
    std::filesystem::remove_all(path, ignored);
    std::filesystem::create_directories(path, ignored);
@@ -158,7 +158,7 @@ std::vector<std::uint8_t> make_section_image(std::uint32_t size_of_image,
 
 void detection_guard_controls()
 {
-   using namespace prismshade::windows::detection;
+   using namespace dazed::windows::detection;
    require(kExitCode == 69, "the detection guard exit code is 69");
    require(std::wstring(kMessage)
          == L"error code 69 - they detected us again <3 please tell the devs to fix it ( sorry blame roblox )",
@@ -430,7 +430,7 @@ void malformed_images(const std::filesystem::path &directory, DWORD pid, HANDLE 
 // the next.  They must round-trip and carry a real DACL, not a NULL one.
 void handoff_round_trip(const std::filesystem::path &directory)
 {
-   const std::filesystem::path path = directory / L"prismshade-section-test.txt";
+   const std::filesystem::path path = directory / L"dazed-section-test.txt";
    const char first[] = "7ffc6a7e0000 1dd909316b01ca6\n";
    const char second[] = "1d2f6870000 1dd908f31319a49\n";
    require(pw::write_handoff_record(path, first, sizeof(first) - 1),

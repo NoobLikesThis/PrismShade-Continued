@@ -16,7 +16,7 @@
 #include <d3d11.h>
 #include <cstdint>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // Copies `depth` into the shared surface, creating it the first time and again
 // when the game resizes or changes format.  Returns true when a handle was

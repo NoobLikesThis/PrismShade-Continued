@@ -5,7 +5,7 @@
 param(
     [string]$Client = 'C:\Users\Kai\Downloads\WEAO-LIVE-WindowsPlayer-version-4ea8e85481e34f46\RobloxPlayerBeta.exe',
     [string]$Dll    = 'C:\Users\Kai\Windows-prism-shade\out\launcher-kit\client\dxgi.dll',
-    [string]$Injector = 'C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\prismshade-injector.exe',
+    [string]$Injector = 'C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\dazed-injector.exe',
     [int]$Seconds = 40
 )
 $ErrorActionPreference = 'Stop'

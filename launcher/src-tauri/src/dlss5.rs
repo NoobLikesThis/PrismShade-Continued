@@ -1,8 +1,8 @@
-// DLSS 5, as PrismShade can honestly carry it.
+// DLSS 5, as Dazed can honestly carry it.
 //
 // The neural pass does not exist in a driver setting: it is an add-on that feeds
-// DLSS a frame, depth and motion vectors the game never supplied. PrismShade already
-// presents a captured frame through PrismShade and already supplies real client depth,
+// DLSS a frame, depth and motion vectors the game never supplied. Dazed already
+// presents a captured frame through Dazed and already supplies real client depth,
 // so the feeder can run in the overlay process and do its work on that frame.
 //
 // Nothing here is bundled. The pieces are other people's work and NVIDIA's runtime:
@@ -27,7 +27,7 @@ const FEEDER_URL: &str =
    "https://github.com/jlrouzies-fr/DLSS5-Feeder/releases/download/v2.0.0/DLSS5-Feeder-2.0.0.zip";
 const FEEDER_SHA: &str = "fa41fe2c5d3da803688775b802dc373a922daab0e721c8154a17066fcdd62584";
 const NEURAL_REPOSITORY: &str = "jlrouzies-fr/OptiScaler-DLSSNR-PreSR-Multipass";
-// The technique and the file it lives in, as they appear in a PrismShade preset.
+// The technique and the file it lives in, as they appear in a Dazed preset.
 const TECHNIQUE: &str = "DLSS5_Feed@DLSS5_Feed.fx";
 const MV_DEFINITION: &str = "DLSS5_MV_PROVIDER=5";
 const MAX_DOWNLOAD: u64 = 420 * 1024 * 1024;
@@ -94,7 +94,7 @@ fn root() -> Result<PathBuf, String> {
    let base = std::env::var_os("LOCALAPPDATA")
       .map(PathBuf::from)
       .ok_or("LOCALAPPDATA is not set")?;
-   Ok(base.join("PrismShade").join("dlss5"))
+   Ok(base.join("Dazed").join("dlss5"))
 }
 
 fn feeder_zip(root: &Path) -> PathBuf {
@@ -379,7 +379,7 @@ fn fetch(url: &str, limit: u64) -> Result<Vec<u8>, String> {
       .build();
    let response = agent
       .get(url)
-      .set("User-Agent", "PrismShade-DLSS5/0.1")
+      .set("User-Agent", "Dazed-DLSS5/0.1")
       .call()
       .map_err(|error| format!("download failed: {error}"))?;
 
@@ -481,7 +481,7 @@ fn fetch_neural() -> Result<(), String> {
       .build();
    let response = agent
       .get(&format!("https://api.github.com/repos/{NEURAL_REPOSITORY}/releases/latest"))
-      .set("User-Agent", "PrismShade-DLSS5/0.1")
+      .set("User-Agent", "Dazed-DLSS5/0.1")
       .call()
       .map_err(|error| format!("release lookup failed: {error}"))?;
    let release: Release = serde_json::from_reader(response.into_reader())
@@ -757,11 +757,11 @@ fn patch_ini(journal: &mut Journal, root: &Path, kit: &Path, path: &Path, key: &
 }
 
 fn kit_preset(kit: &Path) -> PathBuf {
-   kit.join("PrismShadePreset.ini")
+   kit.join("DazedPreset.ini")
 }
 
 fn kit_engine_ini(kit: &Path) -> PathBuf {
-   kit.join("PrismShadeEngine.ini")
+   kit.join("DazedEngine.ini")
 }
 
 fn set_technique(kit: &Path, enabled: bool) -> Result<(), String> {
@@ -779,8 +779,8 @@ fn set_technique(kit: &Path, enabled: bool) -> Result<(), String> {
 // ---------------------------------------------------------------------- install
 
 pub fn install(kit: &Path) -> Result<DlssStatus, String> {
-   if !kit.join("PrismShadeEngine.dll").is_file() && !kit.join("dxgi.dll").is_file() {
-      return Err("the kit is not on disk yet. Start PrismShade once, then install.".into());
+   if !kit.join("DazedEngine.dll").is_file() && !kit.join("dxgi.dll").is_file() {
+      return Err("the kit is not on disk yet. Start Dazed once, then install.".into());
    }
 
    let root = root()?;
@@ -798,7 +798,7 @@ pub fn install(kit: &Path) -> Result<DlssStatus, String> {
       &root,
       kit,
       &effect,
-      &kit.join("prismshade-shaders").join("Shaders").join("DLSS5_Feed.fx"),
+      &kit.join("dazed-shaders").join("Shaders").join("DLSS5_Feed.fx"),
    )?;
 
    let neural = neural_dir(&root).join("OptiScaler.dll");
@@ -948,7 +948,7 @@ pub fn status(kit: Option<&Path>) -> DlssStatus {
 
    let installed = kit.is_some_and(|kit| {
       kit.join("dlss5-feed.addon64").is_file()
-         && kit.join("prismshade-shaders").join("Shaders").join("DLSS5_Feed.fx").is_file()
+         && kit.join("dazed-shaders").join("Shaders").join("DLSS5_Feed.fx").is_file()
    });
 
    let enabled = kit.is_some_and(|kit| {
@@ -1068,33 +1068,33 @@ mod tests {
    #[test]
    #[ignore]
    fn live_download_install_and_remove_round_trip() {
-      let base = std::env::temp_dir().join(format!("prismshade-dlss5-{}", std::process::id()));
+      let base = std::env::temp_dir().join(format!("dazed-dlss5-{}", std::process::id()));
       let _ = fs::remove_dir_all(&base);
       let kit = base.join("kit");
-      fs::create_dir_all(kit.join("prismshade-shaders/Shaders")).unwrap();
-      fs::write(kit.join("PrismShadeEngine.dll"), b"dll").unwrap();
+      fs::create_dir_all(kit.join("dazed-shaders/Shaders")).unwrap();
+      fs::write(kit.join("DazedEngine.dll"), b"dll").unwrap();
       fs::write(
-         kit.join("PrismShadeEngine.ini"),
-         "[GENERAL]\nEffectSearchPaths=.\\prismshade-shaders\\Shaders\\**\nPresetPath=.\\PrismShadePreset.ini\n",
+         kit.join("DazedEngine.ini"),
+         "[GENERAL]\nEffectSearchPaths=.\\dazed-shaders\\Shaders\\**\nPresetPath=.\\DazedPreset.ini\n",
       )
       .unwrap();
-      fs::write(kit.join("PrismShadePreset.ini"), "Techniques=Color@Color.fx\nTechniqueSorting=\n").unwrap();
+      fs::write(kit.join("DazedPreset.ini"), "Techniques=Color@Color.fx\nTechniqueSorting=\n").unwrap();
 
       download_feeder().expect("feeder download");
       let installed = install(&kit).expect("install");
       assert!(installed.installed);
       assert!(kit.join("dlss5-feed.addon64").is_file());
-      assert!(kit.join("prismshade-shaders/Shaders/DLSS5_Feed.fx").is_file());
-      assert!(fs::read_to_string(kit.join("PrismShadeEngine.ini")).unwrap().contains(MV_DEFINITION));
-      assert!(fs::read_to_string(kit.join("PrismShadePreset.ini")).unwrap().contains(TECHNIQUE));
+      assert!(kit.join("dazed-shaders/Shaders/DLSS5_Feed.fx").is_file());
+      assert!(fs::read_to_string(kit.join("DazedEngine.ini")).unwrap().contains(MV_DEFINITION));
+      assert!(fs::read_to_string(kit.join("DazedPreset.ini")).unwrap().contains(TECHNIQUE));
 
       let removed = remove(&kit).expect("remove");
       assert!(!removed.installed);
       assert!(!kit.join("dlss5-feed.addon64").exists());
-      let preset = fs::read_to_string(kit.join("PrismShadePreset.ini")).unwrap();
+      let preset = fs::read_to_string(kit.join("DazedPreset.ini")).unwrap();
       assert!(!preset.contains(TECHNIQUE));
       assert!(preset.contains("Color@Color.fx"));
-      assert!(!fs::read_to_string(kit.join("PrismShadeEngine.ini")).unwrap().contains(MV_DEFINITION));
+      assert!(!fs::read_to_string(kit.join("DazedEngine.ini")).unwrap().contains(MV_DEFINITION));
       let _ = fs::remove_dir_all(&base);
    }
 
@@ -1108,7 +1108,7 @@ mod tests {
    }
 
    fn scratch(name: &str) -> PathBuf {
-      let folder = std::env::temp_dir().join(format!("prismshade-dlss5-{name}-{}", std::process::id()));
+      let folder = std::env::temp_dir().join(format!("dazed-dlss5-{name}-{}", std::process::id()));
       let _ = fs::remove_dir_all(&folder);
       fs::create_dir_all(&folder).unwrap();
       folder

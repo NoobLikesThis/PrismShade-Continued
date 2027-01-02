@@ -426,7 +426,7 @@ export default function App() {
                   <div className="boot-error">
                      <div className="boot-error__card">
                         <Logo size={44} />
-                        <h1>PrismShade could not open</h1>
+                        <h1>Dazed could not open</h1>
                         <p>{loadError}</p>
                         <button type="button" className="button button--primary" onClick={loadSettings}>
                            Try again

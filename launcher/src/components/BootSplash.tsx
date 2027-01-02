@@ -27,7 +27,7 @@ export function BootSplash() {
    const stars = useMemo(() => makeStars(74), []);
 
    return (
-      <div className="boot" role="status" aria-label="Loading PrismShade">
+      <div className="boot" role="status" aria-label="Loading Dazed">
          <div className="boot__stars" aria-hidden="true">
             {stars.map((star, index) => (
                <span
@@ -48,7 +48,7 @@ export function BootSplash() {
          <div className="boot__glow" aria-hidden="true" />
          <div className="boot__centre">
             <Logo size={104} />
-            <span className="boot__name">PrismShade</span>
+            <span className="boot__name">Dazed</span>
             <div className="boot__track" aria-hidden="true">
                <div className="boot__bar" />
             </div>

@@ -6,7 +6,7 @@
 #include "MSWin32.h"
 #endif
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 inline bool supports_capture_hooks(std::uint16_t nativeMachine)
 {

@@ -7,15 +7,15 @@ Date: 2026-10-15
 ## Context
 
 The Windows kit is a folder of programs: `injector.exe` (the watcher, with its live console),
-the overlay, ReShade and `PrismShade.addon`. A tester starts them by double-clicking in the right
+the overlay, ReShade and `Dazed.addon`. A tester starts them by double-clicking in the right
 order and reads a console to know what is happening. The devs asked for a launcher that does this
-for them and looks as good as the macOS PrismShade Games app: grain, shaders, interactive controls
+for them and looks as good as the macOS Dazed Games app: grain, shaders, interactive controls
 and animation.
 
 ## Decision
 
 - The launcher is a Tauri 2 shell in Rust (`launcher/src-tauri/`) around a React and TypeScript
-  interface (`launcher/src/`), with its own identifier (`io.github.prism-shader.prismshade-windows`)
+  interface (`launcher/src/`), with its own identifier (`io.github.sucaline.dazed`)
   and an NSIS bundle. Its build products stay under `out/launcher`.
 - It drives the kit and does not replace any part of it. Start runs `injector.exe` from the chosen
   kit folder in its own console, as a double-click does. Open overlay runs the overlay executable.
@@ -36,7 +36,7 @@ and animation.
   shared highlights, Radix for switches, tabs and tooltips. Icons are Remix Icon only, chosen over
   Phosphor at the devs' request on 2026-10-15: line icons, with the filled variant on the active page.
   Nothing glows.
-- The one new visual is a hand-written GLSL fragment shader, `PrismField`: a beam meets a tilted
+- The one new visual is a hand-written GLSL fragment shader, `DazedField`: a beam meets a tilted
   glass square and leaves as a spectrum, with film grain. It is the Home card's art and fades into
   the tour. The pointer tilts the glass and bends the beam, on touch too. Its energy follows the
   kit's state: dim while idle, brighter while connecting, full while rendering.

@@ -6,7 +6,7 @@ use serde::Serialize;
 // Takes written by the overlay: one folder each, `color.mp4` and `depth.bin`.
 // The page only reads them - the overlay owns the writing, and a take the game was
 // closed on is still listed, marked unfinished rather than hidden.
-const FOLDER: &str = "PrismShade Captures";
+const FOLDER: &str = "Dazed Captures";
 const MAGIC: &[u8; 8] = b"PSCAPT01";
 
 #[derive(Serialize, Clone, Debug)]
@@ -170,7 +170,7 @@ pub fn presets(kit_dir: &Path) -> Vec<String> {
             })
             .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
             .filter(|name| {
-               !crate::payload::is_generated_config(name) && !name.eq_ignore_ascii_case("PrismShade.ini")
+               !crate::payload::is_generated_config(name) && !name.eq_ignore_ascii_case("Dazed.ini")
             }),
       );
    }
@@ -212,9 +212,9 @@ fn take_folder(path: &str) -> Result<PathBuf, String> {
 // asked for, encode beside the take. The renderer is its own process because the
 // overlay's chain lives inside a live Present hook.
 pub fn render(kit_dir: &Path, path: &str, height: u32, interp: u32) -> Result<String, String> {
-   let exe = kit_dir.join("prismshade-render.exe");
+   let exe = kit_dir.join("dazed-render.exe");
    if !exe.is_file() {
-      return Err("prismshade-render.exe is not in the kit folder. Re-extract the kit.".into());
+      return Err("dazed-render.exe is not in the kit folder. Re-extract the kit.".into());
    }
 
    let canonical = take_folder(path)?;
@@ -300,7 +300,7 @@ mod tests {
 
    #[test]
    fn a_folder_without_a_header_counts_as_no_frames() {
-      let folder = std::env::temp_dir().join(format!("prismshade-take-test-{}", std::process::id()));
+      let folder = std::env::temp_dir().join(format!("dazed-take-test-{}", std::process::id()));
       let _ = fs::remove_dir_all(&folder);
       fs::create_dir_all(&folder).unwrap();
       fs::write(folder.join("depth.bin"), b"not a take").unwrap();
@@ -311,7 +311,7 @@ mod tests {
 
    #[test]
    fn a_truncated_take_reports_what_it_holds() {
-      let folder = std::env::temp_dir().join(format!("prismshade-take-test2-{}", std::process::id()));
+      let folder = std::env::temp_dir().join(format!("dazed-take-test2-{}", std::process::id()));
       let _ = fs::remove_dir_all(&folder);
       fs::create_dir_all(&folder).unwrap();
       let mut bytes = Vec::new();
@@ -330,7 +330,7 @@ mod tests {
 
    #[test]
    fn a_cut_payload_record_is_unfinished_and_not_counted() {
-      let folder = std::env::temp_dir().join(format!("prismshade-take-test3-{}", std::process::id()));
+      let folder = std::env::temp_dir().join(format!("dazed-take-test3-{}", std::process::id()));
       let _ = fs::remove_dir_all(&folder);
       fs::create_dir_all(&folder).unwrap();
       let mut bytes = Vec::new();
@@ -353,7 +353,7 @@ mod tests {
 
    #[test]
    fn a_whole_take_is_complete() {
-      let folder = std::env::temp_dir().join(format!("prismshade-take-test4-{}", std::process::id()));
+      let folder = std::env::temp_dir().join(format!("dazed-take-test4-{}", std::process::id()));
       let _ = fs::remove_dir_all(&folder);
       fs::create_dir_all(&folder).unwrap();
       let mut bytes = Vec::new();
@@ -371,7 +371,7 @@ mod tests {
 
    #[test]
    fn only_folders_below_the_captures_root_are_takes() {
-      let base = std::env::temp_dir().join(format!("prismshade-take-root-{}", std::process::id()));
+      let base = std::env::temp_dir().join(format!("dazed-take-root-{}", std::process::id()));
       let _ = fs::remove_dir_all(&base);
       let root = base.join("captures");
       let take = root.join("take-1");
@@ -391,7 +391,7 @@ mod tests {
 
    #[test]
    fn open_and_reveal_refuse_a_take_that_is_gone() {
-      let missing = std::env::temp_dir().join(format!("prismshade-take-missing-{}", std::process::id()));
+      let missing = std::env::temp_dir().join(format!("dazed-take-missing-{}", std::process::id()));
       let _ = fs::remove_dir_all(&missing);
       let path = missing.to_string_lossy();
       assert_eq!(open(&path), Err("that take is no longer on disk".to_string()));
@@ -402,12 +402,12 @@ mod tests {
    #[test]
    fn plain_path_strips_verbatim_prefixes() {
       assert_eq!(
-         plain_path(Path::new(r"C:\Users\Kai\Videos\PrismShade Captures\take-1")),
-         PathBuf::from(r"C:\Users\Kai\Videos\PrismShade Captures\take-1")
+         plain_path(Path::new(r"C:\Users\Kai\Videos\Dazed Captures\take-1")),
+         PathBuf::from(r"C:\Users\Kai\Videos\Dazed Captures\take-1")
       );
       assert_eq!(
-         plain_path(Path::new(r"\\?\C:\Users\Kai\Videos\PrismShade Captures\take-1")),
-         PathBuf::from(r"C:\Users\Kai\Videos\PrismShade Captures\take-1")
+         plain_path(Path::new(r"\\?\C:\Users\Kai\Videos\Dazed Captures\take-1")),
+         PathBuf::from(r"C:\Users\Kai\Videos\Dazed Captures\take-1")
       );
       assert_eq!(
          plain_path(Path::new(r"\\?\UNC\server\share\take-1")),
@@ -417,16 +417,16 @@ mod tests {
 
    #[test]
    fn render_presets_leave_out_configs_and_menu_preferences() {
-      let base = std::env::temp_dir().join(format!("prismshade-take-presets-{}", std::process::id()));
+      let base = std::env::temp_dir().join(format!("dazed-take-presets-{}", std::process::id()));
       let _ = fs::remove_dir_all(&base);
       let kit = base.join("kit");
       fs::create_dir_all(kit.join("presets")).unwrap();
-      for name in ["PrismShadePreset.ini", "PrismShade.ini", "PrismShadeEngine.ini", "Session.ini", "UPPER.INI"] {
+      for name in ["DazedPreset.ini", "Dazed.ini", "DazedEngine.ini", "Session.ini", "UPPER.INI"] {
          fs::write(kit.join(name), "x").unwrap();
       }
       fs::write(kit.join("presets").join("Custom.ini"), "x").unwrap();
 
-      assert_eq!(presets(&kit), vec!["Custom.ini", "PrismShadePreset.ini", "UPPER.INI"]);
+      assert_eq!(presets(&kit), vec!["Custom.ini", "DazedPreset.ini", "UPPER.INI"]);
       let _ = fs::remove_dir_all(&base);
    }
 }

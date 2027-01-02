@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // Runs `stub` on a thread the target already owns by posting a completion to its
 // own I/O completion port with a fake work item planted at `remotePage` (a writable
@@ -23,4 +23,4 @@ const char *dispatch_stage();
 // completion-port handle.  Used to settle the pairing offsets per build.
 void probe_worker_factories(DWORD pid);
 
-} // namespace prismshade::windows
+} // namespace dazed::windows

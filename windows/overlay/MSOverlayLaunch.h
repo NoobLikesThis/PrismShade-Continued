@@ -4,7 +4,7 @@
 #include <limits>
 #include <string_view>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 enum class OverlayMode { Manual, ManualCheck, Setup, Attach, Check, CaptureCheck, Invalid };
 

@@ -2,7 +2,7 @@
 
 // The proxy's present-time half: owns the effect runtime and the menu add-on,
 // and draws both onto the client's back buffer before the swap chain presents
-// it. It replaces what PrismShade used to do inside the client.
+// it. It replaces what Dazed used to do inside the client.
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -16,11 +16,11 @@
 #include <d3d11.h>
 #include <dxgi.h>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // Initialises the engine on the device the overlay just created. Called once,
 // between the swapchain being created and the first frame being drawn - the
-// point PrismShade held, and the only point where no frame is in flight.
+// point Dazed held, and the only point where no frame is in flight.
 bool proxy_effects_init(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context);
 // Same engine/menu setup for the D3D11->D3D12 presenter bridge, where the
 // overlay renders into shared ring targets and has no D3D11 swapchain. The
@@ -54,7 +54,7 @@ std::uint32_t proxy_effects_uses_raytrace_mask();
 // True while an enabled effect samples RAYTRACE or RAYTRACE_GI.
 bool proxy_effects_uses_raytrace();
 
-// The add-on's under-UI preference, forwarded from PrismShadeMenuUnderUiEnabled
+// The add-on's under-UI preference, forwarded from DazedMenuUnderUiEnabled
 // when the add-on is loaded and it exports the getter; false otherwise.
 bool proxy_effects_under_ui();
 
@@ -74,4 +74,4 @@ void proxy_effects_shutdown();
 // entry being reached.
 void proxy_effects_menu(ID3D11Texture2D *backbuffer);
 
-}  // namespace prismshade::windows
+}  // namespace dazed::windows

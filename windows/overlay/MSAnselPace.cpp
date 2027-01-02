@@ -5,7 +5,7 @@
 #include <cstring>
 #include <vector>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 namespace {
 
 using SleepFn = void(WINAPI *)(DWORD);
@@ -135,4 +135,4 @@ bool pace_ansel(unsigned int refreshHz, void *selfWindow)
    return false;
 }
 
-} // namespace prismshade::windows
+} // namespace dazed::windows

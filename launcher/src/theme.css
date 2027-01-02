@@ -144,7 +144,7 @@
    backdrop-filter: none;
 }
 
-/* Floating PrismShade × BLOWOUT Glass Top Bar (left-grouped brand + accent nav dock) */
+/* Floating Dazed × BLOWOUT Glass Top Bar (left-grouped brand + accent nav dock) */
 
 .topbar {
    position: fixed;
@@ -753,7 +753,7 @@ button.status-pill:hover {
    font-variant-numeric: tabular-nums;
 }
 
-/* Boot splash — starfield and centred mark, echoes the PrismShade emblem. */
+/* Boot splash — starfield and centred mark, echoes the Dazed emblem. */
 
 .boot {
    position: absolute;
@@ -1565,7 +1565,7 @@ button.status-pill:hover {
    pointer-events: none;
 }
 
-/* PrismShade look: luminous HDR grade, volumetric bloom sheen, crisp reflections */
+/* Dazed look: luminous HDR grade, volumetric bloom sheen, crisp reflections */
 .showcase__scene--graded .showcase__img {
    filter: saturate(1.26) contrast(1.1) brightness(1.04);
 }

@@ -1,5 +1,5 @@
 // Custom Roblox textures and fonts: cursors, emote wheels and UI fonts.
-// Files are stored under %LOCALAPPDATA%\PrismShade\customization and copied over
+// Files are stored under %LOCALAPPDATA%\Dazed\customization and copied over
 // the installed Roblox version's content files, with an original backup beside
 // the store so "Restore default" puts every touched file back.
 
@@ -97,7 +97,7 @@ impl Meta {
 }
 
 fn store_root(local: &Path) -> PathBuf {
-   local.join("PrismShade").join("customization")
+   local.join("Dazed").join("customization")
 }
 
 fn backup_root(store: &Path) -> PathBuf {
@@ -543,7 +543,7 @@ mod tests {
    use super::*;
 
    fn scratch(name: &str) -> PathBuf {
-      let folder = std::env::temp_dir().join(format!("prismshade-custom-{name}-{}", std::process::id()));
+      let folder = std::env::temp_dir().join(format!("dazed-custom-{name}-{}", std::process::id()));
       let _ = fs::remove_dir_all(&folder);
       fs::create_dir_all(&folder).unwrap();
       folder

@@ -7,7 +7,7 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System, Update
 #[serde(rename_all = "camelCase")]
 pub struct Running {
    pub injector: bool,
-   /// Every running controller, so only PrismShade-owned injectors are ended.
+   /// Every running controller, so only Dazed-owned injectors are ended.
    pub injector_pids: Vec<u32>,
    pub overlay: bool,
    /// Where the running overlay lives. A second copy - an older install, a stale
@@ -185,14 +185,14 @@ fn snapshot_with_system(system: &mut System, overlay_name: &str) -> Running {
 
       if same_name(&name, "injector.exe") {
          // injector.exe is also a common name for unrelated modding tools; only
-         // the controller in a PrismShade kit counts as this session's watcher.
-         if carries_prismshade_kit(exe) {
+         // the controller in a Dazed kit counts as this session's watcher.
+         if carries_dazed_kit(exe) {
             running.injector = true;
             running.injector_pids.push(pid);
          }
       } else if same_name(&name, overlay_name)
          && !is_roblox_client(&name, || beside_library(exe))
-         && (!same_name(&name, "eurotrucks2.exe") || carries_prismshade_kit(exe))
+         && (!same_name(&name, "eurotrucks2.exe") || carries_dazed_kit(exe))
       {
          running.overlay = true;
          if running.overlay_path.is_none() {
@@ -220,16 +220,16 @@ fn beside_library(exe: Option<&Path>) -> bool {
 // A kit folder carries at least one of these beside its binaries, which a game
 // installation never does; the same markers keep an unrelated injector.exe from
 // being taken for the kit's controller.
-fn carries_prismshade_kit(exe: Option<&Path>) -> bool {
+fn carries_dazed_kit(exe: Option<&Path>) -> bool {
    exe.and_then(Path::parent).is_some_and(|folder| {
       [
-         "PrismShade.addon",
-         "PrismShadeEngine.dll",
-         "PrismShade.ini",
-         "PrismShadeEngine.ini",
-         "PrismShadePreset.ini",
-         "PrismShadeRuntime.dll",
-         "prismshade-injector.exe",
+         "Dazed.addon",
+         "DazedEngine.dll",
+         "Dazed.ini",
+         "DazedEngine.ini",
+         "DazedPreset.ini",
+         "DazedRuntime.dll",
+         "dazed-injector.exe",
       ]
       .iter()
       .any(|marker| folder.join(marker).is_file())
@@ -359,17 +359,17 @@ mod tests {
 
    #[test]
    fn a_shared_image_name_only_counts_with_kit_files_beside_it() {
-      let folder = std::env::temp_dir().join(format!("prismshade-kit-marker-{}", std::process::id()));
+      let folder = std::env::temp_dir().join(format!("dazed-kit-marker-{}", std::process::id()));
       let _ = std::fs::remove_dir_all(&folder);
       std::fs::create_dir_all(&folder).unwrap();
       let exe = folder.join("eurotrucks2.exe");
       std::fs::write(&exe, b"x").unwrap();
 
-      assert!(!carries_prismshade_kit(Some(&exe)));
-      assert!(!carries_prismshade_kit(None));
+      assert!(!carries_dazed_kit(Some(&exe)));
+      assert!(!carries_dazed_kit(None));
 
-      std::fs::write(folder.join("PrismShade.addon"), b"x").unwrap();
-      assert!(carries_prismshade_kit(Some(&exe)));
+      std::fs::write(folder.join("Dazed.addon"), b"x").unwrap();
+      assert!(carries_dazed_kit(Some(&exe)));
       let _ = std::fs::remove_dir_all(&folder);
    }
 }

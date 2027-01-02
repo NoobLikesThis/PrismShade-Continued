@@ -32,36 +32,36 @@ $generator = (Select-String -Path $cache -Pattern '^CMAKE_GENERATOR:INTERNAL=(.+
 if (-not $generator) { throw 'could not read CMAKE_GENERATOR from the dev build cache' }
 
 if (-not (Test-Path (Join-Path $build 'CMakeCache.txt'))) {
-    & cmake -S $source -B $build -G $generator -A x64 -DPRISMSHADE_HARDENED=ON -DBUILD_TESTING=OFF
+    & cmake -S $source -B $build -G $generator -A x64 -DDAZED_HARDENED=ON -DBUILD_TESTING=OFF
     if ($LASTEXITCODE -ne 0) { throw 'configure failed' }
 }
 
 # Everything that ships in the kit.  The test fixtures are not built here.
 # Shipped binaries plus the fixtures the self-tests spawn (the loader control
 # DLLs and the depth host are not shipped, so they are built but not scrubbed).
-$targets = @('PrismShadeRuntime', 'injector', 'overlay', 'PrismShadeAddon',
-             'PrismShadeLoaderControl', 'PrismShadeLoaderReject', 'prismshade-injector',
-             'prismshade-depth-host', 'PrismShadeDepthStub', 'prismshade-render')
+$targets = @('DazedRuntime', 'injector', 'overlay', 'DazedAddon',
+             'DazedLoaderControl', 'DazedLoaderReject', 'dazed-injector',
+             'dazed-depth-host', 'DazedDepthStub', 'dazed-render')
 & cmake --build $build --config $Configuration --target @targets
 if ($LASTEXITCODE -ne 0) { throw 'build failed' }
 
 $artifacts = Join-Path $build 'artifacts'
 $shipped = @(
-    'PrismShadeRuntime.dll',
+    'DazedRuntime.dll',
     'injector.exe',
     'overlay.exe',
-    'PrismShade.addon',
+    'Dazed.addon',
     # The launcher runs the depth host itself, so it belongs in the kit.
-    'prismshade-injector.exe',
+    'dazed-injector.exe',
     # The offline renderer the Captures page runs from the kit.
-    'prismshade-render.exe',
+    'dazed-render.exe',
     # The producer the external host maps into the client for real depth.
-    'PrismShadeDepthStub.dll'
+    'DazedDepthStub.dll'
 ) | ForEach-Object { Join-Path $artifacts $_ }
 
 $scrub = Join-Path $PSScriptRoot 'pe_scrub.py'
 # The previous run left the payload sealed; recover it before scrubbing.
-& python (Join-Path $PSScriptRoot 'seal.py') --unseal (Join-Path $artifacts 'PrismShadeRuntime.dll') --output (Join-Path $artifacts 'PrismShadeRuntime.dll')
+& python (Join-Path $PSScriptRoot 'seal.py') --unseal (Join-Path $artifacts 'DazedRuntime.dll') --output (Join-Path $artifacts 'DazedRuntime.dll')
 if ($LASTEXITCODE -ne 0) { throw 'unseal before scrub failed' }
 
 & python $scrub --scrub @shipped
@@ -74,9 +74,9 @@ if ($LASTEXITCODE -ne 0) { throw 'a shipped binary still carries a toolchain or 
 # disk exposes its sections, its strings or its export names.  The loader
 # unseals it in memory (windows/loaders/MSSeal.h) with the key committed at
 # tools/harden/keys/runtime.key, which is how it can always be recovered:
-#   python tools/harden/seal.py --unseal PrismShadeRuntime.dll
+#   python tools/harden/seal.py --unseal DazedRuntime.dll
 $seal = Join-Path $PSScriptRoot 'seal.py'
-$runtime = Join-Path $artifacts 'PrismShadeRuntime.dll'
+$runtime = Join-Path $artifacts 'DazedRuntime.dll'
 & python $seal --seal $runtime
 if ($LASTEXITCODE -ne 0) { throw 'seal failed' }
 

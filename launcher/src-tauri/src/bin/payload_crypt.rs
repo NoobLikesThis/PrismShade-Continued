@@ -98,7 +98,7 @@ fn container(version: &str, nonce: &[u8], ciphertext: &[u8]) -> Vec<u8> {
 
 fn parse(blob: &[u8]) -> Result<(String, Vec<u8>, Vec<u8>, Vec<u8>), String> {
    if blob.len() < 6 + NONCE_LEN + TAG_LEN || blob[..4] != MAGIC {
-      return Err("not a PrismShade payload container".into());
+      return Err("not a Dazed payload container".into());
    }
    let length = u16::from_be_bytes([blob[4], blob[5]]) as usize;
    if length == 0 || length > MAX_VERSION {

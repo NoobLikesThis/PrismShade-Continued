@@ -14,7 +14,7 @@
 #include <exception>
 #include <filesystem>
 
-using namespace prismshade::windows;
+using namespace dazed::windows;
 using Microsoft::WRL::ComPtr;
 
 class FixtureDiagnostics {
@@ -71,7 +71,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
 static bool shader(const char *source, const char *entry, const char *profile, ComPtr<ID3DBlob> &code, FixtureDiagnostics &diagnostics)
 {
    ComPtr<ID3DBlob> errors;
-   const HRESULT result = D3DCompile(source, std::strlen(source), "PrismShade depth control", nullptr,
+   const HRESULT result = D3DCompile(source, std::strlen(source), "Dazed depth control", nullptr,
       nullptr, entry, profile, D3DCOMPILE_ENABLE_STRICTNESS, 0, code.GetAddressOf(), errors.GetAddressOf());
    if (FAILED(result) && errors) diagnostics.write("%s\n", static_cast<const char *>(errors->GetBufferPointer()));
    return diagnostics.graphics_result("D3DCompile", result);
@@ -79,8 +79,8 @@ static bool shader(const char *source, const char *entry, const char *profile, C
 
 static bool inject(const std::filesystem::path &directory, const wchar_t *action, FixtureDiagnostics &diagnostics)
 {
-   const auto executable = directory / L"prismshade-injector.exe";
-   const auto runtime = directory / L"PrismShadeRuntime.dll";
+   const auto executable = directory / L"dazed-injector.exe";
+   const auto runtime = directory / L"DazedRuntime.dll";
    std::wstring command = L"\"" + executable.wstring() + L"\" " + action + L" "
       + std::to_wstring(GetCurrentProcessId()) + L" \"" + runtime.wstring() + L"\"";
    STARTUPINFOW startup{};
@@ -122,7 +122,7 @@ static bool loader_case(const std::filesystem::path &directory, IDXGISwapChain *
    if (!ResetEvent(entry)) return false;
    const std::wstring arguments = std::wstring(action) + L" " + std::to_wstring(GetCurrentProcessId())
       + L" \"" + (directory / library).wstring() + L"\"";
-   Handle child = launch(directory, L"prismshade-injector.exe", arguments, diagnostics);
+   Handle child = launch(directory, L"dazed-injector.exe", arguments, diagnostics);
    if (!child) return false;
    const ULONGLONG began = GetTickCount64();
    DWORD waited = WAIT_TIMEOUT;
@@ -180,11 +180,11 @@ static bool loader_host_color(ID3D11Device *device, ID3D11DeviceContext *context
 static int loader_control(const std::filesystem::path &directory, ID3D11Device *device, ID3D11DeviceContext *context,
    IDXGISwapChain *swap, ID3D11RenderTargetView *view, bool restricted, FixtureDiagnostics &diagnostics)
 {
-   const auto name = L"Local\\PrismShadeLoaderEntry-" + std::to_wstring(GetCurrentProcessId());
+   const auto name = L"Local\\DazedLoaderEntry-" + std::to_wstring(GetCurrentProcessId());
    Handle entry(CreateEventW(nullptr, TRUE, FALSE, name.c_str()));
    if (!entry) return diagnostics.win32_failure("CreateEventW loader control");
    const auto target = std::to_wstring(GetCurrentProcessId());
-   if (!SetEnvironmentVariableW(L"PRISMSHADE_LOADER_CONTROL_TARGET", target.c_str()))
+   if (!SetEnvironmentVariableW(L"DAZED_LOADER_CONTROL_TARGET", target.c_str()))
       return diagnostics.win32_failure("SetEnvironmentVariableW loader target");
    const auto exercise = [&](const char *stage, const wchar_t *action, const wchar_t *library, DWORD code, bool invoked) {
       diagnostics.stage(stage);
@@ -200,7 +200,7 @@ static int loader_control(const std::filesystem::path &directory, ID3D11Device *
       if (!GetProcessMitigationPolicy(GetCurrentProcess(), ProcessSignaturePolicy, &observedSignatures, sizeof(observedSignatures)))
          return diagnostics.win32_failure("GetProcessMitigationPolicy signatures fixture");
       if (!observedSignatures.MicrosoftSignedOnly) return diagnostics.fail("Requested signature policy was not observed");
-      if (!exercise("restricted-signature-declined", L"start", L"PrismShadeLoaderControl.dll", 1, false))
+      if (!exercise("restricted-signature-declined", L"start", L"DazedLoaderControl.dll", 1, false))
          return diagnostics.fail("Restricted signature loading was not declined without entry");
       PROCESS_MITIGATION_DYNAMIC_CODE_POLICY dynamicCode{};
       dynamicCode.ProhibitDynamicCode = 1;
@@ -211,25 +211,25 @@ static int loader_control(const std::filesystem::path &directory, ID3D11Device *
          return diagnostics.win32_failure("GetProcessMitigationPolicy dynamic code fixture");
       diagnostics.write("POLICY dynamic-code requested=0x%08lx observed=0x%08lx\n", dynamicCode.Flags, observedDynamicCode.Flags);
       if (!observedDynamicCode.ProhibitDynamicCode) return diagnostics.fail("Requested dynamic-code policy was not observed");
-      if (!exercise("restricted-dynamic-code-declined", L"start", L"PrismShadeLoaderControl.dll", 1, false))
+      if (!exercise("restricted-dynamic-code-declined", L"start", L"DazedLoaderControl.dll", 1, false))
          return diagnostics.fail("Restricted dynamic-code loading was not declined without entry");
    } else {
-      if (GetModuleHandleW(L"PrismShadeLoaderControl.dll")) return diagnostics.fail("Loader control already resident");
-      if (!SetEnvironmentVariableW(L"PRISMSHADE_LOADER_CONTROL_RETURN", L"0")) return diagnostics.win32_failure("Set loader return");
-      if (!exercise("loader-success", L"start", L"PrismShadeLoaderControl.dll", 0, true)
-         || !exercise("loader-repeated-start", L"start", L"PrismShadeLoaderControl.dll", 0, true))
+      if (GetModuleHandleW(L"DazedLoaderControl.dll")) return diagnostics.fail("Loader control already resident");
+      if (!SetEnvironmentVariableW(L"DAZED_LOADER_CONTROL_RETURN", L"0")) return diagnostics.win32_failure("Set loader return");
+      if (!exercise("loader-success", L"start", L"DazedLoaderControl.dll", 0, true)
+         || !exercise("loader-repeated-start", L"start", L"DazedLoaderControl.dll", 0, true))
          return diagnostics.fail("Ordinary loader delivery or repeated start failed");
-      if (!SetEnvironmentVariableW(L"PRISMSHADE_LOADER_CONTROL_RETURN", L"1")) return diagnostics.win32_failure("Set loader failure");
-      if (!exercise("loader-entry-error", L"start", L"PrismShadeLoaderControl.dll", 1, true))
+      if (!SetEnvironmentVariableW(L"DAZED_LOADER_CONTROL_RETURN", L"1")) return diagnostics.win32_failure("Set loader failure");
+      if (!exercise("loader-entry-error", L"start", L"DazedLoaderControl.dll", 1, true))
          return diagnostics.fail("Runtime entry failure did not preserve the host");
-      if (!SetEnvironmentVariableW(L"PRISMSHADE_LOADER_CONTROL_RETURN", L"3221227292")) return diagnostics.win32_failure("Set loader status");
-      if (!exercise("loader-entry-status", L"start", L"PrismShadeLoaderControl.dll", 1, true)
-         || !exercise("loader-stop", L"stop", L"PrismShadeLoaderControl.dll", 0, true))
+      if (!SetEnvironmentVariableW(L"DAZED_LOADER_CONTROL_RETURN", L"3221227292")) return diagnostics.win32_failure("Set loader status");
+      if (!exercise("loader-entry-status", L"start", L"DazedLoaderControl.dll", 1, true)
+         || !exercise("loader-stop", L"stop", L"DazedLoaderControl.dll", 0, true))
          return diagnostics.fail("Runtime error status or stop did not preserve the host");
-      if (!exercise("loader-dll-rejected", L"start", L"PrismShadeLoaderReject.dll", 1, false)
-         || GetModuleHandleW(L"PrismShadeLoaderReject.dll") != nullptr)
+      if (!exercise("loader-dll-rejected", L"start", L"DazedLoaderReject.dll", 1, false)
+         || GetModuleHandleW(L"DazedLoaderReject.dll") != nullptr)
          return diagnostics.fail("Rejected DLL did not preserve the host or remained resident");
-      if (!exercise("loader-path-missing", L"start", L"PrismShadeMissingControl.dll", 1, false))
+      if (!exercise("loader-path-missing", L"start", L"DazedMissingControl.dll", 1, false))
          return diagnostics.fail("Missing DLL did not preserve the host");
    }
    std::puts(restricted ? "Restricted loader preparation declined; known host color and presentation preserved."
@@ -240,7 +240,7 @@ static int loader_control(const std::filesystem::path &directory, ID3D11Device *
 static int capture_preflight_control(const std::filesystem::path &directory, ID3D11Device *device,
    ID3D11DeviceContext *context, IDXGISwapChain *swap, ID3D11RenderTargetView *view, FixtureDiagnostics &diagnostics)
 {
-   const auto name = L"Local\\PrismShadeLoaderEntry-" + std::to_wstring(GetCurrentProcessId());
+   const auto name = L"Local\\DazedLoaderEntry-" + std::to_wstring(GetCurrentProcessId());
    Handle entry(CreateEventW(nullptr, TRUE, FALSE, name.c_str()));
    if (!entry) return diagnostics.win32_failure("CreateEventW capture preflight");
    USHORT nativeMachine = 0;
@@ -249,11 +249,11 @@ static int capture_preflight_control(const std::filesystem::path &directory, ID3
    diagnostics.write("CAPTURE PREFLIGHT native-machine=0x%04x supported=%u\n",
       nativeMachine, supported ? 1U : 0U);
    diagnostics.stage("capture-preflight-start");
-   if (!loader_case(directory, swap, entry.get(), L"start", L"PrismShadeRuntime.dll", supported ? 0 : 1, false, diagnostics)
-      || !GetModuleHandleW(L"PrismShadeRuntime.dll") || !loader_host_color(device, context, swap, view, diagnostics))
+   if (!loader_case(directory, swap, entry.get(), L"start", L"DazedRuntime.dll", supported ? 0 : 1, false, diagnostics)
+      || !GetModuleHandleW(L"DazedRuntime.dll") || !loader_host_color(device, context, swap, view, diagnostics))
       return diagnostics.fail("Capture preparation did not preserve known host color and presentation");
    diagnostics.stage("capture-preflight-stop");
-   if (!loader_case(directory, swap, entry.get(), L"stop", L"PrismShadeRuntime.dll", 0, false, diagnostics)
+   if (!loader_case(directory, swap, entry.get(), L"stop", L"DazedRuntime.dll", 0, false, diagnostics)
       || !loader_host_color(device, context, swap, view, diagnostics))
       return diagnostics.fail("Capture cleanup did not preserve known host color and presentation");
    std::puts(supported ? "Native capture start and stop preserved known host color and presentation."
@@ -285,8 +285,8 @@ struct ManualChildren {
 static int observation_control(const std::filesystem::path &directory, IDXGISwapChain *swap, FixtureDiagnostics &diagnostics)
 {
    diagnostics.stage("observation-baseline");
-   if (GetModuleHandleW(L"PrismShadeRuntime.dll")) return diagnostics.fail("Runtime already loaded before observation");
-   const auto name = L"Local\\PrismShadeObserved-" + std::to_wstring(GetCurrentProcessId());
+   if (GetModuleHandleW(L"DazedRuntime.dll")) return diagnostics.fail("Runtime already loaded before observation");
+   const auto name = L"Local\\DazedObserved-" + std::to_wstring(GetCurrentProcessId());
    Handle observed(CreateEventW(nullptr, TRUE, FALSE, name.c_str()));
    if (!observed) return diagnostics.win32_failure("CreateEventW observation");
    ResetEvent(observed.get());
@@ -304,7 +304,7 @@ static int observation_control(const std::filesystem::path &directory, IDXGISwap
          DispatchMessageW(&message);
       }
       if (!diagnostics.graphics_result("Observation Present", swap->Present(1, 0))) return diagnostics.fail("Observation presentation failed");
-      if (GetModuleHandleW(L"PrismShadeRuntime.dll")) return diagnostics.fail("Observation unexpectedly loaded capture");
+      if (GetModuleHandleW(L"DazedRuntime.dll")) return diagnostics.fail("Observation unexpectedly loaded capture");
       if (selectedAt == 0 && WaitForSingleObject(observed.get(), 0) == WAIT_OBJECT_0) selectedAt = GetTickCount64();
       const bool controllerExited = WaitForSingleObject(children.controller.get(), 0) == WAIT_OBJECT_0;
       if (controllerExited) {
@@ -334,7 +334,7 @@ static int run_fixture(int count, wchar_t **arguments, const std::filesystem::pa
    const bool restrictedLoader = count == 2 && wcscmp(arguments[1], L"--restricted-loader-self-test") == 0;
    const bool check = manual || automatic || (count == 2 && wcscmp(arguments[1], L"--self-test") == 0);
    if (count > 1 && !check && !observation && !loader && !restrictedLoader && !capturePreflight) {
-      std::fputs("usage: prismshade-depth-host.exe [--self-test|--auto-self-test|--manual-self-test|--observe-self-test|--loader-self-test|--restricted-loader-self-test|--capture-preflight-self-test]\n", stderr);
+      std::fputs("usage: dazed-depth-host.exe [--self-test|--auto-self-test|--manual-self-test|--observe-self-test|--loader-self-test|--restricted-loader-self-test|--capture-preflight-self-test]\n", stderr);
       return diagnostics.fail("Invalid fixture arguments", 2);
    }
    diagnostics.write("MODE manual=%u automatic=%u observation=%u raw-check=%u target=%lu\n",
@@ -344,9 +344,9 @@ static int run_fixture(int count, wchar_t **arguments, const std::filesystem::pa
    WNDCLASSW windowClass{};
    windowClass.lpfnWndProc = window_proc;
    windowClass.hInstance = instance;
-   windowClass.lpszClassName = L"PrismShadeDepthControl";
+   windowClass.lpszClassName = L"DazedDepthControl";
    RegisterClassW(&windowClass);
-   HWND window = CreateWindowW(windowClass.lpszClassName, L"PrismShade synthetic depth - PID in console",
+   HWND window = CreateWindowW(windowClass.lpszClassName, L"Dazed synthetic depth - PID in console",
       WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 680, 430,
       nullptr, nullptr, instance, nullptr);
    if (!window) return diagnostics.win32_failure("CreateWindowW fixture");
@@ -436,7 +436,7 @@ P ps(V input) {
    Handle checker;
    Handle positiveDepth;
    if (manual || automatic) {
-      const auto name = L"Local\\PrismShadePositiveDepth-" + std::to_wstring(GetCurrentProcessId());
+      const auto name = L"Local\\DazedPositiveDepth-" + std::to_wstring(GetCurrentProcessId());
       positiveDepth.reset(CreateEventW(nullptr, TRUE, FALSE, name.c_str()));
       if (!positiveDepth) return diagnostics.win32_failure("CreateEventW positive depth");
    }
@@ -451,7 +451,7 @@ P ps(V input) {
       if (!manual && !automatic && (!inject(directory, L"start", diagnostics) || !inject(directory, L"start", diagnostics)))
          return diagnostics.fail("Raw capture loading or repeated start failed");
       if (manual) {
-         const auto name = L"Local\\PrismShadePrepared-" + std::to_wstring(GetCurrentProcessId());
+         const auto name = L"Local\\DazedPrepared-" + std::to_wstring(GetCurrentProcessId());
          Handle ready(CreateEventW(nullptr, TRUE, FALSE, name.c_str()));
          if (!ready) return diagnostics.win32_failure("CreateEventW capture readiness");
          ResetEvent(ready.get());
@@ -470,7 +470,7 @@ P ps(V input) {
          checker = launch(directory, OverlayExecutable, L"--manual-check", diagnostics);
          if (!checker) return diagnostics.fail("Manual renderer did not launch");
       } else {
-      const auto viewer = directory / (automatic ? L"injector.exe" : L"prismshade-depth.exe");
+      const auto viewer = directory / (automatic ? L"injector.exe" : L"dazed-depth.exe");
       std::wstring command = L"\"" + viewer.wstring() + (automatic ? L"\" --attach " : L"\" --check ")
          + std::to_wstring(GetCurrentProcessId()) + (automatic ? L" --control" : L"");
       STARTUPINFOW startup{};

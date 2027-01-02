@@ -9,7 +9,7 @@
 #include <atomic>
 #include <mutex>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 namespace {
 
 using Microsoft::WRL::ComPtr;
@@ -575,9 +575,9 @@ void proxy_depth_section_name(std::uint32_t pid, wchar_t (&name)[96])
    // Local\ so the section lives only as long as this logon session and a
    // different user's client can never collide with this one.
 #ifdef _MSC_VER
-   swprintf_s(name, L"Local\\PrismShadeProxyDepth-%lu", static_cast<unsigned long>(pid));
+   swprintf_s(name, L"Local\\DazedProxyDepth-%lu", static_cast<unsigned long>(pid));
 #else
-   swprintf(name, 96, L"Local\\PrismShadeProxyDepth-%lu", static_cast<unsigned long>(pid));
+   swprintf(name, 96, L"Local\\DazedProxyDepth-%lu", static_cast<unsigned long>(pid));
 #endif
 }
 

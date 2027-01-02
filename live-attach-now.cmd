@@ -1,6 +1,6 @@
 @echo off
 setlocal enabledelayedexpansion
-title PrismShade - attach to the Roblox already running
+title Dazed - attach to the Roblox already running
 cd /d "%~dp0out\launcher\target\release"
 
 rem Same elevation dance as run-live-elevated.cmd: Roblox refuses a handle to a
@@ -38,14 +38,14 @@ echo   nothing is killed, nothing is restarted.
 echo   the host window is bounded to ~15 seconds, so this always returns.
 echo.
 
-set "PRISMSHADE_BODY_STAGE=23"
-set "PRISMSHADE_PATCH_SWAPCHAIN=1"
+set "DAZED_BODY_STAGE=23"
+set "DAZED_PATCH_SWAPCHAIN=1"
 rem A stamp, not just the PID: a host still holding this client's previous log
 rem makes the redirect fail, and findstr then prints that earlier run's verdict
 rem as though it belonged to this attach.
 set "OUTLOG=logs\depth-!LIVE!-live-!RANDOM!.log"
 
-".\prismshade-injector.exe" external !LIVE! 450 > "!OUTLOG!" 2>&1
+".\dazed-injector.exe" external !LIVE! 450 > "!OUTLOG!" 2>&1
 set "HOSTEXIT=!errorlevel!"
 
 echo   --- verdict ---

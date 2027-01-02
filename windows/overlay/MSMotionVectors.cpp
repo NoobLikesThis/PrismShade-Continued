@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 namespace {
 
@@ -410,4 +410,4 @@ MotionVectorFrame CameraHistory::update(const CameraInput &input, bool new_colou
    return frame;
 }
 
-}  // namespace prismshade::windows
+}  // namespace dazed::windows

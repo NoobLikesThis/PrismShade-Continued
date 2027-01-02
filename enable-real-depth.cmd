@@ -5,5 +5,5 @@ rem the stub mapped into the client. Delete it (or run disable-real-depth.cmd) t
 rem go back to the safe default, which leaves Roblox untouched.
 cd /d "%~dp0"
 if not exist client mkdir client
-> client\prismshade-real-depth.flag echo 1
-echo Real-depth route enabled. Launch PrismShade from the GUI as usual.
+> client\dazed-real-depth.flag echo 1
+echo Real-depth route enabled. Launch Dazed from the GUI as usual.

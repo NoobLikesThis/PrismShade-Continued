@@ -3,7 +3,7 @@
 #include <array>
 #include <cstdint>
 
-namespace prismshade::menu {
+namespace dazed::menu {
 
 inline constexpr std::uint32_t kMenuGrainSize = 64;
 

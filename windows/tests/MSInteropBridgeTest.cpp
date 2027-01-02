@@ -24,14 +24,14 @@
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
-using prismshade::windows::InteropPresenter;
-using prismshade::windows::OverlayRender;
+using dazed::windows::InteropPresenter;
+using dazed::windows::OverlayRender;
 
 namespace {
 
 constexpr UINT kWidth = 320;
 constexpr UINT kHeight = 180;
-constexpr LPCWSTR kWindowClass = L"PrismShadeInteropBridgeTest";
+constexpr LPCWSTR kWindowClass = L"DazedInteropBridgeTest";
 
 void require(bool condition, const char *message)
 {
@@ -73,7 +73,7 @@ int main()
          std::fprintf(stderr, "interop bridge test: window class failed\n");
          return 1;
       }
-      const HWND window = CreateWindowExW(0, kWindowClass, L"PrismShade interop bridge control",
+      const HWND window = CreateWindowExW(0, kWindowClass, L"Dazed interop bridge control",
          WS_POPUP, 0, 0, static_cast<int>(kWidth), static_cast<int>(kHeight), nullptr, nullptr,
          instance, nullptr);
       if (window == nullptr) {

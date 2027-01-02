@@ -20,7 +20,7 @@ Source inspection pinned these references:
 
 This transfers metadata through the pipe, not a depth-pixel array. The module rejects
 multisample candidates and chooses depth from creation descriptors; it does not establish
-PrismShade's required pass topology or camera validity. Its export uses legacy shared
+Dazed's required pass topology or camera validity. Its export uses legacy shared
 resources without a keyed-mutex ownership contract. Those are research observations,
 not reproduced Windows invariants.
 
@@ -38,7 +38,7 @@ Keep written source/redistribution permission as a separate source-reuse gate.
 - Fail closed for invalid metadata and stale resource leases; color may remain valid
   without depth. No camera values are inferred. A wire validity flag is a producer claim
   that needs a GPU/scene control, not proof by itself.
-- Preserve Roblox-specific decisions in PrismBridge. The overlay consumes generic frame
+- Preserve Roblox-specific decisions in DazedBridge. The overlay consumes generic frame
   products; loading is a separate composition boundary. Maintain one renderer with profiles.
 - Evaluate D3D11 and shared GPU resources through a synthetic host before real Roblox.
   Named-pipe I/O, sharing, retirement, DLL startup, overlay rendering and HLSL FX compilation

@@ -1,4 +1,4 @@
-"""Turn a prismshade depth frame into a PNG.
+"""Turn a dazed depth frame into a PNG.
 
 Header: width, height, dxgi format (three uint32), then the rows.
   R32_TYPELESS / D32_FLOAT   float bits, reversed-Z (near is the large value)

@@ -19,7 +19,7 @@
 #endif
 #include <windows.h>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // Attaches to a swapchain the caller already found.  A proxy loaded at startup
 // sees the client create it; a module loaded into a running client does not, so

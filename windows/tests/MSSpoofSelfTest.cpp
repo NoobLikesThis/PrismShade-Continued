@@ -9,8 +9,8 @@
 
 // The spoofed build's self-check, runnable without the game and without elevation.
 //
-//     prismshade_spoof_selftest              # expects an intact image
-//     prismshade_spoof_selftest --tampered   # expects a patched one to be refused
+//     dazed_spoof_selftest              # expects an intact image
+//     dazed_spoof_selftest --tampered   # expects a patched one to be refused
 //
 // The build's verification does this: guard the test binary, run it once, patch a
 // byte inside .text, run it again and expect the refusal. That is the whole claim
@@ -28,7 +28,7 @@ __declspec(noinline) static void throw_from_frame()
 
 static int guarded_thread()
 {
-   prismshade::windows::spoof::apply("selftest", true);
+   dazed::windows::spoof::apply("selftest", true);
    std::printf("guard applied\n");
 
    try {
@@ -63,7 +63,7 @@ int main(int argc, char **argv)
    }
 
    if (argc > 1 && std::string(argv[1]) == "--checks") {
-      const unsigned reasons = prismshade::windows::spoof::diagnose();
+      const unsigned reasons = dazed::windows::spoof::diagnose();
       std::printf("reasons=0x%02x debugger=%u patched=%u hooked=%u sandbox=%u\n", reasons,
          reasons & 1u ? 1u : 0u, reasons & 2u ? 1u : 0u, reasons & 4u ? 1u : 0u, reasons & 8u ? 1u : 0u);
       return 0;
@@ -71,11 +71,11 @@ int main(int argc, char **argv)
 
    const bool expectTampered = argc > 1 && std::string(argv[1]) == "--tampered";
 
-   const bool armed = prismshade::windows::spoof::integrity::arm();
-   const bool intact = prismshade::windows::spoof::integrity::intact();
+   const bool armed = dazed::windows::spoof::integrity::arm();
+   const bool intact = dazed::windows::spoof::integrity::intact();
 
    std::printf("armed=%s intact=%s crc=%08x\n", armed ? "yes" : "no", intact ? "yes" : "no",
-      prismshade::windows::spoof::integrity::expected_checksum());
+      dazed::windows::spoof::integrity::expected_checksum());
 
    if (expectTampered) {
       // A file patched on disk fails arm() before it is ever asked about memory,

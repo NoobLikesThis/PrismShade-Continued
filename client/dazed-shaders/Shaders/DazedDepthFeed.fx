@@ -1,4 +1,4 @@
-// PrismShade depth feed.
+// Dazed depth feed.
 //
 // This effect exists for one reason: the engine only resolves and binds the
 // client's depth buffer for effects that declare a texture with the DEPTH
@@ -17,7 +17,7 @@ sampler BackBufferSampler
    Texture = BackBufferTex;
 };
 
-void PrismDepthFeedVS(in uint id : SV_VertexID, out float4 position : SV_Position, out float2 uv : TEXCOORD0)
+void DazedDepthFeedVS(in uint id : SV_VertexID, out float4 position : SV_Position, out float2 uv : TEXCOORD0)
 {
    uv = float2((id << 1) & 2, id & 2);
    position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
@@ -36,11 +36,11 @@ float4 PS_DepthFeed(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
    return float4(color, 1.0);
 }
 
-technique PrismDepthFeed < ui_tooltip = "Keeps the client's depth buffer resolved so PrismShade can read it. Does not change the image."; >
+technique DazedDepthFeed < ui_tooltip = "Keeps the client's depth buffer resolved so Dazed can read it. Does not change the image."; >
 {
    pass
    {
-      VertexShader = PrismDepthFeedVS;
+      VertexShader = DazedDepthFeedVS;
       PixelShader = PS_DepthFeed;
    }
 }

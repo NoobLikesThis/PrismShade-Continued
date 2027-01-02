@@ -9,13 +9,13 @@
 #include <string_view>
 #include <vector>
 
-// The parts of the PrismShade menu that need no PrismShade and no ImGui: which
+// The parts of the Dazed menu that need no Dazed and no ImGui: which
 // techniques the simple view lists, what each uniform's widget is, how a
 // preset folder is listed, and the notices the page shows. Everything here is
 // a translation of the macOS overlay's simple view, so the two platforms list
 // and edit effects by the same rules, and everything here is unit tested on
 // every platform the repository builds on.
-namespace prismshade::menu {
+namespace dazed::menu {
 
 // One technique as the effect list needs it. `id` is whatever the runtime
 // uses to name the technique; the list only compares it.
@@ -75,7 +75,7 @@ struct EmptyState {
 // what to do; empty when the list has entries.
 std::string empty_notice(const EmptyState &state);
 
-// The uniform's scalar type as PrismShade reports it.
+// The uniform's scalar type as Dazed reports it.
 enum class BaseType {
    boolean,
    signed_integer,
@@ -83,7 +83,7 @@ enum class BaseType {
    floating,
 };
 
-// Which PrismShade widget a uniform draws with, decided from its type and
+// Which Dazed widget a uniform draws with, decided from its type and
 // annotations exactly as the macOS overlay decides it.
 enum class WidgetKind {
    button,
@@ -170,9 +170,9 @@ bool matches_filter(std::string_view label, std::string_view effect_name, std::s
 // sorted by name without regard to case. An unreadable folder lists nothing.
 std::vector<std::filesystem::path> preset_files(const std::filesystem::path &directory);
 
-// Whether a file's text is a PrismShade preset: a Techniques or TechniqueSorting
+// Whether a file's text is a Dazed preset: a Techniques or TechniqueSorting
 // key before the first section, or a section named after an effect file.
-// PrismShadeEngine.ini and PrismShade.ini carry neither, so importing one is refused.
+// DazedEngine.ini and Dazed.ini carry neither, so importing one is refused.
 bool looks_like_preset(std::string_view text);
 
 // What reading a file chosen for import found.
@@ -221,7 +221,7 @@ struct FolderSwitch {
 // the first preset there by name, else a copy of the current preset.
 FolderSwitch preset_for_folder(const std::filesystem::path &folder, const std::filesystem::path &current_preset);
 
-// Reads a string through one of PrismShade's buffer getters, which all share one
+// Reads a string through one of Dazed's buffer getters, which all share one
 // contract at the pinned revision: given a buffer, the getter sets the size
 // to the characters it copied, without the terminator; given no buffer, to
 // the length it needs, with it. The getter returns false when there is
@@ -258,7 +258,7 @@ std::string read_host_string(Getter getter)
    return text;
 }
 
-// A key PrismShade stores in its configuration: the virtual-key code and the
+// A key Dazed stores in its configuration: the virtual-key code and the
 // three modifier flags, written "36,0,0,0" in the file and handed to add-ons
 // as elements separated by NUL bytes.
 struct KeyChord {
@@ -277,12 +277,12 @@ std::string key_name(unsigned key);
 // "Ctrl+Shift+Home" for the chord, modifiers first; "Not set" for no key.
 std::string key_chord_label(const KeyChord &chord);
 
-// The file form PrismShade writes: "192,0,0,0", and "0,0,0,0" for no key.
+// The file form Dazed writes: "192,0,0,0", and "0,0,0,0" for no key.
 std::string key_chord_value(const KeyChord &chord);
 
 bool same_chord(const KeyChord &left, const KeyChord &right);
 
-// The shortcuts the Keybinds card edits, all PrismShade's, kept in its
+// The shortcuts the Keybinds card edits, all Dazed's, kept in its
 // configuration's INPUT section. The overlay key is also the overlay's input
 // switch over the game, so one key opens the overlay ready for clicks.
 enum class KeyAction {
@@ -298,7 +298,7 @@ constexpr std::size_t kKeyActionCount = 6;
 
 struct KeyActionInfo {
    KeyAction action;
-   // The key's name in PrismShadeEngine.ini and in PrismShade.ini.
+   // The key's name in DazedEngine.ini and in Dazed.ini.
    const char *name;
    const char *label;
    // What applies when no configuration names the key.
@@ -310,11 +310,11 @@ struct KeyActionInfo {
 
 const KeyActionInfo &key_action_info(std::size_t index);
 
-// What one sync of a changed shortcut does, given PrismShade's configuration,
-// the chord PrismShade itself acts on this run and the chord chosen in the
-// card. PrismShade writes every key back from memory whenever it saves its
+// What one sync of a changed shortcut does, given Dazed's configuration,
+// the chord Dazed itself acts on this run and the chord chosen in the
+// card. Dazed writes every key back from memory whenever it saves its
 // configuration, as it does on a preset switch, which puts back the chord it
-// loaded; any other value is a change made on PrismShade's own Settings page.
+// loaded; any other value is a change made on Dazed's own Settings page.
 enum class KeySync {
    in_step,
    rewrite,
@@ -430,7 +430,7 @@ enum class EngineLight {
    off,
 };
 
-// What PrismShade is doing, as far as the add-on can tell: whether it has
+// What Dazed is doing, as far as the add-on can tell: whether it has
 // techniques to list yet, whether effects are switched on, and how many are.
 struct EngineSummary {
    std::size_t technique_count = 0;
@@ -449,7 +449,7 @@ EngineStatus engine_status(const EngineSummary &summary);
 
 // Live host status, shared with the renderer. The environment value is only
 // a fallback for hosts without the live query.
-using DepthSource = prismshade::windows::OverlayDepthStatus;
+using DepthSource = dazed::windows::OverlayDepthStatus;
 
 DepthSource depth_source(const char *value);
 

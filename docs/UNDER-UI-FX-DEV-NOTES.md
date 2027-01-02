@@ -34,13 +34,13 @@ depth-reading effects misbehave.
      shared colour/depth, and creates SRVs.
    - `OverlayRender::resample_scene_depth` resamples the shared depth to the full
      composite size using the rect — the same remap the over-UI raw pass uses.
-   - Calls `PrismShadeRenderScene(colour, resampledDepth, frame)`.
+   - Calls `DazedRenderScene(colour, resampledDepth, frame)`.
 3. **Engine** (`windows/engine/MSEffectRuntime.cpp`)
    - Binds the depth SRV and detects depth linearization from the effect source
-     or the `prismshade_depth` annotation.
+     or the `dazed_depth` annotation.
    - Roblox depth is reversed-Z: `RESHADE_DEPTH_INPUT_IS_REVERSED=1`.
    - FOV-dependent effects (`SSR_FIELD_OF_VIEW`, `VERTICAL_FOV`) are patched from
-     the measured game camera (`PrismShadeSetFrameCamera`).
+     the measured game camera (`DazedSetFrameCamera`).
 
 ## Why MXAO / SSR break under under-UI
 
@@ -53,7 +53,7 @@ depth-reading effects misbehave.
   stub writes paired depth under under-UI and the overlay resamples it.
 - **Effect not detected as depth-linearizing**: source must contain
   `GetLinearizedDepth`, `linear_depth`, or `RESHADE_DEPTH_LINEARIZATION_FAR_PLANE`,
-  or declare `prismshade_depth = "linear"` / `"raw"` on the depth texture.
+  or declare `dazed_depth = "linear"` / `"raw"` on the depth texture.
 - **MXAO / Zeal_RimLight with Real distances on**: these keep raw depth
   (`keeps_raw_depth_effect`). `qUINT_ssr` uses linear depth.
 - **SSR bends as the camera moves**: FOV following is stale. Check the camera
@@ -63,15 +63,15 @@ depth-reading effects misbehave.
 
 ## Debug checklist
 
-- `PrismShade.ini`: `over_ui=0` (under-UI), `real_depth`, `steady_effects`,
+- `Dazed.ini`: `over_ui=0` (under-UI), `real_depth`, `steady_effects`,
   `follow_game_camera`.
 - Overlay log: `UNDERUI mode=on requested=1 ack=1`, `UNDERUI scene ready=1`,
   `FRAME ... paired=1 depth-sampled=1`.
 - Bridge page: `kSceneViewport` rect, `kCameraValid=1`, `kCameraWanted=1`,
   `kVisualEngineRva`.
-- Offsets: `prismshade-injector dump <pid>` writes `visual_engine_rva` and
+- Offsets: `dazed-injector dump <pid>` writes `visual_engine_rva` and
   `visual_engine_view_matrix` into `offsets.json` / `offsets.h`.
-- Effect source: depth semantic, linearization, `prismshade_depth` annotation.
+- Effect source: depth semantic, linearization, `dazed_depth` annotation.
 
 ## Adding or fixing a depth effect
 
@@ -81,7 +81,7 @@ depth-reading effects misbehave.
    `RESHADE_DEPTH_LINEARIZATION_FAR_PLANE` and `RESHADE_DEPTH_INPUT_IS_REVERSED`
    (default 1 for Roblox).
 3. If it needs raw reversed-Z depth, annotate the depth texture with
-   `prismshade_depth = "raw"`; if it linearizes, `"linear"`.
+   `dazed_depth = "raw"`; if it linearizes, `"linear"`.
 4. Test under-UI at graphics quality 1–10 and with dynamic resolution; verify
    depth/colour alignment.
 5. For FOV-dependent effects (SSR), expose a scalar float uniform named

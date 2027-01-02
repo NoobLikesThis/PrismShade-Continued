@@ -30,7 +30,7 @@
 #pragma comment(lib, "mfreadwrite.lib")
 #pragma comment(lib, "mfuuid.lib")
 
-namespace prismshade::windows {
+namespace dazed::windows {
 namespace {
 
 constexpr std::uint32_t kDefaultFps = 30;
@@ -539,4 +539,4 @@ void Recorder::stop()
    }
 }
 
-} // namespace prismshade::windows
+} // namespace dazed::windows

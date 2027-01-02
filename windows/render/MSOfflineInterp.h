@@ -15,7 +15,7 @@
 #include <cstdint>
 #include <string>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // GPU pyramidal optical-flow + bidirectional occlusion-aware frame interpolator
 // for offline video rendering (2x / 3x / 4x). Runs directly on D3D11 compute
@@ -88,4 +88,4 @@ private:
    std::array<Level, kLevels> levels_{};
 };
 
-} // namespace prismshade::windows
+} // namespace dazed::windows

@@ -22,9 +22,9 @@
 #include <limits>
 #include "MSApiResolve.h"
 
-using namespace prismshade::windows;
+using namespace dazed::windows;
 
-namespace prismshade::windows {
+namespace dazed::windows {
 // Defined in MSManualMap.cpp beside the private-file primitives: %TEMP%
 // records are created with an owner-only DACL and read back through these.
 bool write_handoff_record(const std::filesystem::path &path, const void *data, std::size_t size);
@@ -102,19 +102,19 @@ static int failure(const char *operation)
    return 1;
 }
 
-#ifndef PRISMSHADE_CONTROLLER
+#ifndef DAZED_CONTROLLER
 static int detection_failure()
 {
-   std::fwprintf(stderr, L"%ls\n", prismshade::windows::manual_map_detection_message());
+   std::fwprintf(stderr, L"%ls\n", dazed::windows::manual_map_detection_message());
    std::fflush(stderr);
-   return static_cast<int>(prismshade::windows::manual_map_detection_exit_code());
+   return static_cast<int>(dazed::windows::manual_map_detection_exit_code());
 }
 #endif
 
-int prismshade::windows::manual_command(int count, wchar_t **arguments)
+int dazed::windows::manual_command(int count, wchar_t **arguments)
 {
    if (count != 4) {
-      std::fputs("usage: prismshade-injector.exe manual <x64 PID> <absolute DLL path>\n", stderr);
+      std::fputs("usage: dazed-injector.exe manual <x64 PID> <absolute DLL path>\n", stderr);
       return 2;
    }
    wchar_t *end = nullptr;
@@ -138,10 +138,10 @@ int prismshade::windows::manual_command(int count, wchar_t **arguments)
    return ok ? 0 : 1;
 }
 
-int prismshade::windows::probe_command(int count, wchar_t **arguments)
+int dazed::windows::probe_command(int count, wchar_t **arguments)
 {
    if (count < 3) {
-      std::fputs("usage: prismshade-injector.exe probe <PID> [samples]\n", stderr);
+      std::fputs("usage: dazed-injector.exe probe <PID> [samples]\n", stderr);
       return 2;
    }
    wchar_t *end = nullptr;
@@ -206,10 +206,10 @@ int prismshade::windows::probe_command(int count, wchar_t **arguments)
    return healthy ? 0 : 1;
 }
 
-int prismshade::windows::loader_command(int count, wchar_t **arguments)
+int dazed::windows::loader_command(int count, wchar_t **arguments)
 {
    if (count != 4) {
-      std::fputs("usage: prismshade-injector.exe loader <x64 PID> <absolute DLL path>\n", stderr);
+      std::fputs("usage: dazed-injector.exe loader <x64 PID> <absolute DLL path>\n", stderr);
       return 2;
    }
    wchar_t *end = nullptr;
@@ -232,10 +232,10 @@ int prismshade::windows::loader_command(int count, wchar_t **arguments)
    return ok ? 0 : 1;
 }
 
-int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::uint64_t expectedCreation)
+int dazed::windows::runtime_command(int count, wchar_t **arguments, std::uint64_t expectedCreation)
 {
    if (count < 2) {
-      std::fputs("usage: prismshade-injector.exe <command>\n"
+      std::fputs("usage: dazed-injector.exe <command>\n"
          "  external <PID> [frames]     stream synthesised depth (0 = until the game exits)\n"
          "  external --self-test       depth pipe round-trip check\n"
          "  probe <PID> [samples]      read rate and module base, read-only\n"
@@ -246,7 +246,7 @@ int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::ui
       return 2;
    }
    if (count != 4 || (wcscmp(arguments[1], L"start") != 0 && wcscmp(arguments[1], L"stop") != 0)) {
-      std::fputs("usage: prismshade-injector.exe {start|stop} <x64 PID> <absolute DLL path>\n", stderr);
+      std::fputs("usage: dazed-injector.exe {start|stop} <x64 PID> <absolute DLL path>\n", stderr);
       return 2;
    }
    wchar_t *end = nullptr;
@@ -335,7 +335,7 @@ int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::ui
       std::vector<std::uint8_t> payload((std::istreambuf_iterator<char>(sealedInput)),
          std::istreambuf_iterator<char>());
       const std::size_t onDisk = payload.size();
-      if (prismshade::windows::unseal_payload(payload) && payload.size() != onDisk) {
+      if (dazed::windows::unseal_payload(payload) && payload.size() != onDisk) {
          tempPayload = std::filesystem::temp_directory_path()
             / (L"ps-" + std::to_wstring(GetCurrentProcessId()));
          std::error_code dirError;
@@ -458,7 +458,7 @@ int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::ui
 }
 
 
-#ifndef PRISMSHADE_CONTROLLER
+#ifndef DAZED_CONTROLLER
 // The section base has to survive between two commands: `launchsection` maps the
 // image into a suspended child, `bringup` installs the slot once the device
 // exists.  One line in the temp folder, keyed by pid, same shape as the bridge
@@ -467,7 +467,7 @@ static bool section_handoff_path(DWORD pid, wchar_t *out, std::size_t outCount)
 {
    wchar_t folder[MAX_PATH]{};
    if (GetTempPathW(MAX_PATH, folder) == 0) return false;
-   _snwprintf_s(out, outCount, _TRUNCATE, L"%lsprismshade-section-%lu.txt", folder,
+   _snwprintf_s(out, outCount, _TRUNCATE, L"%lsdazed-section-%lu.txt", folder,
       static_cast<unsigned long>(pid));
    return true;
 }
@@ -535,7 +535,7 @@ static bool read_section_base(DWORD pid, std::uintptr_t *base)
 static int watch_command(int count, wchar_t **arguments)
 {
    if (count < 3) {
-      std::fputs("usage: prismshade-injector.exe watch <x64 PID> [seconds]\n", stderr);
+      std::fputs("usage: dazed-injector.exe watch <x64 PID> [seconds]\n", stderr);
       return 2;
    }
    wchar_t *end = nullptr;
@@ -668,7 +668,7 @@ void enable_debug_privilege()
 int wmain(int count, wchar_t **arguments)
 {
    enable_debug_privilege();
-   // The kit ships PrismShade's dxgi.dll beside this executable, and the app folder
+   // The kit ships Dazed's dxgi.dll beside this executable, and the app folder
    // is searched before System32 for a dependency.  Loading d3d11.dll then pulls
    // that proxy in, and the device context it hands back lives outside d3d11, so
    // the slot translation reads a pointer below the module and refuses it
@@ -680,7 +680,7 @@ int wmain(int count, wchar_t **arguments)
    // kit's dxgi: it measures System32's swapchain slot 8 and writes the RVA to
    // a file the parent reads.
    if (count >= 2 && wcscmp(arguments[1], L"present-probe") == 0) {
-      const DWORD64 rva = prismshade::windows::manual_map_probe_present_rva();
+      const DWORD64 rva = dazed::windows::manual_map_probe_present_rva();
       wchar_t temp[MAX_PATH]{};
       if (GetTempPathW(MAX_PATH, temp) != 0) {
          wchar_t file[MAX_PATH]{};
@@ -703,13 +703,13 @@ int wmain(int count, wchar_t **arguments)
    // and the folder it writes is self-contained (kit binaries + offsets).
    if (count >= 2 && wcscmp(arguments[1], L"dump") == 0) {
       if (count < 3) {
-         std::fputs("usage: prismshade-injector.exe dump <pid> [outdir]\n", stderr);
+         std::fputs("usage: dazed-injector.exe dump <pid> [outdir]\n", stderr);
          return 2;
       }
       wchar_t *end = nullptr;
       const unsigned long parsed = wcstoul(arguments[2], &end, 10);
       if (end == nullptr || *end != L'\0' || parsed == 0 || parsed > MAXDWORD) {
-         std::fputs("usage: prismshade-injector.exe dump <pid> [outdir]\n", stderr);
+         std::fputs("usage: dazed-injector.exe dump <pid> [outdir]\n", stderr);
          return 2;
       }
       std::filesystem::path out;
@@ -739,20 +739,20 @@ int wmain(int count, wchar_t **arguments)
       const unsigned long parsed = wcstoul(arguments[2], nullptr, 10);
       const DWORD waitMs = count >= 4 ? static_cast<DWORD>(_wtoi(arguments[3])) : 20000;
       if (parsed == 0 || parsed > MAXDWORD) {
-         std::fputs("usage: prismshade-injector.exe rehunt <pid> [waitMs]\n", stderr);
+         std::fputs("usage: dazed-injector.exe rehunt <pid> [waitMs]\n", stderr);
          return 2;
       }
-      return prismshade::windows::manual_map_rehunt(static_cast<DWORD>(parsed), waitMs) ? 0 : 1;
+      return dazed::windows::manual_map_rehunt(static_cast<DWORD>(parsed), waitMs) ? 0 : 1;
    }
    // Arm the producer's hardware breakpoint on a client that is already running.
    if (count >= 3 && wcscmp(arguments[1], L"arm") == 0) {
       const unsigned long parsed = wcstoul(arguments[2], nullptr, 10);
       const DWORD waitMs = count >= 4 ? static_cast<DWORD>(_wtoi(arguments[3])) : 20000;
       if (parsed == 0 || parsed > MAXDWORD) {
-         std::fputs("usage: prismshade-injector.exe arm <pid> [waitMs]\n", stderr);
+         std::fputs("usage: dazed-injector.exe arm <pid> [waitMs]\n", stderr);
          return 2;
       }
-      return prismshade::windows::manual_map_arm_break(static_cast<DWORD>(parsed), waitMs) ? 0 : 1;
+      return dazed::windows::manual_map_arm_break(static_cast<DWORD>(parsed), waitMs) ? 0 : 1;
    }
    // Delivery through LoadLibraryW from a cave in a module the client already
    // maps: file-backed image, loader entry, no allocation of our own.
@@ -764,10 +764,10 @@ int wmain(int count, wchar_t **arguments)
       const unsigned long holdMs = count >= 4
          ? wcstoul(arguments[3], nullptr, 10) : 130000UL;
       if (parsed == 0 || parsed > MAXDWORD) {
-         std::fputs("usage: prismshade-injector.exe hold <pid> [milliseconds]\n", stderr);
+         std::fputs("usage: dazed-injector.exe hold <pid> [milliseconds]\n", stderr);
          return 2;
       }
-      const bool held = prismshade::windows::debug_hold(static_cast<std::uint32_t>(parsed),
+      const bool held = dazed::windows::debug_hold(static_cast<std::uint32_t>(parsed),
          holdMs);
       std::fprintf(stderr, "HOLD result=%u\n", held ? 1U : 0U);
       return held ? 0 : 1;
@@ -775,20 +775,20 @@ int wmain(int count, wchar_t **arguments)
    if (count >= 3 && wcscmp(arguments[1], L"poolprobe") == 0) {
       const unsigned long probePid = wcstoul(arguments[2], nullptr, 10);
       if (probePid == 0 || probePid > MAXDWORD) {
-         std::fputs("usage: prismshade-injector.exe poolprobe <pid>\n", stderr);
+         std::fputs("usage: dazed-injector.exe poolprobe <pid>\n", stderr);
          return 2;
       }
-      prismshade::windows::probe_worker_factories(static_cast<DWORD>(probePid));
+      dazed::windows::probe_worker_factories(static_cast<DWORD>(probePid));
       return 0;
    }
    if (count >= 4 && wcscmp(arguments[1], L"loadlib") == 0) {
       const unsigned long parsed = wcstoul(arguments[2], nullptr, 10);
       if (parsed == 0 || parsed > MAXDWORD) {
-         std::fputs("usage: prismshade-injector.exe loadlib <pid> <dll>\n", stderr);
+         std::fputs("usage: dazed-injector.exe loadlib <pid> <dll>\n", stderr);
          return 2;
       }
       std::uintptr_t base = 0;
-      if (!prismshade::windows::manual_map_load_library(static_cast<DWORD>(parsed),
+      if (!dazed::windows::manual_map_load_library(static_cast<DWORD>(parsed),
             std::filesystem::path(arguments[3]), &base)) {
          std::fputs("loadlib failed", stderr);
          return 1;
@@ -801,9 +801,9 @@ int wmain(int count, wchar_t **arguments)
       // the live swapchain, fills a real ManualMapArg and calls the module's own
       // entry.  The loader route reuses it rather than growing a second copy.
       wchar_t bringText[8]{};
-      if (GetEnvironmentVariableW(L"PRISMSHADE_BRINGUP", bringText, 8) > 0
+      if (GetEnvironmentVariableW(L"DAZED_BRINGUP", bringText, 8) > 0
           && bringText[0] == L'1') {
-         const bool brought = prismshade::windows::manual_map_bringup_stub(
+         const bool brought = dazed::windows::manual_map_bringup_stub(
             static_cast<DWORD>(parsed));
          std::printf("LOADLIB bringup=%u\n", brought ? 1U : 0U);
          return brought ? 0 : 1;
@@ -851,7 +851,7 @@ int wmain(int count, wchar_t **arguments)
          return 1;
       }
       std::uintptr_t base = 0;
-      const bool mapped = prismshade::windows::manual_map_section(info.dwProcessId,
+      const bool mapped = dazed::windows::manual_map_section(info.dwProcessId,
          std::filesystem::path(arguments[3]), &base);
       if (mapped) write_section_base(info.dwProcessId, base);
       ResumeThread(info.hThread);
@@ -880,11 +880,11 @@ int wmain(int count, wchar_t **arguments)
          std::fputs("bringup no-section-base\n", stderr);
          return 1;
       }
-      const bool brought = prismshade::windows::manual_map_bringup_section(
+      const bool brought = dazed::windows::manual_map_bringup_section(
          static_cast<DWORD>(parsed), base, std::filesystem::path(arguments[3]));
       std::printf("bringup=%u base=0x%llx\n", brought ? 1U : 0U,
          static_cast<unsigned long long>(base));
-      if (!brought && prismshade::windows::manual_map_detection_triggered())
+      if (!brought && dazed::windows::manual_map_detection_triggered())
          return detection_failure();
       return brought ? 0 : 1;
    }
@@ -893,7 +893,7 @@ int wmain(int count, wchar_t **arguments)
       if (parsed == 0 || parsed > MAXDWORD) return 2;
       std::uintptr_t bridge = 0;
       DWORD bridgeBytes = 0;
-      if (!prismshade::windows::manual_map_bridge_address(
+      if (!dazed::windows::manual_map_bridge_address(
              static_cast<DWORD>(parsed), &bridge, &bridgeBytes)
           || bridge == 0) {
          std::fputs("setmode no-bridge\n", stderr);
@@ -943,12 +943,12 @@ int wmain(int count, wchar_t **arguments)
          return 2;
       }
       const std::size_t slotIndex = static_cast<std::size_t>(slotValue);
-      const bool patched = prismshade::windows::manual_map_patch_om(
+      const bool patched = dazed::windows::manual_map_patch_om(
          static_cast<DWORD>(parsed), base, std::filesystem::path(arguments[3]),
          slotIndex, wcscmp(arguments[1], L"restoreom") == 0);
       std::printf("patchom=%u slot=%llu\n", patched ? 1U : 0U,
          static_cast<unsigned long long>(slotIndex));
-      if (!patched && prismshade::windows::manual_map_detection_triggered())
+      if (!patched && dazed::windows::manual_map_detection_triggered())
          return detection_failure();
       return patched ? 0 : 1;
    }
@@ -997,10 +997,10 @@ int wmain(int count, wchar_t **arguments)
          }
       }
       std::uintptr_t base = 0;
-      if (!prismshade::windows::manual_map_disguised(static_cast<DWORD>(parsed),
+      if (!dazed::windows::manual_map_disguised(static_cast<DWORD>(parsed),
             std::filesystem::path(arguments[3]), std::filesystem::path(arguments[4]),
             &base)) {
-         if (prismshade::windows::manual_map_detection_triggered())
+         if (dazed::windows::manual_map_detection_triggered())
             return detection_failure();
          std::fputs("mapdisguised failed", stderr);
          return 1;
@@ -1008,13 +1008,13 @@ int wmain(int count, wchar_t **arguments)
       write_section_base(static_cast<DWORD>(parsed), base);
       std::wprintf(L"mapdisguised ok base=0x%llx", static_cast<unsigned long long>(base));
       wchar_t bringText[8]{};
-      if (GetEnvironmentVariableW(L"PRISMSHADE_BRINGUP", bringText, 8) > 0
+      if (GetEnvironmentVariableW(L"DAZED_BRINGUP", bringText, 8) > 0
           && bringText[0] == L'1') {
-         const bool brought = prismshade::windows::manual_map_bringup_section(
+         const bool brought = dazed::windows::manual_map_bringup_section(
             static_cast<DWORD>(parsed), base, std::filesystem::path(arguments[3]));
          std::printf("\nmapdisguised bringup=%u\n", brought ? 1U : 0U);
          if (!brought) {
-            if (prismshade::windows::manual_map_detection_triggered())
+            if (dazed::windows::manual_map_detection_triggered())
                return detection_failure();
             std::fputs("mapdisguised bringup failed\n", stderr);
             return 1;
@@ -1026,7 +1026,7 @@ int wmain(int count, wchar_t **arguments)
       const unsigned long parsed = wcstoul(arguments[2], nullptr, 10);
       std::uintptr_t base = 0;
       if (parsed == 0 || parsed > MAXDWORD) return 2;
-      if (!prismshade::windows::manual_map_section(static_cast<DWORD>(parsed),
+      if (!dazed::windows::manual_map_section(static_cast<DWORD>(parsed),
             std::filesystem::path(arguments[3]), &base)) {
          std::fputs("mapsection failed", stderr);
          return 1;
@@ -1035,13 +1035,13 @@ int wmain(int count, wchar_t **arguments)
       // The section route's bring-up: bridge, swapchain and entry, with the entry
       // taken from the file because the view is not in the module list.
       wchar_t bringText[8]{};
-      if (GetEnvironmentVariableW(L"PRISMSHADE_BRINGUP", bringText, 8) > 0
+      if (GetEnvironmentVariableW(L"DAZED_BRINGUP", bringText, 8) > 0
           && bringText[0] == L'1') {
-         const bool brought = prismshade::windows::manual_map_bringup_section(
+         const bool brought = dazed::windows::manual_map_bringup_section(
             static_cast<DWORD>(parsed), base, std::filesystem::path(arguments[3]));
          std::printf("\nmapsection bringup=%u\n", brought ? 1U : 0U);
          if (!brought) {
-            if (prismshade::windows::manual_map_detection_triggered())
+            if (dazed::windows::manual_map_detection_triggered())
                return detection_failure();
             std::fputs("mapsection bringup failed\n", stderr);
             return 1;

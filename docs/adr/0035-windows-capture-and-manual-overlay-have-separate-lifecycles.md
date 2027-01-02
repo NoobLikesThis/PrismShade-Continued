@@ -52,10 +52,10 @@ renderer watches controller liveness and closes on controller exit or sustained 
 loss. Diagnostic child jobs contain only explicitly created diagnostic renderers.
 
 Initialize timestamped, PID-tagged diagnostics before mode dispatch. Prefer the kit's logs
-folder, falling back to LOCALAPPDATA/PrismShade/Logs. Mirror loader output and surface worker
+folder, falling back to LOCALAPPDATA/Dazed/Logs. Mirror loader output and surface worker
 exceptions, process selection, pipe, graphics initialization, presentation and shutdown
 failures. A loader return status is distinct from Windows error/HRESULT values in its
-underlying diagnostic lines. Keep ReShade diagnostics alongside PrismShade evidence.
+underlying diagnostic lines. Keep ReShade diagnostics alongside Dazed evidence.
 
 ## Verification and consequences
 

@@ -20,13 +20,13 @@
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
-using prismshade::windows::OverlayRender;
+using dazed::windows::OverlayRender;
 
 namespace {
 
 constexpr UINT kWidth = 320;
 constexpr UINT kHeight = 180;
-constexpr LPCWSTR kWindowClass = L"PrismShadeUnderUiRayTracingTest";
+constexpr LPCWSTR kWindowClass = L"DazedUnderUiRayTracingTest";
 
 void require(bool condition, const char *message)
 {
@@ -52,7 +52,7 @@ int main()
          std::printf("FAIL window class\n");
          return 1;
       }
-      const HWND window = CreateWindowExW(0, kWindowClass, L"PrismShade under-UI RT control",
+      const HWND window = CreateWindowExW(0, kWindowClass, L"Dazed under-UI RT control",
          WS_POPUP, 0, 0, static_cast<int>(kWidth), static_cast<int>(kHeight), nullptr, nullptr,
          instance, nullptr);
       if (window == nullptr) {

@@ -31,9 +31,9 @@ class DistributionTests(unittest.TestCase):
       archive = self.folder.parent / "kit.zip"
       with zipfile.ZipFile(archive, "w") as package:
          for name in (*REQUIRED, "manifest.json"):
-            package.write(self.folder / name, f"PrismShade/{name}")
+            package.write(self.folder / name, f"Dazed/{name}")
          if extra:
-            package.writestr("PrismShade/stale.dll", b"stale")
+            package.writestr("Dazed/stale.dll", b"stale")
       return archive
 
    def test_complete_kit_and_archive(self):
@@ -41,18 +41,18 @@ class DistributionTests(unittest.TestCase):
       verify_distribution(self.folder, archive=self.archive())
 
    def test_missing_offline_effect_is_rejected(self):
-      (self.folder / "prismshade-shaders/Shaders/PrismShadeColor.fx").unlink()
-      with self.assertRaisesRegex(ValueError, "PrismShadeColor.fx is missing"):
+      (self.folder / "dazed-shaders/Shaders/DazedColor.fx").unlink()
+      with self.assertRaisesRegex(ValueError, "DazedColor.fx is missing"):
          verify_distribution(self.folder, "test")
 
    def test_missing_search_paths_are_rejected(self):
-      (self.folder / "PrismShadeEngine.ini").write_text("[INSTALL]\nBasePath=.\n")
+      (self.folder / "DazedEngine.ini").write_text("[INSTALL]\nBasePath=.\n")
       with self.assertRaisesRegex(ValueError, "effect configuration is missing"):
          verify_distribution(self.folder, "test")
 
    def test_missing_addon_is_rejected(self):
-      (self.folder / "PrismShade.addon").unlink()
-      with self.assertRaisesRegex(ValueError, "PrismShade.addon is missing"):
+      (self.folder / "Dazed.addon").unlink()
+      with self.assertRaisesRegex(ValueError, "Dazed.addon is missing"):
          verify_distribution(self.folder, "test")
 
    def test_changed_overlay_cannot_reuse_a_manifest(self):

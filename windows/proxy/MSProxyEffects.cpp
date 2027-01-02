@@ -19,7 +19,7 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
-using MenuInitFn = bool (*)(const PrismShadeMenuHost *);
+using MenuInitFn = bool (*)(const DazedMenuHost *);
 using MenuRenderFn = void (*)(ID3D11Texture2D *);
 using MenuShutdownFn = void (*)();
 using MenuReleaseFn = void (*)();
@@ -83,7 +83,7 @@ std::filesystem::path module_directory() {
 
    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
                               | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCWSTR>(&prismshade::windows::proxy_effects_present), &module)
+                           reinterpret_cast<LPCWSTR>(&dazed::windows::proxy_effects_present), &module)
        || module == nullptr) {
       return {};
    }
@@ -105,7 +105,7 @@ void log_line(const char *text) {
    // Opened per line and closed again: a handle held for the session locks the
    // file against every read, which is why these logs could not be watched live.
    FILE *file = nullptr;
-   const std::wstring path = std::wstring(folder) + L"prismshade-engine.txt";
+   const std::wstring path = std::wstring(folder) + L"dazed-engine.txt";
    if (_wfopen_s(&file, path.c_str(), L"a") != 0 || file == nullptr) {
       return;
    }
@@ -114,7 +114,7 @@ void log_line(const char *text) {
 }
 
 std::filesystem::path pick_config(const std::filesystem::path &directory) {   std::error_code code;
-   std::filesystem::path beside = directory / "PrismShadeEngine.ini";
+   std::filesystem::path beside = directory / "DazedEngine.ini";
 
    if (std::filesystem::exists(beside, code)) {
       return beside;
@@ -123,7 +123,7 @@ std::filesystem::path pick_config(const std::filesystem::path &directory) {   st
    wchar_t local[MAX_PATH] = {};
 
    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) != 0) {
-      std::filesystem::path fallback = std::filesystem::path(local) / "PrismShade" / "PrismShadeEngine.ini";
+      std::filesystem::path fallback = std::filesystem::path(local) / "Dazed" / "DazedEngine.ini";
 
       if (std::filesystem::exists(fallback, code)) {
          return fallback;
@@ -134,11 +134,11 @@ std::filesystem::path pick_config(const std::filesystem::path &directory) {   st
 }
 
 bool load_addon(const std::filesystem::path &directory) {
-   std::filesystem::path path = directory / "PrismShade.addon";
+   std::filesystem::path path = directory / "Dazed.addon";
    std::error_code code;
 
    if (!std::filesystem::exists(path, code)) {
-      log_line("addon: PrismShade.addon not found");
+      log_line("addon: Dazed.addon not found");
       return false;
    }
 
@@ -149,20 +149,20 @@ bool load_addon(const std::filesystem::path &directory) {
       return false;
    }
 
-   host().menu_init = reinterpret_cast<MenuInitFn>(GetProcAddress(host().addon, "PrismShadeMenuInit"));
-   host().menu_render = reinterpret_cast<MenuRenderFn>(GetProcAddress(host().addon, "PrismShadeMenuRender"));
-   host().menu_shutdown = reinterpret_cast<MenuShutdownFn>(GetProcAddress(host().addon, "PrismShadeMenuShutdown"));
-   host().menu_release = reinterpret_cast<MenuReleaseFn>(GetProcAddress(host().addon, "PrismShadeMenuReleaseTargets"));
+   host().menu_init = reinterpret_cast<MenuInitFn>(GetProcAddress(host().addon, "DazedMenuInit"));
+   host().menu_render = reinterpret_cast<MenuRenderFn>(GetProcAddress(host().addon, "DazedMenuRender"));
+   host().menu_shutdown = reinterpret_cast<MenuShutdownFn>(GetProcAddress(host().addon, "DazedMenuShutdown"));
+   host().menu_release = reinterpret_cast<MenuReleaseFn>(GetProcAddress(host().addon, "DazedMenuReleaseTargets"));
    host().menu_under_ui = reinterpret_cast<MenuUnderUiFn>(
-      GetProcAddress(host().addon, "PrismShadeMenuUnderUiEnabled"));
+      GetProcAddress(host().addon, "DazedMenuUnderUiEnabled"));
    host().menu_steady_effects = reinterpret_cast<MenuUnderUiFn>(
-      GetProcAddress(host().addon, "PrismShadeMenuSteadyEffectsEnabled"));
+      GetProcAddress(host().addon, "DazedMenuSteadyEffectsEnabled"));
    host().menu_real_depth = reinterpret_cast<MenuUnderUiFn>(
-      GetProcAddress(host().addon, "PrismShadeMenuRealDepthEnabled"));
+      GetProcAddress(host().addon, "DazedMenuRealDepthEnabled"));
    host().menu_follow_game_camera = reinterpret_cast<MenuUnderUiFn>(
-      GetProcAddress(host().addon, "PrismShadeMenuFollowGameCameraEnabled"));
+      GetProcAddress(host().addon, "DazedMenuFollowGameCameraEnabled"));
    host().menu_has_content = reinterpret_cast<MenuUnderUiFn>(
-      GetProcAddress(host().addon, "PrismShadeMenuHasContent"));
+      GetProcAddress(host().addon, "DazedMenuHasContent"));
 
    if (host().menu_init == nullptr || host().menu_render == nullptr || host().menu_shutdown == nullptr) {
       log_line("addon: required exports missing");
@@ -206,9 +206,9 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
 
    if (!host().runtime->load_settings_ini(config, &errors) || host().runtime->settings().effect_search_paths.empty()) {
       MSEffectRuntimeSettings settings;
-      settings.effect_search_paths.push_back(directory / "prismshade-shaders" / "Shaders");
-      settings.texture_search_paths.push_back(directory / "prismshade-shaders" / "Textures");
-      settings.preset_path = directory / "PrismClientPreset.ini";
+      settings.effect_search_paths.push_back(directory / "dazed-shaders" / "Shaders");
+      settings.texture_search_paths.push_back(directory / "dazed-shaders" / "Textures");
+      settings.preset_path = directory / "DazedClientPreset.ini";
       settings.definitions = {
          {"RESHADE_DEPTH_INPUT_IS_REVERSED", "1"},
          {"RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN", "0"},
@@ -219,7 +219,7 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
       MSEffectRuntimeSettings settings = host().runtime->settings();
 
       if (settings.texture_search_paths.empty()) {
-         settings.texture_search_paths.push_back(directory / "prismshade-shaders" / "Textures");
+         settings.texture_search_paths.push_back(directory / "dazed-shaders" / "Textures");
          host().runtime->set_settings(settings);
       }
    }
@@ -233,7 +233,7 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
       if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) != 0) {
          MSEffectRuntimeSettings settings = host().runtime->settings();
          const std::filesystem::path profile = std::filesystem::path(local)
-            / L"PrismShade" / L"user-effects";
+            / L"Dazed" / L"user-effects";
          const auto add = [](const std::filesystem::path &path, std::vector<std::filesystem::path> &into) {
             std::error_code ec;
             if (std::filesystem::is_directory(path, ec) && !ec
@@ -265,7 +265,7 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
    const bool addonLoaded = load_addon(directory);
    log_line(addonLoaded ? "addon: loaded" : "addon: not loaded");
    if (addonLoaded) {
-      PrismShadeMenuHost menu_host;
+      DazedMenuHost menu_host;
       menu_host.window = window;
       menu_host.device = device;
       menu_host.context = context;
@@ -306,7 +306,7 @@ void log_depth_state(ID3D11Texture2D *scene) {
 
 }  // namespace
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 bool start_loader(uint32_t width, uint32_t height) {
    if (host().runtime == nullptr) {
@@ -763,17 +763,17 @@ void proxy_effects_shutdown() {
 // Read by the overlay through the engine module it already loads: the add-on
 // owns the persisted under-UI preference, the client stub receives the switch
 // through its bridge page.
-extern "C" __declspec(dllexport) int PrismShadeUnderUiEnabled() {
+extern "C" __declspec(dllexport) int DazedUnderUiEnabled() {
    return proxy_effects_under_ui() ? 1 : 0;
 }
 
-extern "C" __declspec(dllexport) int PrismShadeHasMenuContent() {
+extern "C" __declspec(dllexport) int DazedHasMenuContent() {
    return addon_preference(host().menu_has_content, true) ? 1 : 0;
 }
 
 // The preset the overlay engine is currently running, copied as UTF-16 for the
 // in-client scene module so it compiles the same effects under the UI.
-extern "C" __declspec(dllexport) int PrismShadeActivePresetPath(wchar_t *buffer, int capacity) {
+extern "C" __declspec(dllexport) int DazedActivePresetPath(wchar_t *buffer, int capacity) {
    if (buffer == nullptr || capacity <= 0 || !host().initialized || host().runtime == nullptr) {
       return 0;
    }
@@ -787,14 +787,14 @@ extern "C" __declspec(dllexport) int PrismShadeActivePresetPath(wchar_t *buffer,
    return length;
 }
 
-extern "C" __declspec(dllexport) int PrismShadeRenderScene(void *colour, void *depth,
+extern "C" __declspec(dllexport) int DazedRenderScene(void *colour, void *depth,
    unsigned long long frame) {
    return proxy_effects_render_scene(colour, depth, nullptr, frame);
 }
 
 // Extended scene entry: same grade with the host camera motion vector texture
 // bound to the MOTION semantic for temporal ray tracing/accumulation.
-extern "C" __declspec(dllexport) int PrismShadeRenderSceneEx(void *colour, void *depth,
+extern "C" __declspec(dllexport) int DazedRenderSceneEx(void *colour, void *depth,
    void *motion, unsigned long long frame) {
    return proxy_effects_render_scene(colour, depth, motion, frame);
 }
@@ -802,7 +802,7 @@ extern "C" __declspec(dllexport) int PrismShadeRenderSceneEx(void *colour, void 
 // The scene target's size is part of ready: the runtime grades only a target
 // of the size its library was loaded for, so a request of any other size would
 // be a silent no-op behind a ready word.
-extern "C" __declspec(dllexport) int PrismShadeSceneReady(int width, int height) {
+extern "C" __declspec(dllexport) int DazedSceneReady(int width, int height) {
    if (!host().initialized || host().runtime == nullptr
        || !host().effects_ready.load(std::memory_order_acquire)) {
       return 0;
@@ -817,39 +817,39 @@ extern "C" __declspec(dllexport) int PrismShadeSceneReady(int width, int height)
 // The overlay sets this only after the client stub acknowledged a graded scene
 // frame, so the over-UI chain stays as the fallback until the under-UI scene
 // service is actually working.
-extern "C" __declspec(dllexport) void PrismShadeSetUnderUiActive(int active) {
+extern "C" __declspec(dllexport) void DazedSetUnderUiActive(int active) {
    host().under_ui_active.store(active != 0, std::memory_order_relaxed);
 }
 
 // Whether anything in the engine wants the measured game camera: following the
 // camera for FOV, steady effects that reproject with it, or a motion-vector
 // consumer such as hardware ray tracing.
-extern "C" __declspec(dllexport) int PrismShadeCameraWanted() {
+extern "C" __declspec(dllexport) int DazedCameraWanted() {
    return proxy_effects_follow_game_camera() || proxy_effects_steady_effects()
       || proxy_effects_uses_motion() || proxy_effects_uses_raytrace() ? 1 : 0;
 }
 
 // Whether an enabled technique samples the MOTION semantic.  The overlay reads
 // this to decide whether to run the hardware DXR pass for a scene frame.
-extern "C" __declspec(dllexport) int PrismShadeUsesMotion() {
+extern "C" __declspec(dllexport) int DazedUsesMotion() {
    return proxy_effects_uses_motion() ? 1 : 0;
 }
 
 // Bitmask of Hardware DXR layers consumed by currently enabled installed FX:
 //   bit 0 (1): RAYTRACE (specular reflections: qUINT_ssr, BaBa_SSR, iMMERSE RTGI Specular, DH_UBER_RT, etc.)
 //   bit 1 (2): RAYTRACE_GI (diffuse GI + AO: iMMERSE RTGI Diffuse, BaBa_GI, RadiantGI, Quark GI, etc.)
-extern "C" __declspec(dllexport) int PrismShadeUsesRayTraceMask() {
+extern "C" __declspec(dllexport) int DazedUsesRayTraceMask() {
    return static_cast<int>(proxy_effects_uses_raytrace_mask());
 }
 
-// Legacy boolean alias for PrismShadeUsesRayTraceMask() != 0.
-extern "C" __declspec(dllexport) int PrismShadeUsesRayTrace() {
+// Legacy boolean alias for DazedUsesRayTraceMask() != 0.
+extern "C" __declspec(dllexport) int DazedUsesRayTrace() {
    return proxy_effects_uses_raytrace() ? 1 : 0;
 }
 
 // Binds the overlay's Hardware DXR premultiplied reflection layer to the
 // RAYTRACE semantic for the upcoming effect chain render (or null when off).
-extern "C" __declspec(dllexport) void PrismShadeSetRayTraceTexture(void *texture) {
+extern "C" __declspec(dllexport) void DazedSetRayTraceTexture(void *texture) {
    if (!host().initialized || host().runtime == nullptr) {
       return;
    }
@@ -858,7 +858,7 @@ extern "C" __declspec(dllexport) void PrismShadeSetRayTraceTexture(void *texture
 
 // Binds the overlay's Hardware DXR diffuse GI (RGB) + contact AO (A) layer to
 // the RAYTRACE_GI semantic for the upcoming effect chain render (or null when off).
-extern "C" __declspec(dllexport) void PrismShadeSetRayTraceGiTexture(void *texture) {
+extern "C" __declspec(dllexport) void DazedSetRayTraceGiTexture(void *texture) {
    if (!host().initialized || host().runtime == nullptr) {
       return;
    }
@@ -867,7 +867,7 @@ extern "C" __declspec(dllexport) void PrismShadeSetRayTraceGiTexture(void *textu
 
 // The overlay's measured camera, handed to the runtime. valid=0 clears it and
 // the float block may be null.
-extern "C" __declspec(dllexport) void PrismShadeSetFrameCamera(const float *world_to_view12,
+extern "C" __declspec(dllexport) void DazedSetFrameCamera(const float *world_to_view12,
    float projection_x, float projection_y, float near_plane, float vertical_fov_radians,
    float aspect, int valid) {
    if (!host().initialized || host().runtime == nullptr) {
@@ -888,4 +888,4 @@ extern "C" __declspec(dllexport) void PrismShadeSetFrameCamera(const float *worl
    host().runtime->set_frame_camera(camera);
 }
 
-}  // namespace prismshade::windows
+}  // namespace dazed::windows

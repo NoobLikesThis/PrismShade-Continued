@@ -4,7 +4,7 @@
 
 #include <algorithm>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 struct ColorFrame {
    Frame frame{};

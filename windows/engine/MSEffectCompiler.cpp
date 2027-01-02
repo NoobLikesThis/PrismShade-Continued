@@ -1,4 +1,4 @@
-// Portions translated from PrismShade runtime.cpp (load_effect):
+// Portions translated from Dazed runtime.cpp (load_effect):
 // Copyright (C) 2014 Patrick Mours
 // SPDX-License-Identifier: BSD-3-Clause
 
@@ -62,7 +62,7 @@ std::string trim(const std::string &text) {
 
 // The overlay lists only definitions an effect author means to be edited.
 // Engine-provided macros, header guards and private names are hidden, exactly
-// as PrismShade's own list hides them.
+// as Dazed's own list hides them.
 bool is_listed_definition(const std::string &name) {
    bool too_short = name.size() < 8;
    bool is_private = !name.empty() && name[0] == '_';
@@ -77,7 +77,7 @@ std::unique_ptr<reshadefx::codegen> make_hlsl_backend(bool performance_mode) {
       reshadefx::create_codegen_hlsl(50, false, performance_mode));
 }
 
-// PrismShade rejects these after parsing, before any resource exists.
+// Dazed rejects these after parsing, before any resource exists.
 bool validate_module(const reshadefx::effect_module &module, std::string &errors) {
    bool valid = true;
 
@@ -934,7 +934,7 @@ void compile_into(const MSEffectCompileRequest &request, MSEffectCompileResult &
       preprocessor.add_include_path(include_path);
    }
 
-   // Conversion macros PrismShade adds for effects written against older versions.
+   // Conversion macros Dazed adds for effects written against older versions.
    preprocessor.append_string(
       "#define tex2Doffset(s, coords, offset) tex2D(s, coords, offset)\n"
       "#define tex2Dlodoffset(s, coords, offset) tex2Dlod(s, coords, offset)\n"
@@ -1248,7 +1248,7 @@ MSEffectCompileResult ms_effect_compile_on_large_stack(const MSEffectCompileRequ
 }
 
 bool ms_effect_pass_renders_to(const reshadefx::pass &pass, const std::string &texture_name) {
-   // PrismShade binds the render targets from slot 0 up to the first empty one, and a pass whose
+   // Dazed binds the render targets from slot 0 up to the first empty one, and a pass whose
    // slot 0 is empty draws to the back buffer alone. A name after a gap is never bound.
    for (const std::string &target : pass.render_target_names) {
       if (target.empty()) {

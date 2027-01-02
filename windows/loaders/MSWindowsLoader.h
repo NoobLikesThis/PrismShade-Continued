@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 int runtime_command(int count, wchar_t **arguments, std::uint64_t expectedCreation = 0);
 int manual_command(int count, wchar_t **arguments);

@@ -19,7 +19,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 // Everything one part contributes to the depth pass: where it is, how it is
 // turned and how big it is.  Anchored parts cannot move, so their entry is

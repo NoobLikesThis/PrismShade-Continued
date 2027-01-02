@@ -12,12 +12,12 @@ use sha2::{Digest, Sha256};
 //
 // Legacy trailer fallback at the end of the image:
 //
-//     [zip payload][size as u64 little endian][b"PRISMSHADEKIT001"]
+//     [zip payload][size as u64 little endian][b"DAZEDKIT00000001"]
 //
 // Reading either form needs the path of the running executable, so it survives
 // being copied, renamed, or installed by an installer that rewrites the outer file.
 
-const MAGIC: &[u8; 16] = b"PRISMSHADEKIT001";
+const MAGIC: &[u8; 16] = b"DAZEDKIT00000001";
 
 // The payload is ciphertext: "PSA1" | u16 version length | version | nonce | tag.
 // The key is compiled in from the build's own key file, and the version is
@@ -35,7 +35,7 @@ fn own_image() -> Option<Vec<u8>> {
 
 // The key, baked in at build time. `None` in a build that shipped a plain zip.
 fn payload_key() -> Option<[u8; 32]> {
-   let hex = option_env!("PRISMSHADE_PAYLOAD_KEY")?;
+   let hex = option_env!("DAZED_PAYLOAD_KEY")?;
    let bytes: Vec<u8> = (0..hex.len() / 2)
       .map(|at| u8::from_str_radix(&hex[at * 2..at * 2 + 2], 16))
       .collect::<Result<_, _>>()
@@ -148,7 +148,7 @@ fn trailer_payload(image: Vec<u8>) -> Option<Vec<u8>> {
 
 pub(crate) fn target_folder() -> Option<PathBuf> {
    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
-   Some(base.join("PrismShade").join("kit"))
+   Some(base.join("Dazed").join("kit"))
 }
 
 // Presets and the engine ini live in the kit, and the kit is deleted on exit. The
@@ -156,32 +156,32 @@ pub(crate) fn target_folder() -> Option<PathBuf> {
 // back after the next extraction.
 fn preset_store() -> Option<PathBuf> {
    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
-   Some(base.join("PrismShade").join("presets"))
+   Some(base.join("Dazed").join("presets"))
 }
 
 // In-game menu preferences (DLSS/FSR upscale mode, FrameGen multiplier/under-UI,
-// Ray Tracing toggles, Over-UI, theme, keybinds) live at the PrismShade profile
+// Ray Tracing toggles, Over-UI, theme, keybinds) live at the Dazed profile
 // root, outside the ephemeral kit and outside the shader presets folder so they
 // are never lost on exit or rebuild and never shadowed by a stale presets copy.
 fn menu_prefs_store() -> Option<PathBuf> {
    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
-   Some(base.join("PrismShade").join("PrismShade.ini"))
+   Some(base.join("Dazed").join("Dazed.ini"))
 }
 
 fn user_effects_store() -> Option<PathBuf> {
    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
-   Some(base.join("PrismShade").join("user-effects"))
+   Some(base.join("Dazed").join("user-effects"))
 }
 
 fn is_menu_prefs(name: &str) -> bool {
-   name.eq_ignore_ascii_case("prismshade.ini")
+   name.eq_ignore_ascii_case("dazed.ini")
 }
 
 // These are written by the payload and the launcher for each build and session.
 // Keeping or restoring an old copy would override the new build's settings (for
 // example, an old SkipLoadingDisabledEffects=0 coming back).
 pub(crate) fn is_generated_config(name: &str) -> bool {
-   ["prismshadeengine.ini", "prismshadeengine2.ini", "session.ini"]
+   ["dazedengine.ini", "dazedengine2.ini", "session.ini"]
       .iter()
       .any(|generated| name.eq_ignore_ascii_case(generated))
 }
@@ -218,9 +218,9 @@ fn preferred_preset(store: &Path) -> Option<String> {
          return Some(name.to_string());
       }
    }
-   // Stores written before preset-path.txt still carry the last PrismShadeEngine.ini;
+   // Stores written before preset-path.txt still carry the last DazedEngine.ini;
    // read only its PresetPath value, never the rest of the file.
-   fs::read_to_string(store.join("PrismShadeEngine.ini")).ok().and_then(|text| preset_path_value(&text))
+   fs::read_to_string(store.join("DazedEngine.ini")).ok().and_then(|text| preset_path_value(&text))
 }
 
 fn preset_effect_files(path: &Path) -> Vec<String> {
@@ -252,9 +252,9 @@ fn kit_effect_files_with_user(folder: &Path, user_effects: Option<&Path>) -> std
       }
    }
    let mut out = std::collections::HashSet::new();
-   walk(&folder.join("prismshade-shaders").join("Shaders"), &mut out);
-   // Community and imported shaders live under %LOCALAPPDATA%\PrismShade\user-effects
-   // and are mirrored into kit\prismshade-shaders\Shaders\User by the controller
+   walk(&folder.join("dazed-shaders").join("Shaders"), &mut out);
+   // Community and imported shaders live under %LOCALAPPDATA%\Dazed\user-effects
+   // and are mirrored into kit\dazed-shaders\Shaders\User by the controller
    // after extraction; include them here so presets using community shaders are
    // recognized as usable right after a fresh extract or rebuild.
    if let Some(user_dir) = user_effects {
@@ -302,7 +302,7 @@ fn keep_presets_in(folder: &Path, store: &Path) {
          continue;
       }
       if let Ok(text) = fs::read_to_string(&path) {
-         if name.eq_ignore_ascii_case("PrismShadeEngine.ini") {
+         if name.eq_ignore_ascii_case("DazedEngine.ini") {
             if let Some(preset) = preset_path_value(&text) {
                let _ = fs::write(store.join("preset-path.txt"), format!("{preset}\n"));
             }
@@ -316,7 +316,7 @@ fn keep_presets_in(folder: &Path, store: &Path) {
 }
 
 fn keep_menu_prefs_in(folder: &Path, menu_prefs: &Path) {
-   let source = folder.join("PrismShade.ini");
+   let source = folder.join("Dazed.ini");
    let Ok(source_meta) = fs::symlink_metadata(&source) else { return };
    if !source_meta.is_file() {
       return;
@@ -339,7 +339,7 @@ fn keep_menu_prefs_in(folder: &Path, menu_prefs: &Path) {
 }
 
 fn restore_menu_prefs_in(menu_prefs: &Path, legacy_store: &Path, folder: &Path, fallback_bytes: Option<&[u8]>) {
-   let dest = folder.join("PrismShade.ini");
+   let dest = folder.join("Dazed.ini");
    if let Ok(meta) = fs::symlink_metadata(menu_prefs) {
       if meta.is_file() {
          let _ = fs::copy(menu_prefs, &dest);
@@ -354,7 +354,7 @@ fn restore_menu_prefs_in(menu_prefs: &Path, legacy_store: &Path, folder: &Path, 
       let _ = fs::write(&dest, bytes);
       return;
    }
-   let legacy = legacy_store.join("PrismShade.ini");
+   let legacy = legacy_store.join("Dazed.ini");
    if let Ok(meta) = fs::symlink_metadata(&legacy) {
       if meta.is_file() {
          if let Some(parent) = menu_prefs.parent() {
@@ -454,18 +454,18 @@ fn safe_relative(name: &Path) -> Option<PathBuf> {
 fn kit_files_intact(folder: &Path) -> bool {
    let has_overlay = folder.join("eurotrucks2.exe").is_file() || folder.join("overlay.exe").is_file();
    folder.join("injector.exe").is_file()
-      && folder.join("prismshade-injector.exe").is_file()
-      && folder.join("prismshade-render.exe").is_file()
+      && folder.join("dazed-injector.exe").is_file()
+      && folder.join("dazed-render.exe").is_file()
       && folder.join("graphics_cache.dll").is_file()
       && has_overlay
-      && folder.join("PrismShade.addon").is_file()
-      && folder.join("PrismShadeEngine.dll").is_file()
+      && folder.join("Dazed.addon").is_file()
+      && folder.join("DazedEngine.dll").is_file()
       && folder.join("dxgi.dll").is_file()
 }
 
 fn log_extract_error(message: &str) {
    if let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-      let dir = base.join("PrismShade");
+      let dir = base.join("Dazed");
       let _ = fs::create_dir_all(&dir);
       let _ = fs::write(dir.join("extract-error.log"), format!("{message}\n"));
    }
@@ -498,7 +498,7 @@ pub fn kit() -> Option<PathBuf> {
       && fs::read_to_string(&stamp).map(|mark| mark.trim() == wanted).unwrap_or(false)
       && kit_matches_payload(&bytes, &folder)
    {
-      if !folder.join("PrismShade.ini").is_file() {
+      if !folder.join("Dazed.ini").is_file() {
          if let (Some(store), Some(menu_prefs)) = (preset_store(), menu_prefs_store()) {
             restore_menu_prefs_in(&menu_prefs, &store, &folder, None);
          }
@@ -514,7 +514,7 @@ pub fn kit() -> Option<PathBuf> {
 
    // Preserve any preset edits, PresetPath, and menu preferences from a
    // previously un-discarded kit (e.g. rebuild or crash recovery) before wiping.
-   let saved_menu_ini = fs::read(folder.join("PrismShade.ini")).ok();
+   let saved_menu_ini = fs::read(folder.join("Dazed.ini")).ok();
    if folder.is_dir() {
       keep_presets(&folder);
    }
@@ -542,7 +542,7 @@ pub fn kit() -> Option<PathBuf> {
             if let (Some(store), Some(menu_prefs)) = (preset_store(), menu_prefs_store()) {
                restore_menu_prefs_in(&menu_prefs, &store, &folder, saved_menu_ini.as_deref());
             } else if let Some(ref ini) = saved_menu_ini {
-               let _ = fs::write(folder.join("PrismShade.ini"), ini);
+               let _ = fs::write(folder.join("Dazed.ini"), ini);
             }
             protect_kit_folder(&folder);
             let _ = fs::write(&stamp, &wanted);
@@ -570,8 +570,8 @@ pub fn kit() -> Option<PathBuf> {
 // library is hundreds of files, the look is a handful.
 //
 // The search paths stay inside the kit: user effects are visible through the
-// controller's hard-link mirror at `prismshade-shaders\Shaders\User` and
-// `prismshade-shaders\Textures\User`. One unquoted path per key - the engine
+// controller's hard-link mirror at `dazed-shaders\Shaders\User` and
+// `dazed-shaders\Textures\User`. One unquoted path per key - the engine
 // rejects a quoted semicolon-separated two-entry value with error 123.
 fn configure_engine_ini(text: &str, cache: &Path) -> String {
    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
@@ -587,8 +587,8 @@ fn configure_engine_ini(text: &str, cache: &Path) -> String {
    for (key, replacement) in [
       ("intermediatecachepath=", format!("IntermediateCachePath={}", cache.display())),
       ("skiploadingdisabledeffects=", "SkipLoadingDisabledEffects=1".to_string()),
-      ("effectsearchpaths=", "EffectSearchPaths=.\\prismshade-shaders\\Shaders\\**".to_string()),
-      ("texturesearchpaths=", "TextureSearchPaths=.\\prismshade-shaders\\Textures\\**".to_string()),
+      ("effectsearchpaths=", "EffectSearchPaths=.\\dazed-shaders\\Shaders\\**".to_string()),
+      ("texturesearchpaths=", "TextureSearchPaths=.\\dazed-shaders\\Textures\\**".to_string()),
    ] {
       let mut found = false;
       for line in &mut lines {
@@ -615,7 +615,7 @@ fn configure_preset_path(text: &str, folder: &Path, store: &Path, user_effects: 
    let chosen = preferred_preset(store)
       .filter(|name| preset_usable(folder, &available, name))
       .or_else(|| current.filter(|name| preset_usable(folder, &available, name)))
-      .unwrap_or_else(|| "PrismShadePreset.ini".to_string());
+      .unwrap_or_else(|| "DazedPreset.ini".to_string());
    // A preset carried over from the store lives in the presets folder and is
    // the current copy when both exist; the bundled default sits in the kit root.
    let location = if presets_folder(folder).join(&chosen).is_file() {
@@ -647,11 +647,11 @@ fn configure_preset_path(text: &str, folder: &Path, store: &Path, user_effects: 
 
 fn configure_engine_config(folder: &Path) {
    let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return };
-   let cache = base.join("PrismShade").join("prismshade-cache");
+   let cache = base.join("Dazed").join("dazed-cache");
    let _ = fs::create_dir_all(&cache);
-   let ini = folder.join("PrismShadeEngine.ini");
+   let ini = folder.join("DazedEngine.ini");
    let Ok(text) = fs::read_to_string(&ini) else { return };
-   let store = base.join("PrismShade").join("presets");
+   let store = base.join("Dazed").join("presets");
    let user_effects = user_effects_store();
    let updated = configure_preset_path(
       &configure_engine_ini(&text, &cache),
@@ -836,7 +836,7 @@ impl std::ops::Deref for Wiped {
 }
 
 // Anything in an old kit's library that the payload did not put there is someone's own
-// effect: it is moved out to `%LOCALAPPDATA%\PrismShade\user-effects`, which no update,
+// effect: it is moved out to `%LOCALAPPDATA%\Dazed\user-effects`, which no update,
 // uninstall or reinstall touches.
 //
 // Two places are read. The kit itself, for the development shape where the library is a
@@ -857,7 +857,7 @@ fn adopt_user_effects(bytes: &[u8], kit: &Path) {
       };
       if let Some(name) = entry.enclosed_name() {
          let layout = normalized_layout(&name);
-         if let Some(relative) = layout.strip_prefix("prismshade-shaders/") {
+         if let Some(relative) = layout.strip_prefix("dazed-shaders/") {
             shipped.insert(relative.to_string());
          }
       }
@@ -866,10 +866,10 @@ fn adopt_user_effects(bytes: &[u8], kit: &Path) {
    let Some(profile) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) else {
       return;
    };
-   let keep = profile.join("PrismShade").join("user-effects");
-   let pending = profile.join("PrismShade").join("pending-effects");
+   let keep = profile.join("Dazed").join("user-effects");
+   let pending = profile.join("Dazed").join("pending-effects");
 
-   let _ = harvest(&shipped, &kit.join("prismshade-shaders"), &keep);
+   let _ = harvest(&shipped, &kit.join("dazed-shaders"), &keep);
    let pending_harvested = harvest(&shipped, &pending, &keep);
 
    // Whatever was staged successfully has been adopted; keep a failed staging
@@ -1078,13 +1078,13 @@ mod tests {
 
    #[test]
    fn harvest_moves_only_what_the_payload_did_not_ship_and_keeps_the_layout() {
-      let base = std::env::temp_dir().join(format!("prismshade-harvest-{}", std::process::id()));
+      let base = std::env::temp_dir().join(format!("dazed-harvest-{}", std::process::id()));
       let _ = fs::remove_dir_all(&base);
       let from = base.join("pending-effects");
       let keep = base.join("user-effects");
       fs::create_dir_all(from.join("Shaders/Community/example")).unwrap();
       fs::create_dir_all(from.join("Textures/example")).unwrap();
-      fs::write(from.join("Shaders/PrismShadeColor.fx"), "shipped effect").unwrap();
+      fs::write(from.join("Shaders/DazedColor.fx"), "shipped effect").unwrap();
       fs::write(from.join("Shaders/Community/example/Custom.fx"), "the person's own").unwrap();
       fs::write(from.join("Textures/example/lut.png"), "texture").unwrap();
       fs::write(from.join("licence.txt"), "not an effect, still theirs").unwrap();
@@ -1098,13 +1098,13 @@ mod tests {
       fs::write(from.join("Textures/User/example/lut.png"), "mirror").unwrap();
 
       let shipped: std::collections::HashSet<String> =
-         ["shaders/prismshadecolor.fx".to_string()].into_iter().collect();
+         ["shaders/dazedcolor.fx".to_string()].into_iter().collect();
       assert!(harvest(&shipped, &from, &keep));
 
       assert!(keep.join("Shaders/Community/example/Custom.fx").is_file());
       assert!(keep.join("Textures/example/lut.png").is_file());
       assert!(keep.join("licence.txt").is_file());
-      assert!(!keep.join("Shaders/PrismShadeColor.fx").exists());
+      assert!(!keep.join("Shaders/DazedColor.fx").exists());
       assert!(!from.join("Shaders/Community/example/Custom.fx").exists());
       assert!(!keep.join("Shaders/User").exists());
       assert!(!keep.join("Shaders/Imported").exists());
@@ -1115,7 +1115,7 @@ mod tests {
 
    #[test]
    fn harvest_compares_paths_not_just_file_names() {
-      let base = std::env::temp_dir().join(format!("prismshade-harvest-paths-{}", std::process::id()));
+      let base = std::env::temp_dir().join(format!("dazed-harvest-paths-{}", std::process::id()));
       let _ = fs::remove_dir_all(&base);
       let from = base.join("pending-effects");
       let keep = base.join("user-effects");
@@ -1135,7 +1135,7 @@ mod tests {
 
    #[test]
    fn harvest_reports_a_file_it_could_not_move() {
-      let base = std::env::temp_dir().join(format!("prismshade-harvest-blocked-{}", std::process::id()));
+      let base = std::env::temp_dir().join(format!("dazed-harvest-blocked-{}", std::process::id()));
       let _ = fs::remove_dir_all(&base);
       let from = base.join("pending-effects");
       let keep = base.join("user-effects");
@@ -1153,7 +1153,7 @@ mod tests {
 
    #[test]
    fn a_mirror_copy_is_discarded_but_a_unique_file_in_it_is_kept() {
-      let base = std::env::temp_dir().join(format!("prismshade-mirror-{}", std::process::id()));
+      let base = std::env::temp_dir().join(format!("dazed-mirror-{}", std::process::id()));
       let _ = fs::remove_dir_all(&base);
       let keep = base.join("user-effects");
 
@@ -1182,14 +1182,14 @@ mod tests {
 
    #[test]
    fn engine_ini_gets_single_unquoted_search_paths() {
-      let cache = Path::new(r"C:\Users\test\AppData\Local\PrismShade\prismshade-cache");
-      let text = "[GENERAL]\nEffectSearchPaths=\".\\prismshade-shaders\\Shaders\\**\";\"C:\\old\\user-effects\\Shaders\\**\"\nTextureSearchPaths=\".\\prismshade-shaders\\Textures\\**\";\"C:\\old\\user-effects\\Textures\\**\"\nIntermediateCachePath=C:\\old\\cache\nSkipLoadingDisabledEffects=0\n";
+      let cache = Path::new(r"C:\Users\test\AppData\Local\Dazed\dazed-cache");
+      let text = "[GENERAL]\nEffectSearchPaths=\".\\dazed-shaders\\Shaders\\**\";\"C:\\old\\user-effects\\Shaders\\**\"\nTextureSearchPaths=\".\\dazed-shaders\\Textures\\**\";\"C:\\old\\user-effects\\Textures\\**\"\nIntermediateCachePath=C:\\old\\cache\nSkipLoadingDisabledEffects=0\n";
       let updated = configure_engine_ini(text, cache);
       let lines: Vec<&str> = updated.lines().collect();
 
-      assert!(lines.contains(&r"EffectSearchPaths=.\prismshade-shaders\Shaders\**"));
-      assert!(lines.contains(&r"TextureSearchPaths=.\prismshade-shaders\Textures\**"));
-      assert!(lines.contains(&r"IntermediateCachePath=C:\Users\test\AppData\Local\PrismShade\prismshade-cache"));
+      assert!(lines.contains(&r"EffectSearchPaths=.\dazed-shaders\Shaders\**"));
+      assert!(lines.contains(&r"TextureSearchPaths=.\dazed-shaders\Textures\**"));
+      assert!(lines.contains(&r"IntermediateCachePath=C:\Users\test\AppData\Local\Dazed\dazed-cache"));
       assert!(lines.contains(&"SkipLoadingDisabledEffects=1"));
       for line in lines.iter().filter(|line| line.starts_with("EffectSearchPaths=") || line.starts_with("TextureSearchPaths=")) {
          assert!(!line.contains('"'), "{line}");
@@ -1204,8 +1204,8 @@ mod tests {
       let updated = configure_engine_ini("[GENERAL]\nOther=1\n", cache);
       let lines: Vec<&str> = updated.lines().collect();
 
-      assert!(lines.contains(&r"EffectSearchPaths=.\prismshade-shaders\Shaders\**"));
-      assert!(lines.contains(&r"TextureSearchPaths=.\prismshade-shaders\Textures\**"));
+      assert!(lines.contains(&r"EffectSearchPaths=.\dazed-shaders\Shaders\**"));
+      assert!(lines.contains(&r"TextureSearchPaths=.\dazed-shaders\Textures\**"));
       assert!(lines.contains(&"IntermediateCachePath=C:\\cache"));
       assert!(lines.contains(&"SkipLoadingDisabledEffects=1"));
       assert_eq!(lines.iter().filter(|line| line.starts_with("EffectSearchPaths=")).count(), 1);
@@ -1214,128 +1214,128 @@ mod tests {
 
    #[test]
    fn generated_configs_are_never_kept_or_restored() {
-      let base = std::env::temp_dir().join(format!("prismshade-presets-{}", std::process::id()));
+      let base = std::env::temp_dir().join(format!("dazed-presets-{}", std::process::id()));
       let _ = fs::remove_dir_all(&base);
       let kit = base.join("kit");
       let store = base.join("store");
       fs::create_dir_all(&kit).unwrap();
       fs::create_dir_all(&store).unwrap();
 
-      for name in ["PrismShadeEngine.ini", "PrismShadeEngine2.ini", "Session.ini", "PrismShadePreset.ini", "PrismShade.ini", "reference-1.ini", "mine.ini", "UPPER.INI"] {
+      for name in ["DazedEngine.ini", "DazedEngine2.ini", "Session.ini", "DazedPreset.ini", "Dazed.ini", "reference-1.ini", "mine.ini", "UPPER.INI"] {
          fs::write(kit.join(name), format!("kit {name}")).unwrap();
       }
       fs::write(kit.join("Shaders.fx"), "not a preset").unwrap();
       keep_presets_in(&kit, &store);
 
-      assert!(!store.join("PrismShadeEngine.ini").exists());
-      assert!(!store.join("PrismShadeEngine2.ini").exists());
+      assert!(!store.join("DazedEngine.ini").exists());
+      assert!(!store.join("DazedEngine2.ini").exists());
       assert!(!store.join("Session.ini").exists());
-      assert!(!store.join("PrismShade.ini").exists());
+      assert!(!store.join("Dazed.ini").exists());
       assert!(!store.join("Shaders.fx").exists());
-      for name in ["PrismShadePreset.ini", "reference-1.ini", "mine.ini", "UPPER.INI"] {
+      for name in ["DazedPreset.ini", "reference-1.ini", "mine.ini", "UPPER.INI"] {
          assert!(store.join(name).is_file(), "{name}");
       }
 
       // A store left by an older build can still hold the generated configs or
       // menu preferences; restore ignores them and leaves the fresh kit clean.
-      fs::write(store.join("PrismShadeEngine.ini"), "old config").unwrap();
+      fs::write(store.join("DazedEngine.ini"), "old config").unwrap();
       fs::write(store.join("session.ini"), "old session").unwrap();
-      fs::write(store.join("PRISMSHADEENGINE2.INI"), "old config 2").unwrap();
-      fs::write(store.join("PrismShade.ini"), "legacy menu prefs").unwrap();
+      fs::write(store.join("DAZEDENGINE2.INI"), "old config 2").unwrap();
+      fs::write(store.join("Dazed.ini"), "legacy menu prefs").unwrap();
       // Not a preset: a store is user-writable, so anything can be in it.
       fs::write(store.join("dxgi.dll"), "not a preset").unwrap();
       fs::write(store.join("injector.exe"), "not a preset").unwrap();
       let fresh = base.join("fresh");
       fs::create_dir_all(&fresh).unwrap();
-      fs::write(fresh.join("PrismShadeEngine.ini"), "new config").unwrap();
+      fs::write(fresh.join("DazedEngine.ini"), "new config").unwrap();
       fs::write(fresh.join("Session.ini"), "new session").unwrap();
       fs::write(fresh.join("dxgi.dll"), "shipped binary").unwrap();
       restore_presets_in(&store, &fresh);
 
-      assert_eq!(fs::read_to_string(fresh.join("PrismShadeEngine.ini")).unwrap(), "new config");
+      assert_eq!(fs::read_to_string(fresh.join("DazedEngine.ini")).unwrap(), "new config");
       assert_eq!(fs::read_to_string(fresh.join("Session.ini")).unwrap(), "new session");
-      assert!(!fresh.join("PrismShadeEngine2.ini").exists());
-      assert!(!fresh.join("PRISMSHADEENGINE2.INI").exists());
+      assert!(!fresh.join("DazedEngine2.ini").exists());
+      assert!(!fresh.join("DAZEDENGINE2.INI").exists());
       // Restored presets go to their own folder, never over a kit file.
       assert_eq!(fs::read_to_string(fresh.join("dxgi.dll")).unwrap(), "shipped binary");
       assert!(!fresh.join("injector.exe").exists());
-      assert_eq!(fs::read_to_string(fresh.join("presets/PrismShadePreset.ini")).unwrap(), "kit PrismShadePreset.ini");
-      assert!(!fresh.join("presets/PrismShade.ini").exists());
+      assert_eq!(fs::read_to_string(fresh.join("presets/DazedPreset.ini")).unwrap(), "kit DazedPreset.ini");
+      assert!(!fresh.join("presets/Dazed.ini").exists());
       assert!(!fresh.join("presets/dxgi.dll").exists());
       assert!(!fresh.join("presets/injector.exe").exists());
-      assert!(!fresh.join("PrismShadePreset.ini").exists());
+      assert!(!fresh.join("DazedPreset.ini").exists());
       let _ = fs::remove_dir_all(&base);
    }
 
    #[test]
    fn keeping_presets_saves_the_engine_preset_path_and_uppercase_ini() {
-      let base = std::env::temp_dir().join(format!("prismshade-presets-path-{}", std::process::id()));
+      let base = std::env::temp_dir().join(format!("dazed-presets-path-{}", std::process::id()));
       let _ = fs::remove_dir_all(&base);
       let kit = base.join("kit");
       let store = base.join("store");
       fs::create_dir_all(&kit).unwrap();
       fs::create_dir_all(&store).unwrap();
-      fs::write(kit.join("PrismShadeEngine.ini"), "[GENERAL]\nPresetPath=.\\presets\\Look.ini\n").unwrap();
+      fs::write(kit.join("DazedEngine.ini"), "[GENERAL]\nPresetPath=.\\presets\\Look.ini\n").unwrap();
       fs::write(kit.join("Look.INI"), "preset").unwrap();
 
       keep_presets_in(&kit, &store);
 
       assert_eq!(fs::read_to_string(store.join("preset-path.txt")).unwrap().trim(), "Look.ini");
       assert!(store.join("Look.INI").is_file());
-      assert!(!store.join("PrismShadeEngine.ini").exists());
+      assert!(!store.join("DazedEngine.ini").exists());
       let _ = fs::remove_dir_all(&base);
    }
 
    #[test]
    fn restored_store_preset_beats_the_bundled_default_of_the_same_name() {
-      let base = std::env::temp_dir().join(format!("prismshade-preset-shadow-{}", std::process::id()));
+      let base = std::env::temp_dir().join(format!("dazed-preset-shadow-{}", std::process::id()));
       let _ = fs::remove_dir_all(&base);
       let folder = base.join("kit");
       let store = base.join("store");
       fs::create_dir_all(folder.join("presets")).unwrap();
-      fs::create_dir_all(folder.join("prismshade-shaders").join("Shaders")).unwrap();
+      fs::create_dir_all(folder.join("dazed-shaders").join("Shaders")).unwrap();
       fs::create_dir_all(&store).unwrap();
-      fs::write(folder.join("prismshade-shaders").join("Shaders").join("PrismShadeColor.fx"), "fx").unwrap();
+      fs::write(folder.join("dazed-shaders").join("Shaders").join("DazedColor.fx"), "fx").unwrap();
       // Bundled default ships with an empty Techniques list; the restored look enables effects.
-      fs::write(folder.join("PrismShadePreset.ini"), "Techniques=\nTechniqueSorting=\n").unwrap();
+      fs::write(folder.join("DazedPreset.ini"), "Techniques=\nTechniqueSorting=\n").unwrap();
       fs::write(
-         folder.join("presets").join("PrismShadePreset.ini"),
-         "Techniques=PrismShade_Color@PrismShadeColor.fx\nTechniqueSorting=\n",
+         folder.join("presets").join("DazedPreset.ini"),
+         "Techniques=Dazed_Color@DazedColor.fx\nTechniqueSorting=\n",
       )
       .unwrap();
-      fs::write(store.join("preset-path.txt"), "PrismShadePreset.ini\n").unwrap();
+      fs::write(store.join("preset-path.txt"), "DazedPreset.ini\n").unwrap();
 
-      let text = "[GENERAL]\nPresetPath=.\\PrismShadePreset.ini\n";
+      let text = "[GENERAL]\nPresetPath=.\\DazedPreset.ini\n";
       let updated = configure_preset_path(text, &folder, &store, None);
       let lines: Vec<&str> = updated.lines().collect();
-      assert!(lines.contains(&r"PresetPath=.\presets\PrismShadePreset.ini"), "{updated}");
+      assert!(lines.contains(&r"PresetPath=.\presets\DazedPreset.ini"), "{updated}");
       assert_eq!(configure_preset_path(&updated, &folder, &store, None), updated);
 
       // A fresh install with no restored copy keeps pointing at the bundled preset.
-      fs::remove_file(folder.join("presets").join("PrismShadePreset.ini")).unwrap();
+      fs::remove_file(folder.join("presets").join("DazedPreset.ini")).unwrap();
       let fresh = configure_preset_path(text, &folder, &store, None);
-      assert!(fresh.lines().any(|line| line == r"PresetPath=.\PrismShadePreset.ini"), "{fresh}");
+      assert!(fresh.lines().any(|line| line == r"PresetPath=.\DazedPreset.ini"), "{fresh}");
       let _ = fs::remove_dir_all(&base);
    }
 
    #[test]
    fn chosen_preset_using_community_shaders_in_user_effects_survives_rebuild() {
-      let base = std::env::temp_dir().join(format!("prismshade-preset-userfx-{}", std::process::id()));
+      let base = std::env::temp_dir().join(format!("dazed-preset-userfx-{}", std::process::id()));
       let _ = fs::remove_dir_all(&base);
       let folder = base.join("kit");
       let store = base.join("store");
       let user_effects = base.join("user-effects");
       fs::create_dir_all(folder.join("presets")).unwrap();
-      fs::create_dir_all(folder.join("prismshade-shaders").join("Shaders")).unwrap();
+      fs::create_dir_all(folder.join("dazed-shaders").join("Shaders")).unwrap();
       fs::create_dir_all(user_effects.join("Shaders").join("Community").join("qUINT")).unwrap();
       fs::create_dir_all(&store).unwrap();
 
       // Fresh extracted kit has only shipped shaders; community/imported shaders
       // live in user-effects until the controller mirrors them.
-      fs::write(folder.join("prismshade-shaders").join("Shaders").join("PrismShadeColor.fx"), "fx").unwrap();
+      fs::write(folder.join("dazed-shaders").join("Shaders").join("DazedColor.fx"), "fx").unwrap();
       fs::write(user_effects.join("Shaders").join("Community").join("qUINT").join("qUINT_ssr.fx"), "fx").unwrap();
       fs::write(user_effects.join("Zeal_RimLight.fx"), "fx").unwrap();
-      fs::write(folder.join("PrismShadePreset.ini"), "Techniques=\n").unwrap();
+      fs::write(folder.join("DazedPreset.ini"), "Techniques=\n").unwrap();
       fs::write(
          folder.join("presets").join("MyLook.ini"),
          "Techniques=SSR@qUINT_ssr.fx,RimLight@Zeal_RimLight.fx,OptionalMissing@Missing.fx\n",
@@ -1343,7 +1343,7 @@ mod tests {
       .unwrap();
       fs::write(store.join("preset-path.txt"), "MyLook.ini\n").unwrap();
 
-      let text = "[GENERAL]\nPresetPath=.\\PrismShadePreset.ini\n";
+      let text = "[GENERAL]\nPresetPath=.\\DazedPreset.ini\n";
       let updated = configure_preset_path(text, &folder, &store, Some(&user_effects));
       assert!(
          updated.lines().any(|line| line == r"PresetPath=.\presets\MyLook.ini"),
@@ -1355,7 +1355,7 @@ mod tests {
       fs::write(store.join("preset-path.txt"), "Orphan.ini\n").unwrap();
       let fallback = configure_preset_path(text, &folder, &store, Some(&user_effects));
       assert!(
-         fallback.lines().any(|line| line == r"PresetPath=.\PrismShadePreset.ini"),
+         fallback.lines().any(|line| line == r"PresetPath=.\DazedPreset.ini"),
          "expected completely missing preset to fall back, got:\n{fallback}"
       );
       let _ = fs::remove_dir_all(&base);
@@ -1363,19 +1363,19 @@ mod tests {
 
    #[test]
    fn menu_prefs_survive_kit_discard_and_reextract_without_landing_in_presets() {
-      let base = std::env::temp_dir().join(format!("prismshade-menu-prefs-{}", std::process::id()));
+      let base = std::env::temp_dir().join(format!("dazed-menu-prefs-{}", std::process::id()));
       let _ = fs::remove_dir_all(&base);
       let kit = base.join("kit");
       let store = base.join("presets");
-      let menu_prefs = base.join("PrismShade.ini");
+      let menu_prefs = base.join("Dazed.ini");
       fs::create_dir_all(kit.join("presets")).unwrap();
       fs::create_dir_all(&store).unwrap();
 
       let latest = "[Interface]\nupscale_mode=2\nframegen_enabled=1\nframegen_multiplier=3\nraytracing_enabled=1\nraytracing_world_cache=1\n";
-      fs::write(kit.join("PrismShade.ini"), latest).unwrap();
+      fs::write(kit.join("Dazed.ini"), latest).unwrap();
       // A stale copy sitting in kit\presets or store must never overwrite the live prefs.
-      fs::write(kit.join("presets").join("PrismShade.ini"), "[Interface]\nraytracing_enabled=0\n").unwrap();
-      fs::write(store.join("PrismShade.ini"), "[Interface]\nraytracing_enabled=0\n").unwrap();
+      fs::write(kit.join("presets").join("Dazed.ini"), "[Interface]\nraytracing_enabled=0\n").unwrap();
+      fs::write(store.join("Dazed.ini"), "[Interface]\nraytracing_enabled=0\n").unwrap();
 
       keep_menu_prefs_in(&kit, &menu_prefs);
       keep_presets_in(&kit, &store);
@@ -1387,21 +1387,21 @@ mod tests {
       restore_presets_in(&store, &fresh);
       restore_menu_prefs_in(&menu_prefs, &store, &fresh, None);
 
-      assert_eq!(fs::read_to_string(fresh.join("PrismShade.ini")).unwrap(), latest);
-      assert!(!fresh.join("presets").join("PrismShade.ini").exists());
+      assert_eq!(fs::read_to_string(fresh.join("Dazed.ini")).unwrap(), latest);
+      assert!(!fresh.join("presets").join("Dazed.ini").exists());
 
-      // Legacy migration: when profile root PrismShade.ini is missing, migrate from presets\PrismShade.ini.
+      // Legacy migration: when profile root Dazed.ini is missing, migrate from presets\Dazed.ini.
       fs::remove_file(&menu_prefs).unwrap();
-      fs::remove_file(fresh.join("PrismShade.ini")).unwrap();
+      fs::remove_file(fresh.join("Dazed.ini")).unwrap();
       restore_menu_prefs_in(&menu_prefs, &store, &fresh, None);
       assert_eq!(fs::read_to_string(&menu_prefs).unwrap(), "[Interface]\nraytracing_enabled=0\n");
-      assert_eq!(fs::read_to_string(fresh.join("PrismShade.ini")).unwrap(), "[Interface]\nraytracing_enabled=0\n");
+      assert_eq!(fs::read_to_string(fresh.join("Dazed.ini")).unwrap(), "[Interface]\nraytracing_enabled=0\n");
       let _ = fs::remove_dir_all(&base);
    }
 
    #[test]
    fn the_kit_on_disk_has_to_hash_to_the_payload() {
-      let base = std::env::temp_dir().join(format!("prismshade-hashes-{}", std::process::id()));
+      let base = std::env::temp_dir().join(format!("dazed-hashes-{}", std::process::id()));
       let _ = fs::remove_dir_all(&base);
       let folder = base.join("kit");
       fs::create_dir_all(&folder).unwrap();
@@ -1409,13 +1409,13 @@ mod tests {
       let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
       zip.start_file("injector.exe", zip::write::SimpleFileOptions::default()).unwrap();
       zip.write_all(b"the injector").unwrap();
-      zip.start_file("PrismShadeEngine.ini", zip::write::SimpleFileOptions::default()).unwrap();
+      zip.start_file("DazedEngine.ini", zip::write::SimpleFileOptions::default()).unwrap();
       zip.write_all(b"the engine config").unwrap();
       let bytes = zip.finish().unwrap().into_inner();
 
       fs::write(folder.join("injector.exe"), b"the injector").unwrap();
       // The launcher rewrites the engine ini, so it is not compared.
-      fs::write(folder.join("PrismShadeEngine.ini"), b"rewritten at start").unwrap();
+      fs::write(folder.join("DazedEngine.ini"), b"rewritten at start").unwrap();
       assert!(kit_matches_payload(&bytes, &folder));
 
       fs::write(folder.join("injector.exe"), b"someone else's injector").unwrap();
@@ -1428,19 +1428,19 @@ mod tests {
 
    #[test]
    fn a_kit_without_the_renderer_is_not_intact() {
-      let base = std::env::temp_dir().join(format!("prismshade-kit-intact-{}", std::process::id()));
+      let base = std::env::temp_dir().join(format!("dazed-kit-intact-{}", std::process::id()));
       let _ = fs::remove_dir_all(&base);
       let folder = base.join("kit");
       fs::create_dir_all(&folder).unwrap();
       for name in [
-         "eurotrucks2.exe", "injector.exe", "prismshade-injector.exe", "prismshade-render.exe",
-         "graphics_cache.dll", "PrismShade.addon", "PrismShadeEngine.dll", "dxgi.dll",
+         "eurotrucks2.exe", "injector.exe", "dazed-injector.exe", "dazed-render.exe",
+         "graphics_cache.dll", "Dazed.addon", "DazedEngine.dll", "dxgi.dll",
       ] {
          fs::write(folder.join(name), name).unwrap();
       }
       assert!(kit_files_intact(&folder));
 
-      fs::remove_file(folder.join("prismshade-render.exe")).unwrap();
+      fs::remove_file(folder.join("dazed-render.exe")).unwrap();
       assert!(!kit_files_intact(&folder), "a kit without the renderer cannot open Captures");
       let _ = fs::remove_dir_all(&base);
    }

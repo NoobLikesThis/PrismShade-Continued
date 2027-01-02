@@ -49,7 +49,7 @@ std::vector<float> scene_depth(std::uint32_t width, std::uint32_t height)
 
 int main()
 {
-   using namespace prismshade::windows::depthcodec;
+   using namespace dazed::windows::depthcodec;
 
    const std::uint32_t width = 640;
    const std::uint32_t height = 360;

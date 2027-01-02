@@ -23,11 +23,11 @@ const SOURCE_LABEL: Record<string, string> = {
 
 const SOURCE_HINT: Record<string, string> = {
    live: "Fetched live from Roblox’s discovery feed",
-   cache: "Loaded from PrismShade’s 30-minute local cache",
+   cache: "Loaded from Dazed’s 30-minute local cache",
    offline: "Roblox discovery is unreachable; showing offline picks",
 };
 
-const BANNER_DISMISSED = "prismshade.dismissAccountBanner";
+const BANNER_DISMISSED = "dazed.dismissAccountBanner";
 
 export function Games({ account, accountBusy, accountError, played, onSignIn, onPlayed, onRefreshPlayed }: GamesProps) {
    const { feed, loading, error, refresh } = useGamesFeed();
@@ -125,7 +125,7 @@ export function Games({ account, accountBusy, accountError, played, onSignIn, on
             <div className="link-banner" role="region" aria-label="Link Roblox account">
                <span className="link-banner__text">
                   <strong>Link your Roblox account</strong>
-                  <span>to show your Roblox name and avatar in PrismShade.</span>
+                  <span>to show your Roblox name and avatar in Dazed.</span>
                </span>
                <div className="link-banner__actions">
                   <button type="button" className="button button--small" disabled={accountBusy} onClick={() => void onSignIn()}>
@@ -187,7 +187,7 @@ export function Games({ account, accountBusy, accountError, played, onSignIn, on
 
          {source === "offline" && feed !== null ? (
             <p className="banner banner--warn">
-               The live Roblox feed is not reachable right now, so these are PrismShade’s offline picks. They still launch
+               The live Roblox feed is not reachable right now, so these are Dazed’s offline picks. They still launch
                normally.
             </p>
          ) : null}

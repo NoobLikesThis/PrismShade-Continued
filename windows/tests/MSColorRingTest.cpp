@@ -26,7 +26,7 @@
 #include <thread>
 #include <vector>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 struct ColorRingTestAccess {
    static void attach_device(OverlayRender &renderer, ID3D11Device *device)
@@ -80,13 +80,13 @@ struct ColorRingTestAccess {
    }
 };
 
-} // namespace prismshade::windows
+} // namespace dazed::windows
 
 namespace {
 
 using Microsoft::WRL::ComPtr;
-using prismshade::windows::ColorRingTestAccess;
-using prismshade::windows::OverlayRender;
+using dazed::windows::ColorRingTestAccess;
+using dazed::windows::OverlayRender;
 
 constexpr DXGI_FORMAT kFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr HRESULT kWaitTimeout = static_cast<HRESULT>(WAIT_TIMEOUT);

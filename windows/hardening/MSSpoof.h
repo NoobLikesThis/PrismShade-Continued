@@ -9,14 +9,14 @@
 // dump that keeps the PE headers, and the debug directory that names the PDB. The
 // cost of looking goes up; the build stays honest about that.
 //
-// Every entry point is a no-op unless the target is compiled with PRISMSHADE_SPOOF,
+// Every entry point is a no-op unless the target is compiled with DAZED_SPOOF,
 // so the ordinary development build behaves exactly as it did.
-namespace prismshade::windows::spoof {
+namespace dazed::windows::spoof {
 
 // Called first thing in a process that ships spoofed. `where` is only used for the
 // crash log line, so a field report says which image refused to run.
 //
-// `eraseHeaders` is off for the overlay: PrismShade is loaded into that same process
+// `eraseHeaders` is off for the overlay: Dazed is loaded into that same process
 // and reads the host module's headers, and a rewritten header is E_INVALIDARG by
 // the time D3D11 comes up. The controller hosts nothing else and keeps it.
 void apply(const char *where, bool eraseHeaders);
@@ -34,4 +34,4 @@ void attach_log(std::FILE *log);
 // and by nothing that ships.
 unsigned diagnose();
 
-} // namespace prismshade::windows::spoof
+} // namespace dazed::windows::spoof

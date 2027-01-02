@@ -43,7 +43,7 @@ configuration.
   Escape closes it when no control is active. The Advanced view button makes ReShade's
   window the chosen view and opens it; the add-on's `Simple view` tab in that window, the
   only overlay it still registers, makes the simple view the chosen view and opens it. The
-  choice is `simple_view` in `PrismShade.ini`, and a reset of the window's settings returns
+  choice is `simple_view` in `Dazed.ini`, and a reset of the window's settings returns
   to the simple view.
 - The simple view's Home is the macOS Home: previous and next preset, the preset picker,
   Reload, a search over the preset's effects beside Add effect, the effects card with each

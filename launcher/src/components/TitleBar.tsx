@@ -43,7 +43,7 @@ interface TitleBarProps {
    onOpenSettings: () => void;
 }
 
-// Floating PrismShade × BLOWOUT glass header:
+// Floating Dazed × BLOWOUT glass header:
 // Left-grouped brand + luminous accent-pill nav dock, drag gap, right frosted status pill + settings + avatar.
 export function TitleBar({
    page,
@@ -63,13 +63,13 @@ export function TitleBar({
             <button
                type="button"
                className="topbar__brand"
-               aria-label="PrismShade Home"
+               aria-label="Dazed Home"
                onClick={() => {
                   if (!minimal) onPage("home");
                }}
             >
                <Logo size={26} />
-               <span className="topbar__name">PrismShade</span>
+               <span className="topbar__name">Dazed</span>
             </button>
 
             {!minimal ? (

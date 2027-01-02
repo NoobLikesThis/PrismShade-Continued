@@ -7,7 +7,7 @@
 #include <cstring>
 #include <string>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
 namespace {
 
@@ -1349,4 +1349,4 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
    return true;
 }
 
-}  // namespace prismshade::windows
+}  // namespace dazed::windows

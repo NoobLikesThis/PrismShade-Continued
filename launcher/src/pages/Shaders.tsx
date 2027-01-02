@@ -131,7 +131,7 @@ export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; f
             <header className="page-header">
                <div className="page-header__text">
                   <h1 className="page-title">Effects</h1>
-                  <p className="page-subtitle">Shape the look of every game with PrismShade’s own effect engine.</p>
+                  <p className="page-subtitle">Shape the look of every game with Dazed’s own effect engine.</p>
                </div>
             </header>
             <div className="banner banner--bad">Choose the kit folder in Settings before installing effects.</div>

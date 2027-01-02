@@ -1,4 +1,4 @@
-# PrismShade Complete UI/UX & Design-System Consistency Audit
+# Dazed Complete UI/UX & Design-System Consistency Audit
 
 **Branch:** `ui/design-system-overhaul` (branched from `main` @ `9dc6884`)  
 **Scope:** Desktop Launcher (`launcher/src/*`, `launcher/src-tauri/src/{settings,lib}.rs`) and In-Game Overlay (`windows/addon/MSMenu*.{h,cpp}`, `windows/addon/MSWidgets.{h,cpp}`)  
@@ -110,7 +110,7 @@
 | Overlay Theme, Scrim, Borders, Snow & Swatches | Done | `windows/addon/MSMenuPrefs.h`, `windows/addon/MSMenuTheme.cpp`, `windows/addon/MSMenuShell.h`, `windows/addon/MSMenuShell.cpp` |
 | Overlay Widgets (Sliders, Categories, Combos, Checks, Search) | Done | `windows/addon/MSWidgets.h`, `windows/addon/MSWidgets.cpp` |
 | Overlay Screens (`Home`, `Performance`, `Settings`, `About`), FPS Widget & Compiling Pill | Done | `windows/addon/MSMenu.cpp`, `windows/addon/MSMenuModel.cpp` |
-| Build, Tests & Visual Verification | Done | `tsc --noEmit`, Vitest (40/40), `vite build`, `cargo test` (182/182), CMake Release build (`PrismShadeAddon` + tests), CTest (`menu_host_offscreen`, `prismshade_material_color`, `prismshade_menu_model` — 3/3 passed), headless Chromium screenshots of all 7 Launcher screens + Light mode, real D3D11 offscreen screenshots of Wide + Compact + Light Overlay over high-contrast mock HUD at Opacity 0.72 |
+| Build, Tests & Visual Verification | Done | `tsc --noEmit`, Vitest (40/40), `vite build`, `cargo test` (182/182), CMake Release build (`DazedAddon` + tests), CTest (`menu_host_offscreen`, `dazed_material_color`, `dazed_menu_model` — 3/3 passed), headless Chromium screenshots of all 7 Launcher screens + Light mode, real D3D11 offscreen screenshots of Wide + Compact + Light Overlay over high-contrast mock HUD at Opacity 0.72 |
 
 ---
 
@@ -121,8 +121,8 @@
 - **Launcher unit tests:** `npm test` (`vitest run`) — **PASS (6 test files, 40/40 passed)**
 - **Launcher production bundle:** `npm run build` (`vite build`) — **PASS**
 - **Launcher Rust backend tests:** `cargo test` — **PASS (182 passed, 0 failed, 3 ignored)** including new `theme_round_trips_and_defaults_to_charcoal` and `defaults_are_coral_charcoal_without_snow_and_sanitized`
-- **Overlay C++ Release build:** `cmake --build out\windows-x64-spoof --config Release --target PrismShadeAddon prismshade_menu_model_tests prismshade_material_color_tests prismshade_menu_host_test --parallel` — **PASS (0 errors, 0 warnings)**
-- **Overlay CTest suite:** `ctest --test-dir out\windows-x64-spoof -C Release -R "menu|material"` — **PASS (3/3: `menu_host_offscreen`, `prismshade_material_color`, `prismshade_menu_model`)**
+- **Overlay C++ Release build:** `cmake --build out\windows-x64-spoof --config Release --target DazedAddon dazed_menu_model_tests dazed_material_color_tests dazed_menu_host_test --parallel` — **PASS (0 errors, 0 warnings)**
+- **Overlay CTest suite:** `ctest --test-dir out\windows-x64-spoof -C Release -R "menu|material"` — **PASS (3/3: `menu_host_offscreen`, `dazed_material_color`, `dazed_menu_model`)**
 
 ### Visual Verification Performed
 - **Launcher (headless Chrome at `1360x860`):** Captured and inspected `Home`, `Games`, `Effects`, `Upscaling`, `Captures`, `Diagnostics`, `Settings` (Charcoal + Coral), and `Settings` (Light theme).

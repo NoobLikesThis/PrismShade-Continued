@@ -1,6 +1,6 @@
 @echo off
 setlocal enabledelayedexpansion
-title PrismShade - bench soak (unattended, no UAC)
+title Dazed - bench soak (unattended, no UAC)
 cd /d "%~dp0"
 
 set "ROUNDS=%~1"

@@ -1,7 +1,7 @@
 #pragma once
 
 // The contract between the proxy that owns the game's device and the
-// PrismShade.addon that draws the menu. The proxy passes the engine it already
+// Dazed.addon that draws the menu. The proxy passes the engine it already
 // runs; the addon owns ImGui, the input subclass and the menu state.
 
 #ifndef NOMINMAX
@@ -18,7 +18,7 @@
 
 class MSEffectRuntime;
 
-namespace prismshade::menu {
+namespace dazed::menu {
 
 // Keeps the host's global overlay hotkey equal to the chord the menu currently
 // wants: the overlay key in Keybind mode, zero in Button mode or while the
@@ -27,7 +27,7 @@ void set_host_overlay_hotkey(std::uint32_t chord);
 
 }
 
-struct PrismShadeMenuHost {
+struct DazedMenuHost {
    HWND window = nullptr;
    ID3D11Device *device = nullptr;
    ID3D11DeviceContext *context = nullptr;
@@ -38,12 +38,12 @@ struct PrismShadeMenuHost {
 
 extern "C" {
 
-__declspec(dllexport) bool PrismShadeMenuInit(const PrismShadeMenuHost *host);
-__declspec(dllexport) void PrismShadeMenuShutdown();
-__declspec(dllexport) void PrismShadeMenuRender(ID3D11Texture2D *backbuffer);
-__declspec(dllexport) void PrismShadeMenuReleaseTargets();
-__declspec(dllexport) bool PrismShadeMenuHasContent();
-__declspec(dllexport) bool PrismShadeMenuOpen();
-__declspec(dllexport) void PrismShadeMenuToggle();
+__declspec(dllexport) bool DazedMenuInit(const DazedMenuHost *host);
+__declspec(dllexport) void DazedMenuShutdown();
+__declspec(dllexport) void DazedMenuRender(ID3D11Texture2D *backbuffer);
+__declspec(dllexport) void DazedMenuReleaseTargets();
+__declspec(dllexport) bool DazedMenuHasContent();
+__declspec(dllexport) bool DazedMenuOpen();
+__declspec(dllexport) void DazedMenuToggle();
 
 }

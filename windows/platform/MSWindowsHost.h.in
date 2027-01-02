@@ -2,18 +2,18 @@
 
 #include <cstdint>
 
-namespace prismshade::windows {
+namespace dazed::windows {
 
-inline constexpr wchar_t OverlayExecutable[] = L"@PRISMSHADE_WINDOWS_OVERLAY_NAME@";
+inline constexpr wchar_t OverlayExecutable[] = L"@DAZED_WINDOWS_OVERLAY_NAME@";
 inline constexpr bool NvidiaFilenameExperiment = @nvidia_filename_experiment@;
-inline constexpr wchar_t ControllerWindowClass[] = L"PrismShadeController";
-inline constexpr wchar_t RendererWindowClass[] = L"PrismShadeShaderOverlay";
+inline constexpr wchar_t ControllerWindowClass[] = L"DazedController";
+inline constexpr wchar_t RendererWindowClass[] = L"DazedShaderOverlay";
 // The overlay window's input switch. The overlay registers its chord as this
 // hotkey id, only while it is shown, so the key reaches other programs while
 // the game is not in front.
 inline constexpr int OverlayInputHotkey = 1;
 
-// The registered message the PrismShade add-on sends the overlay window; its
+// The registered message the Dazed add-on sends the overlay window; its
 // WPARAM is one of the requests below.
 //   OverlayInputChord   LPARAM: the switch's chord, the virtual key in the
 //                       low 16 bits and MOD_ flags in the next 16; zero for
@@ -23,7 +23,7 @@ inline constexpr int OverlayInputHotkey = 1;
 //                       for OverlayPacingLimited, frames per second above.
 //   OverlayCounters     returns the address of the overlay's OverlayCounters,
 //                       which the add-on reads on the overlay's own thread.
-inline constexpr wchar_t OverlayMessage[] = L"PrismShade.Overlay";
+inline constexpr wchar_t OverlayMessage[] = L"Dazed.Overlay";
 inline constexpr unsigned OverlayInputChord = 0;
 inline constexpr unsigned OverlayInputOn = 1;
 inline constexpr unsigned OverlayInputOff = 2;
@@ -36,7 +36,7 @@ inline constexpr unsigned OverlayDepth = 5;
 // instead of waiting for a chord nobody was told about.
 inline constexpr unsigned OverlayMenu = 6;
 // LPARAM 1: the overlay keeps its depth attachment so the driver's
-// post-processing can sample scene depth. Withheld while PrismShade's own
+// post-processing can sample scene depth. Withheld while Dazed's own
 // effects are on so the driver chain and the engine chain do not double-run.
 // 8, not 6: 6 is OverlayMenu, and the overlay checks this one first, so a menu
 // frame was read as "withhold depth" - opening the menu broke Ansel every time.
@@ -104,13 +104,13 @@ struct OverlayWeatherSettings {
 };
 
 // Live native D3D12 Neural Rendering (Turbo DLSS 5 NGX Feature 18 + Built-in
-// AAA PrismNeural PBR) configuration shared between add-on UI and overlay.
+// AAA DazedNeural PBR) configuration shared between add-on UI and overlay.
 struct OverlayNeuralSettings {
    std::uint32_t size = sizeof(OverlayNeuralSettings);
    std::uint32_t enabled = 0;           // 0 = Off, 1 = On
-   // 0 = Auto (Signed Native DLSS 5 NGX if active, else PrismNeural PBR)
+   // 0 = Auto (Signed Native DLSS 5 NGX if active, else DazedNeural PBR)
    // 1 = Force Native DLSS 5 (NGX Feature 18)
-   // 2 = PrismNeural PBR (Built-in AAA Relighting, SSGI, Soft Shadows, GGX, Volumetric Bloom)
+   // 2 = DazedNeural PBR (Built-in AAA Relighting, SSGI, Soft Shadows, GGX, Volumetric Bloom)
    std::uint32_t backend_mode = 0;
    // 0 = Turbo (0.50 + Foveated), 1 = Balanced (0.65), 2 = Quality (0.80),
    // 3 = Ultra (1.00), 4 = Custom, 5 = Extreme (Full-Cinema Reference Overhaul)
@@ -182,7 +182,7 @@ struct OverlayFrameCounters {
    std::uint32_t raytracing_supported = 0;
    std::uint32_t raytracing_active = 0;
    std::uint32_t raytracing_keyframes = 0;
-   // Live Native Neural Rendering (DLSS 5 NGX + PrismNeural PBR) telemetry.
+   // Live Native Neural Rendering (DLSS 5 NGX + DazedNeural PBR) telemetry.
    std::uint32_t neural_available = 0;
    std::uint32_t neural_active = 0;
    std::uint32_t neural_dlss5_available = 0;

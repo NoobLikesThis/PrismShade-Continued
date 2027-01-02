@@ -9,7 +9,7 @@
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
-using namespace prismshade::windows;
+using namespace dazed::windows;
 
 int main()
 {

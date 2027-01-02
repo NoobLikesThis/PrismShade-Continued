@@ -1,4 +1,4 @@
-/* Atmospheric falling snow overlay for the PrismShade launcher.
+/* Atmospheric falling snow overlay for the Dazed launcher.
  * - Keeps snow visible across the dark canvas, margins, gutters, and Home hero sky
  * - Softly masks/attenuates flakes over readable cards, controls, inputs, and text blocks
  *   (no broken white snow crusts along card top borders)

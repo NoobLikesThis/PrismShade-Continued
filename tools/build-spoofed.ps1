@@ -1,17 +1,17 @@
 <#
     Builds the spoofed distribution: one folder, out/spoofed, holding one
-    PrismShade.exe that carries the whole kit inside itself.
+    Dazed.exe that carries the whole kit inside itself.
 
     What "spoofed" means here, exactly:
 
-      * the overlay and the controller are compiled with PRISMSHADE_SPOOF, so they
+      * the overlay and the controller are compiled with DAZED_SPOOF, so they
         refuse a debugger before doing anything, ask the OS to hide their thread
         from debug events, clear the kernel debug registers, and wipe their own PE
         headers from memory once the loader is done with them;
       * every image in the kit has its debug directory, Rich header, build
         timestamp and PDB path scrubbed (tools/pe_scrub.py);
       * the kit travels zipped inside the launcher's own image in a .pskit section
-        and is unpacked into %LOCALAPPDATA%\PrismShade\kit on first run - one
+        and is unpacked into %LOCALAPPDATA%\Dazed\kit on first run - one
         file on disk until it runs, and nothing to point a disassembler at before
         then.
 
@@ -90,7 +90,7 @@ function Step {
 $destination = Resolve-UnderRoot $Destination
 $build = Resolve-UnderRoot $Build
 $kitSource = Resolve-UnderRoot $Kit
-$launcherExe = Join-Path $kitSource "prismshade-windows-launcher.exe"
+$launcherExe = Join-Path $kitSource "dazed-windows-launcher.exe"
 
 # The launcher's version is the one version source for the payload and the setup;
 # the NSI receives it as a define instead of carrying its own copy.
@@ -118,21 +118,21 @@ if ($NoGuard) {
     }
 } elseif (-not $SkipWindows) {
     Step "Configuring the spoofed build tree"
-    # PRISMSHADE_PROTECT encrypts marked literals at configure time; the spoofed
+    # DAZED_PROTECT encrypts marked literals at configure time; the spoofed
     # distribution is the only place it is on, so a development tree stays readable.
     # One log key per build. The controller seals the previous session's logs with
-    # it and PrismShade-LogView.exe is compiled with the same key, so a viewer
+    # it and Dazed-LogView.exe is compiled with the same key, so a viewer
     # reads only its own build's logs.
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
     $keyBytes = New-Object byte[] 32
     $rng.GetBytes($keyBytes)
     $logKey = ($keyBytes | ForEach-Object { $_.ToString("x2") }) -join ""
     $rng.Dispose()
-    & cmake -S (Join-Path $root "windows") -B $build -DPRISMSHADE_SPOOF=ON -DPRISMSHADE_PROTECT=ON -DPRISMSHADE_ALLOW_PIPE_PUBLISHER=OFF -DCMAKE_BUILD_TYPE=Release -DPRISMSHADE_LOG_KEY_HEX:STRING=$logKey | Out-Null
+    & cmake -S (Join-Path $root "windows") -B $build -DDAZED_SPOOF=ON -DDAZED_PROTECT=ON -DDAZED_ALLOW_PIPE_PUBLISHER=OFF -DCMAKE_BUILD_TYPE=Release -DDAZED_LOG_KEY_HEX:STRING=$logKey | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
 
     Step "Building the overlay and the controller with the spoof hooks"
-    & cmake --build $build --config Release --target overlay injector prismshade-logview --parallel
+    & cmake --build $build --config Release --target overlay injector dazed-logview --parallel
     if ($LASTEXITCODE -ne 0) { throw "the spoofed windows build failed" }
 
     Step "Checking the protected data matches the sources"
@@ -183,9 +183,9 @@ if (-not $NoEncrypt) {
         if (-not (Test-Path $keyFile)) { throw "the payload key was not created" }
     }
 
-    $env:PRISMSHADE_PAYLOAD_KEY = (Get-Content $keyFile -Raw).Trim()
+    $env:DAZED_PAYLOAD_KEY = (Get-Content $keyFile -Raw).Trim()
 } else {
-    Remove-Item Env:PRISMSHADE_PAYLOAD_KEY -ErrorAction SilentlyContinue
+    Remove-Item Env:DAZED_PAYLOAD_KEY -ErrorAction SilentlyContinue
     Write-Host "  encryption: off (the kit ships as a readable archive)"
 }
 
@@ -229,8 +229,8 @@ New-Item -ItemType Directory -Force -Path $destination | Out-Null
 # zip or rar they are about to send someone, and a build that empties it is a build
 # that cannot run while that file is open - the error was "Remove-Item: access
 # denied" on a file this script never wrote.
-foreach ($owned in @("PrismShade.exe", "PrismShade-Setup.exe", "PrismShade-Setup", "README.txt", "kit.zip",
-        "PrismShade", "PrismShade-portable.zip")) {
+foreach ($owned in @("Dazed.exe", "Dazed-Setup.exe", "Dazed-Setup", "README.txt", "kit.zip",
+        "Dazed", "Dazed-portable.zip")) {
     $candidate = Join-Path $destination $owned
     if (Test-Path $candidate) { Remove-Item $candidate -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -248,33 +248,33 @@ New-Item -ItemType Directory -Force -Path $staging | Out-Null
 if (-not $NoGuard) {
     $plainBuild = Resolve-UnderRoot "out/windows-x64"
     Step "Building the plain client stub, add-on and renderer"
-    & cmake -S (Join-Path $root "windows") -B $plainBuild -DPRISMSHADE_SPOOF=OFF -DPRISMSHADE_ALLOW_PIPE_PUBLISHER=OFF -DCMAKE_BUILD_TYPE=Release | Out-Null
+    & cmake -S (Join-Path $root "windows") -B $plainBuild -DDAZED_SPOOF=OFF -DDAZED_ALLOW_PIPE_PUBLISHER=OFF -DCMAKE_BUILD_TYPE=Release | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "cmake configure failed for the plain tree" }
-    # prismshade-injector is the depth host the launcher runs (depth.rs HOST); it
+    # dazed-injector is the depth host the launcher runs (depth.rs HOST); it
     # is a plain-tree target, not the spoofed controller, and a pack that skipped
-    # it shipped every depth fix into the wrong binary. prismshade-render is the
+    # it shipped every depth fix into the wrong binary. dazed-render is the
     # offline renderer the Captures page runs and is copied from the same artifacts.
-    & cmake --build $plainBuild --config Release --target PrismShadeDepthStub PrismShadeAddon PrismShadeDxgiProxy prismshade-injector prismshade-render --parallel
+    & cmake --build $plainBuild --config Release --target DazedDepthStub DazedAddon DazedDxgiProxy dazed-injector dazed-render --parallel
     if ($LASTEXITCODE -ne 0) { throw "the plain kit build failed" }
 }
 
 # Files that make a kit work, and nothing that only helped us build it.
 $wanted = @(
-    "prismshade-injector.exe",
-    "prismshade-depth.exe",
-    "prismshade-depth-host.exe",
-    "prismshade-render.exe",
-    "PrismShadeRuntime.dll",
-    "PrismShadeLoaderControl.dll",
-    "PrismShadeLoaderReject.dll",
+    "dazed-injector.exe",
+    "dazed-depth.exe",
+    "dazed-depth-host.exe",
+    "dazed-render.exe",
+    "DazedRuntime.dll",
+    "DazedLoaderControl.dll",
+    "DazedLoaderReject.dll",
     "graphics_cache.dll",
-    "PrismShade.addon",
-    "PrismShadeEngine.dll",
+    "Dazed.addon",
+    "DazedEngine.dll",
     "dxgi.dll",
-    "PrismShade.ini",
-    "PrismShadePreset.ini",
-    "PrismShadeEngine.ini",
-    "PrismShadeProducer.dll",
+    "Dazed.ini",
+    "DazedPreset.ini",
+    "DazedEngine.ini",
+    "DazedProducer.dll",
     "WebView2Loader.dll",
     "windows-kit.json"
 )
@@ -289,11 +289,11 @@ foreach ($name in $wanted) {
     #
     # The presets come from the developer kit; dxgi.dll is the kit's own proxy
     # and is copied from the build output.
-    $fromKit = @("PrismShade.ini", "PrismShadePreset.ini")
-    # PrismShadeEngine.ini comes from the repository asset, not the developer kit: the dev
+    $fromKit = @("Dazed.ini", "DazedPreset.ini")
+    # DazedEngine.ini comes from the repository asset, not the developer kit: the dev
     # kit's ini pointed at an unshipped preset and carried SkipLoadingDisabledEffects=0,
     # which compiled every installed effect at launch.
-    $fromAssets = @("PrismShadeEngine.ini", "PrismShadePreset.ini")
+    $fromAssets = @("DazedEngine.ini", "DazedPreset.ini")
     $webviewLoader = Get-ChildItem (Join-Path $kitSource "build") -Directory -Filter "webview2-com-sys-*" -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTime -Descending |
         ForEach-Object { Join-Path $_.FullName "out/x64/WebView2Loader.dll" } |
@@ -319,7 +319,7 @@ foreach ($name in $wanted) {
         )
     } else {
         # The depth stub ships under a name the client already loads: the kit's
-        # graphics_cache.dll is PrismShadeDepthStub.dll. graphics_cache.dll is the
+        # graphics_cache.dll is DazedDepthStub.dll. graphics_cache.dll is the
         # stub image whose delivery tail is measured good (docs/re/delivery-tail.md).
         # A rebuilt stub has a different tail and hangs the client, so this one is
         # never pulled from the build output.
@@ -356,13 +356,13 @@ foreach ($runtime in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll",
 # The viewer carries this build's log key; it ships in the kit beside the
 # installer so a sealed log can still be read back.
 # The viewer is a private support tool, not part of a distribution: it is built
-# (prismshade-logview) so the team has it, and deliberately not copied into the
+# (dazed-logview) so the team has it, and deliberately not copied into the
 # kit or beside the setup. Logs travel sealed; only the team can read them back.
 # Effects and textures. The staging kit is also the development kit, and installing
 # a thousand effects there grows this folder by hundreds of megabytes - a payload that
 # size is not a distribution, it is a copy of someone's drive. Anything past the
 # limit is left out and the launcher's Effects page installs what is wanted.
-$shaders = Join-Path $kitSource "prismshade-shaders"
+$shaders = Join-Path $kitSource "dazed-shaders"
 if (Test-Path $shaders) {
     $shaderBytes = (Get-ChildItem $shaders -Recurse -File | Measure-Object Length -Sum).Sum
     $shaderMb = [math]::Round($shaderBytes / 1MB)
@@ -370,42 +370,42 @@ if (Test-Path $shaders) {
         # Too big to ship whole: take the root of the library - the headers and the
         # starter effects that every kit has - and leave the community collections to
         # the Effects page, which installs exactly what someone picks.
-        Write-Warning "prismshade-shaders is $shaderMb MB; shipping the root effects only"
-        $rootShaders = Join-Path $staging "prismshade-shaders/Shaders"
+        Write-Warning "dazed-shaders is $shaderMb MB; shipping the root effects only"
+        $rootShaders = Join-Path $staging "dazed-shaders/Shaders"
         New-Item -ItemType Directory -Force -Path $rootShaders | Out-Null
         Get-ChildItem (Join-Path $shaders "Shaders") -File | Copy-Item -Destination $rootShaders -Force
         $textures = Join-Path $shaders "Textures"
         if (Test-Path $textures) {
-            $rootTextures = Join-Path $staging "prismshade-shaders/Textures"
+            $rootTextures = Join-Path $staging "dazed-shaders/Textures"
             New-Item -ItemType Directory -Force -Path $rootTextures | Out-Null
             Get-ChildItem $textures -File | Copy-Item -Destination $rootTextures -Force
         }
-        $rootBytes = (Get-ChildItem (Join-Path $staging "prismshade-shaders") -Recurse -File | Measure-Object Length -Sum).Sum
+        $rootBytes = (Get-ChildItem (Join-Path $staging "dazed-shaders") -Recurse -File | Measure-Object Length -Sum).Sum
         Write-Host "  shader library: $([math]::Round($rootBytes / 1MB)) MB (root only)"
     } else {
-        Copy-Item $shaders (Join-Path $staging "prismshade-shaders") -Recurse -Force
+        Copy-Item $shaders (Join-Path $staging "dazed-shaders") -Recurse -Force
         Write-Host "  shader library: $shaderMb MB"
     }
 } else {
-    throw "no prismshade-shaders beside the kit at $shaders; the distribution would have no effect library"
+    throw "no dazed-shaders beside the kit at $shaders; the distribution would have no effect library"
 }
 # Repository starter effects are the source of truth for the root shaders;
 # overlay them on the kit so starter effects always match the repo, and strip
-# removed built-in effects (such as the deprecated PrismShadeRayTracing.fx)
+# removed built-in effects (such as the deprecated DazedRayTracing.fx)
 # even if a stale copy still sits in $kitSource.
-$assetShaders = Join-Path $root "windows/assets/prismshade-shaders/Shaders"
+$assetShaders = Join-Path $root "windows/assets/dazed-shaders/Shaders"
 if (Test-Path $assetShaders) {
-    $stagedShaders = Join-Path $staging "prismshade-shaders/Shaders"
+    $stagedShaders = Join-Path $staging "dazed-shaders/Shaders"
     New-Item -ItemType Directory -Force -Path $stagedShaders | Out-Null
     Get-ChildItem $assetShaders -File -Filter "*.fx" | Copy-Item -Destination $stagedShaders -Force
 }
-$retiredShaders = Get-ChildItem $staging -Recurse -File -Filter "PrismShadeRayTracing.fx" -ErrorAction SilentlyContinue
+$retiredShaders = Get-ChildItem $staging -Recurse -File -Filter "DazedRayTracing.fx" -ErrorAction SilentlyContinue
 foreach ($file in $retiredShaders) {
     Remove-Item $file.FullName -Force
     Write-Host "  removed retired shader from package: $($file.FullName.Substring($staging.Length + 1))"
 }
 
-# The shipped PrismShadeEngine.ini names .\fonts\Jua-Latin.ttf; keep the font folder
+# The shipped DazedEngine.ini names .\fonts\Jua-Latin.ttf; keep the font folder
 # with the kit so the menu keeps its font.
 $fonts = Join-Path $root "windows/assets/fonts"
 if (-not (Test-Path $fonts)) { throw "missing font assets: $fonts" }
@@ -493,12 +493,12 @@ if (-not $NoGuard -and -not $protectApplied) {
 # Shipping them inside the kit payload lets DLSS-G, DLAA, FSR 3.1, and FSR Native AA
 # work out-of-the-box on other machines (RTX 40/50 Ti, AMD, Intel) without manual staging.
 $fgCandidates = @()
-if ($env:PRISMSHADE_FRAMEGEN_DIR) { $fgCandidates += $env:PRISMSHADE_FRAMEGEN_DIR }
-$fgCandidates += (Join-Path $root "prismshade-framegen")
-if ($env:LOCALAPPDATA) { $fgCandidates += (Join-Path $env:LOCALAPPDATA "PrismShade\prismshade-framegen") }
+if ($env:DAZED_FRAMEGEN_DIR) { $fgCandidates += $env:DAZED_FRAMEGEN_DIR }
+$fgCandidates += (Join-Path $root "dazed-framegen")
+if ($env:LOCALAPPDATA) { $fgCandidates += (Join-Path $env:LOCALAPPDATA "Dazed\dazed-framegen") }
 $fgSource = $fgCandidates | Where-Object { $_ -and (Test-Path (Join-Path $_ "sl.interposer.dll")) } | Select-Object -First 1
 if ($fgSource) {
-    $fgDest = Join-Path $staging "prismshade-framegen"
+    $fgDest = Join-Path $staging "dazed-framegen"
     New-Item -ItemType Directory -Force -Path $fgDest | Out-Null
     $fgDlls = Get-ChildItem $fgSource -File -Filter "*.dll"
     foreach ($dll in $fgDlls) {
@@ -507,17 +507,17 @@ if ($fgSource) {
     $fgMb = [math]::Round((($fgDlls | Measure-Object Length -Sum).Sum) / 1MB)
     Write-Host "  frame-gen runtimes: $($fgDlls.Count) signed DLLs ($fgMb MB) from $fgSource"
 } else {
-    Write-Warning "No prismshade-framegen DLLs found; packaged build will run without DLSS/FSR runtimes"
+    Write-Warning "No dazed-framegen DLLs found; packaged build will run without DLSS/FSR runtimes"
 }
 
 Step "Verifying the assembled kit"
 $kitRequired = @($wanted) + @(
     "eurotrucks2.exe", "injector.exe",
     "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
-    "fonts/Jua-Latin.ttf", "prismshade-shaders/Shaders/PrismShadeColor.fx")
+    "fonts/Jua-Latin.ttf", "dazed-shaders/Shaders/DazedColor.fx")
 & $python @pythonArgs (Join-Path $root "tools/verify_distribution.py") $staging `
     --require ($kitRequired -join ",") `
-    --forbid "*.pdb,*.lib,*.obj,*.exp,*.ilk,*.map,*.key,*.pem,*.pfx,*.log,*.zip,*.psa,*PrismShadeRayTracing.fx" `
+    --forbid "*.pdb,*.lib,*.obj,*.exp,*.ilk,*.map,*.key,*.pem,*.pfx,*.log,*.zip,*.psa,*DazedRayTracing.fx" `
     --build-id "spoofed-$version" `
     --manifest (Join-Path $destination "kit-manifest.json")
 if ($LASTEXITCODE -ne 0) { throw "verify_distribution failed for the assembled kit" }
@@ -527,15 +527,15 @@ if ($LASTEXITCODE -ne 0) { throw "verify_distribution failed for the assembled k
 if ($Portable) {
     Step "Assembling the portable folder"
     # Not $portable: PowerShell variables are case-insensitive and that is the switch.
-    $portableDir = Join-Path $destination "PrismShade"
+    $portableDir = Join-Path $destination "Dazed"
     if (Test-Path $portableDir) { Remove-Item $portableDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
     Copy-Item (Join-Path $staging "*") $portableDir -Recurse -Force
-    Copy-Item $launcherExe (Join-Path $portableDir "PrismShade.exe") -Force
+    Copy-Item $launcherExe (Join-Path $portableDir "Dazed.exe") -Force
 
-    if ($signingRequested) { Invoke-Sign (Join-Path $portableDir "PrismShade.exe") }
+    if ($signingRequested) { Invoke-Sign (Join-Path $portableDir "Dazed.exe") }
 
-    $zipOut = Join-Path $destination "PrismShade-portable.zip"
+    $zipOut = Join-Path $destination "Dazed-portable.zip"
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
     [System.IO.Compression.ZipFile]::CreateFromDirectory($portableDir, $zipOut,
@@ -546,7 +546,7 @@ if ($Portable) {
     Write-Host ""
     Write-Host "portable build ready"
     Write-Host "  folder : $destination"
-    Write-Host "  zip    : PrismShade-portable.zip  $size"
+    Write-Host "  zip    : Dazed-portable.zip  $size"
     Write-Host "  sha256 : $((Get-FileHash $zipOut -Algorithm SHA256).Hash)"
     return
 }
@@ -563,7 +563,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
     $false)
 
 Step "Building the single-file launcher"
-$exe = Join-Path $destination "PrismShade.exe"
+$exe = Join-Path $destination "Dazed.exe"
 Copy-Item $launcherExe $exe -Force
 
 # The kit leaves the build encrypted: "PSA1" container, AES-256-GCM, the build id as
@@ -617,11 +617,11 @@ $makensis = Join-Path $env:LOCALAPPDATA "tauri/NSIS/makensis.exe"
 if (-not (Test-Path $makensis)) { $makensis = Join-Path ${env:ProgramFiles(x86)} "NSIS/makensis.exe" }
 if (-not (Test-Path $makensis)) { throw "no makensis found; install NSIS or run the launcher build once" }
 
-$setup = Join-Path $destination "PrismShade-Setup.exe"
+$setup = Join-Path $destination "Dazed-Setup.exe"
 # Compiled to a scratch path and copied into place: the destination is sometimes open
 # (a scan, an archiver, the person's own install) and makensis reports that as
 # "Can't open output file" after the whole build has already run.
-$scratchSetup = Join-Path $env:TEMP "PrismShade-Setup.exe"
+$scratchSetup = Join-Path $env:TEMP "Dazed-Setup.exe"
 
 # The Ansel shader library travels in the installer when it is installed here, and is
 # an unticked section: NVIDIA owns that folder, and nobody should get 44 MB of
@@ -654,13 +654,13 @@ if ($signingRequested) {
 # --- tell whoever opens the folder what they have -------------------------------
 
 $readme = @"
-PrismShade - single-file build
+Dazed - single-file build
 
 One executable. The kit travels inside it, zipped in a .pskit PE section, and is
-unpacked to %LOCALAPPDATA%\PrismShade\kit the first time it runs. Extracting it by
+unpacked to %LOCALAPPDATA%\Dazed\kit the first time it runs. Extracting it by
 hand, for the record:
 
-    PrismShade.exe --extract-kit <folder>
+    Dazed.exe --extract-kit <folder>
 
 Hardening in this build:
   - the overlay and the controller refuse to start under a debugger;
@@ -676,7 +676,7 @@ machine. What is here removes the cheap routes and the free map.
 
 Licenses and third-party notices:
   - bundled inside the launcher payload as kit\licenses;
-  - installed by the setup to Program Files\PrismShade\licenses;
+  - installed by the setup to Program Files\Dazed\licenses;
   - copied beside this file in licenses\.
 "@
 $readme | Set-Content (Join-Path $destination "README.txt") -Encoding UTF8
@@ -691,6 +691,6 @@ $sha = (Get-FileHash $exe -Algorithm SHA256).Hash
 Write-Host ""
 Write-Host "spoofed build ready"
 Write-Host "  folder : $destination"
-Write-Host "  image  : PrismShade.exe  $size"
-Write-Host "  setup  : PrismShade-Setup.exe  $("{0:N1} MB" -f ((Get-Item $setup).Length / 1MB))"
+Write-Host "  image  : Dazed.exe  $size"
+Write-Host "  setup  : Dazed-Setup.exe  $("{0:N1} MB" -f ((Get-Item $setup).Length / 1MB))"
 Write-Host "  sha256 : $sha"

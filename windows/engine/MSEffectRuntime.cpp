@@ -95,7 +95,7 @@ double now_seconds() {
 // The engine has no logger; decisions that are otherwise invisible go to the
 // debugger's output window.
 void debug_log(const std::string &text) {
-   OutputDebugStringA(("PrismShade: " + text + "\n").c_str());
+   OutputDebugStringA(("Dazed: " + text + "\n").c_str());
 }
 
 std::filesystem::file_time_type file_write_time(const std::filesystem::path &path) {
@@ -249,7 +249,7 @@ DXGI_FORMAT dxgi_format(reshadefx::texture_format format) {
    }
 }
 
-// A typeless colour texture needs a typed format for its view. PrismShade does
+// A typeless colour texture needs a typed format for its view. Dazed does
 // the same before it creates the effect's copy of the back buffer.
 DXGI_FORMAT typed_format(DXGI_FORMAT format) {
    switch (format) {
@@ -579,7 +579,7 @@ bool source_linearizes_depth(const fs::path &path) {
 }
 
 // How an effect declared it treats depth:
-//   texture DepthTex : DEPTH < string prismshade_depth = "raw"; >;
+//   texture DepthTex : DEPTH < string dazed_depth = "raw"; >;
 // "raw" keeps the reversed-Z value, "linear" (or "linearized") asks for the
 // distance metric. A declaration beats every name heuristic.
 enum class DepthIntent { undeclared, raw, linearizes };
@@ -587,7 +587,7 @@ enum class DepthIntent { undeclared, raw, linearizes };
 DepthIntent declared_depth_intent(const reshadefx::effect_module &module) {
    for (const reshadefx::texture &info : module.textures) {
       for (const reshadefx::annotation &annotation : info.annotations) {
-         if (annotation.name != "prismshade_depth") {
+         if (annotation.name != "dazed_depth") {
             continue;
          }
 
@@ -1054,7 +1054,7 @@ struct MSEffectRuntime::Impl {
    bool scene_colour_ready = false;
    bool scene_colour_attempted = false;
 
-   // PrismShadeRealDepth / PrismShadeMeasuredFov and the measured camera. The
+   // DazedRealDepth / DazedMeasuredFov and the measured camera. The
    // camera is written from the render pass while render() runs on its own
    // thread, so the numbers are atomics and the struct has its own lock.
    std::atomic<bool> real_depth_enabled{false};
@@ -4124,7 +4124,7 @@ float4 EncodeDepthPS(VSOutput input) : SV_Target
    ComPtr<ID3DBlob> pixel_blob;
    ComPtr<ID3DBlob> error_blob;
 
-   HRESULT result = D3DCompile(source, std::strlen(source), "prismfx_distance", nullptr, nullptr,
+   HRESULT result = D3DCompile(source, std::strlen(source), "dazedfx_distance", nullptr, nullptr,
                               "FullscreenVS", "vs_5_0", flags, 0,
                               vertex_blob.GetAddressOf(), error_blob.GetAddressOf());
 
@@ -4136,7 +4136,7 @@ float4 EncodeDepthPS(VSOutput input) : SV_Target
    }
 
    error_blob.Reset();
-   result = D3DCompile(source, std::strlen(source), "prismfx_distance", nullptr, nullptr,
+   result = D3DCompile(source, std::strlen(source), "dazedfx_distance", nullptr, nullptr,
                        "EncodeDepthPS", "ps_5_0", flags, 0,
                        pixel_blob.GetAddressOf(), error_blob.GetAddressOf());
 
@@ -4287,7 +4287,7 @@ float4 DecodePS(VSOutput input) : SV_Target
    ComPtr<ID3DBlob> decode_blob;
    ComPtr<ID3DBlob> error_blob;
 
-   HRESULT result = D3DCompile(source, std::strlen(source), "prismfx_scene_colour",
+   HRESULT result = D3DCompile(source, std::strlen(source), "dazedfx_scene_colour",
                               nullptr, nullptr, "FullscreenVS", "vs_5_0", flags, 0,
                               vertex_blob.GetAddressOf(), error_blob.GetAddressOf());
 
@@ -4296,7 +4296,7 @@ float4 DecodePS(VSOutput input) : SV_Target
    }
 
    error_blob.Reset();
-   result = D3DCompile(source, std::strlen(source), "prismfx_scene_colour",
+   result = D3DCompile(source, std::strlen(source), "dazedfx_scene_colour",
                        nullptr, nullptr, "EncodePS", "ps_5_0", flags, 0,
                        encode_blob.GetAddressOf(), error_blob.GetAddressOf());
 
@@ -4305,12 +4305,12 @@ float4 DecodePS(VSOutput input) : SV_Target
    }
 
    error_blob.Reset();
-   (void)D3DCompile(source, std::strlen(source), "prismfx_scene_colour",
+   (void)D3DCompile(source, std::strlen(source), "dazedfx_scene_colour",
                     nullptr, nullptr, "EncodeMrtPS", "ps_5_0", flags, 0,
                     encode_mrt_blob.GetAddressOf(), error_blob.GetAddressOf());
 
    error_blob.Reset();
-   result = D3DCompile(source, std::strlen(source), "prismfx_scene_colour",
+   result = D3DCompile(source, std::strlen(source), "dazedfx_scene_colour",
                        nullptr, nullptr, "DecodePS", "ps_5_0", flags, 0,
                        decode_blob.GetAddressOf(), error_blob.GetAddressOf());
 
@@ -5203,7 +5203,7 @@ void MSEffectRuntime::Impl::update_specials(Effect &effect) {
       Uniform &uniform = effect.uniforms[idx];
       switch (uniform.special) {
          case Special::frame_time:
-            // PrismShade's frametime is milliseconds; effects divide it to get fps.
+            // Dazed's frametime is milliseconds; effects divide it to get fps.
             write_scalar(effect, uniform, delta_time * 1000.0);
             break;
          case Special::frame_count:
@@ -5501,8 +5501,8 @@ void MSEffectRuntime::Impl::apply_preset() {
    bool measured_fov = true;
 
    if (has_preset) {
-      real_depth = trim(preset.get(std::string(), "PrismShadeRealDepth")) == "1";
-      measured_fov = trim(preset.get(std::string(), "PrismShadeMeasuredFov")) != "0";
+      real_depth = trim(preset.get(std::string(), "DazedRealDepth")) == "1";
+      measured_fov = trim(preset.get(std::string(), "DazedMeasuredFov")) != "0";
    }
 
    real_depth_enabled.store(real_depth);
@@ -5678,7 +5678,7 @@ bool MSEffectRuntime::Impl::save_preset(const fs::path &path, std::string *out_e
    output.set(std::string(), "Techniques", join_list(enabled));
    output.set(std::string(), "TechniqueSorting", join_list(sorting));
 
-   // PrismShadeRealDepth / PrismShadeMeasuredFov are owned by the menu
+   // DazedRealDepth / DazedMeasuredFov are owned by the menu
    // preferences; the preset keeps whatever the loaded file carried.
 
    for (Effect &effect : effects) {
